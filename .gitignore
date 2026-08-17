@@ -33,3 +33,9 @@ npm_licenses.tar.bz2
 
 # Ignore parser debug
 y.output
+
+# hara
+.idea/
+.gitignore
+**/*.iml
+**/.materials
