@@ -24,13 +24,11 @@ type ValueType string
 
 // The valid value types.
 const (
-	ValueTypeNone     ValueType = "none"
-	ValueTypeVector   ValueType = "vector"
-	ValueTypeScalar   ValueType = "scalar"
-	ValueTypeMatrix   ValueType = "matrix"
-	ValueTypeString   ValueType = "string"
-	ValueTypeGeometry ValueType = "geometry"
-	ValueTypeGeoJoin  ValueType = "geo_join"
+	ValueTypeNone   ValueType = "none"
+	ValueTypeVector ValueType = "vector"
+	ValueTypeScalar ValueType = "scalar"
+	ValueTypeMatrix ValueType = "matrix"
+	ValueTypeString ValueType = "string"
 )
 
 // DocumentedType returns the internal type to the equivalent

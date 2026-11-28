@@ -1662,8 +1662,17 @@ func TestGeoReceiverDisabled(t *testing.T) {
 	dir := t.TempDir()
 	geoDir := filepath.Join(dir, "geo")
 	configFile := filepath.Join(dir, "prometheus.yml")
-	require.NoError(t, os.WriteFile(configFile, []byte("geo: {metrics: {position: {geometry: point}}}"), 0o600))
+	require.NoError(t, os.WriteFile(configFile, []byte("{}"), 0o600))
 	port := testutil.RandomUnprivilegedPort(t)
+	for _, args := range [][]string{
+		{"--geo.config.file=" + filepath.Join(dir, "geo.yml")},
+		{"--agent", "--geo.config.file=" + filepath.Join(dir, "geo.yml")},
+	} {
+		cmd := exec.CommandContext(t.Context(), promPath, append([]string{"-test.main", "--config.file=" + configFile}, args...)...)
+		out, err := cmd.CombinedOutput()
+		require.Error(t, err)
+		require.Contains(t, string(out), "--geo.config.file")
+	}
 	server := prometheusCommandWithLogging(t, configFile, port,
 		"--storage.tsdb.path="+filepath.Join(dir, "metrics"), "--storage.geo.path="+geoDir)
 	require.NoError(t, server.Start())

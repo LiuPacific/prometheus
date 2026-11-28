@@ -26,7 +26,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/prometheus/prometheus/geo"
-	"github.com/prometheus/prometheus/geo/plan"
+	"github.com/prometheus/prometheus/geo/expr"
+	"github.com/prometheus/prometheus/geo/queryservice"
 	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
@@ -91,25 +92,14 @@ func TestGeoRuleGroup(t *testing.T) {
 		require.NoError(t, err)
 		store, err = geo.Open(filepath.Join(dir, "geo"), geo.DefaultStoreOptions())
 		require.NoError(t, err)
-		p := parser.NewParser(parser.Options{EnableGeoFunctions: true})
-		engine := promql.NewEngine(promql.EngineOpts{
-			Parser: p, MaxSamples: 10000, Timeout: time.Minute,
-			GeoQuery: func() promql.GeoQueryFunc {
-				q := geo.NewQuery(store.Snapshot(), schemas, geo.DefaultQueryLimits())
-				return func(ctx context.Context, p *plan.Expr, ref int64) (promql.Vector, error) {
-					counts, err := q.Count(ctx, p, ref)
-					var v promql.Vector
-					for _, c := range counts {
-						v = append(v, promql.Sample{Metric: c.Labels, F: c.Value})
-					}
-					return v, err
-				}
-			},
-		})
+		engine := promql.NewEngine(promql.EngineOpts{MaxSamples: 10000, Timeout: time.Minute})
 		t.Cleanup(func() { require.NoError(t, engine.Close()) })
-		query = EngineQueryFunc(engine, db)
+		svc := queryservice.NewService(expr.NewParser(parser.Options{}), engine, db, func() *geo.Query {
+			return geo.NewQuery(store.Snapshot(), schemas, geo.DefaultQueryLimits())
+		})
+		query = svc.RuleQuery(EngineQueryFunc(engine, db), func(ctx context.Context) (context.Context, func()) { return ctx, func() {} })
 		manager := NewManager(&ManagerOptions{
-			Parser: p, QueryFunc: query, Queryable: db, AppendableV2: db, Context: ctx,
+			Parser: expr.NewRuleParser(parser.Options{}), QueryFunc: query, Queryable: db, AppendableV2: db, Context: ctx,
 			ExternalURL: &url.URL{}, NotifyFunc: func(context.Context, string, ...*Alert) {},
 			OutageTolerance: time.Hour,
 		})
@@ -166,6 +156,12 @@ func TestGeoRuleGroup(t *testing.T) {
 	}
 
 	open()
+	// An alert template can call query with an expression assembled at
+	// evaluation time, independently of the rule file's validated expr.
+	for _, templateQuery := range []string{"geo_latest(fire_hotspots, 10m)", "(" + count + ")[2m:1m]"} {
+		_, err := query(ctx, templateQuery, base)
+		require.ErrorContains(t, err, "rule result is not a vector or scalar")
+	}
 	writeScan(base, 0.90, 0.94, 0.96, 0.98, 0.81)
 	group.RestoreForState(at(-1))
 	for i := range 6 {

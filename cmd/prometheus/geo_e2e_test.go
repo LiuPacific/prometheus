@@ -52,10 +52,11 @@ func TestGeoWriteAndRecover(t *testing.T) {
 	dir := t.TempDir()
 	data := filepath.Join(dir, "spatial")
 	configFile := filepath.Join(dir, "prometheus.yml")
+	require.NoError(t, os.WriteFile(configFile, []byte("{}\n"), 0o600))
+	geoConfig := filepath.Join(dir, "geo.yml")
 	writeConfig := func(defaultCRS string) {
 		t.Helper()
-		config := fmt.Sprintf(`geo:
-  metrics:
+		config := fmt.Sprintf(`metrics:
     vehicle_position:
       geometry: point
       default_crs: %s
@@ -63,7 +64,7 @@ func TestGeoWriteAndRecover(t *testing.T) {
     fire_hotspots:
       geometry: multipoint
 `, defaultCRS)
-		require.NoError(t, os.WriteFile(configFile, []byte(config), 0o600))
+		require.NoError(t, os.WriteFile(geoConfig, []byte(config), 0o600))
 	}
 	writeConfig("OGC:CRS84")
 	port := testutil.RandomUnprivilegedPort(t)
@@ -73,7 +74,7 @@ func TestGeoWriteAndRecover(t *testing.T) {
 	start := func(wait string) func() {
 		t.Helper()
 		args := []string{
-			"--config.file=" + configFile, "--web.listen-address=" + addr,
+			"--config.file=" + configFile, "--geo.config.file=" + geoConfig, "--web.listen-address=" + addr,
 			"--web.route-prefix=/geo-test", "--web.enable-lifecycle",
 			"--web.enable-remote-write-receiver", "--web.enable-geo-receiver",
 			"--storage.geo.path=" + data, "--storage.geo.group-bytes=400",

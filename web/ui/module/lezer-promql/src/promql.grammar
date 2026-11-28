@@ -11,8 +11,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-@dialects { geo }
-
 @top PromQL { expr }
 @top MetricName { Identifier }
 
@@ -168,14 +166,6 @@ FunctionIdentifier {
   Exp |
   FirstOverTime |
   Floor |
-  GeoLatest |
-  GeoRaw |
-  GeoBbox |
-  GeoAttrGe |
-  GeoAttrEq |
-  GeoCount |
-  GeoCountOverTime |
-  GeoJoin |
   HistogramCount |
   HistogramFraction |
   HistogramQuantile |
@@ -470,14 +460,6 @@ durationPrimary[@inline] {
   Exp { condFn<"exp"> }
   FirstOverTime {condFn<"first_over_time">}
   Floor { condFn<"floor"> }
-  GeoLatest { geoFn<"geo_latest"> }
-  GeoRaw { geoFn<"geo_raw"> }
-  GeoBbox { geoFn<"geo_bbox"> }
-  GeoAttrGe { geoFn<"geo_attr_ge"> }
-  GeoAttrEq { geoFn<"geo_attr_eq"> }
-  GeoCount { geoFn<"geo_count"> }
-  GeoCountOverTime { geoFn<"geo_count_over_time"> }
-  GeoJoin { geoFn<"geo_join"> }
   HistogramAvg { condFn<"histogram_avg"> }
   HistogramCount { condFn<"histogram_count"> }
   HistogramFraction { condFn<"histogram_fraction"> }
@@ -541,7 +523,6 @@ durationPrimary[@inline] {
 
 // Conditional function names (only parsed as function names when used as such).
 condFn<term> { @extend<Identifier, term> }
-geoFn<term> { @extend[@dialect=geo]<Identifier, term> }
 DurationStep { condFn<"step"> }
 DurationRange { condFn<"range"> }
 DurationMinOf { condFn<"min_of"> }

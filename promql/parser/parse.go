@@ -44,8 +44,6 @@ var parserPool = sync.Pool{
 type Options struct {
 	EnableExperimentalFunctions bool
 	EnableBinopFillModifiers    bool
-	// EnableGeoFunctions adds the Geo function signatures to this instance.
-	EnableGeoFunctions bool
 	// EnableUnquotedUTF8Names allows Unicode letters and non-leading dots in unquoted names.
 	EnableUnquotedUTF8Names bool
 	// Functions is the set of functions the parser accepts, keyed by name.
@@ -90,12 +88,7 @@ type promQLParser struct {
 func NewParser(opts Options) Parser {
 	// Copy the functions so that later changes to the caller's map
 	// cannot affect, or race with, parsing.
-	if opts.EnableGeoFunctions {
-		opts.Functions = maps.Clone(opts.functions())
-		maps.Copy(opts.Functions, geoFunctions)
-	} else {
-		opts.Functions = maps.Clone(opts.Functions)
-	}
+	opts.Functions = maps.Clone(opts.Functions)
 	return &promQLParser{options: opts}
 }
 
@@ -231,16 +224,6 @@ func (p *parser) parseExpr() (expr Expr, err error) {
 	// Only typecheck when there are no syntax errors.
 	if len(p.parseErrors) == 0 {
 		p.checkAST(expr)
-		if p.options.EnableGeoFunctions && len(p.parseErrors) == 0 {
-			switch expr.Type() {
-			case ValueTypeGeometry:
-				p.checkGeoPlan(expr)
-			case ValueTypeGeoJoin:
-				if _, err := compileGeoJoin(expr); err != nil {
-					p.addParseErr(err.PositionRange, err.Err)
-				}
-			}
-		}
 	}
 
 	if len(p.parseErrors) != 0 {
@@ -908,9 +891,6 @@ func (p *parser) checkAST(node Node) (typ ValueType) {
 			if t := p.checkAST(arg); t != n.Func.ArgTypes[i] {
 				p.addParseErrf(arg.PositionRange(), "expected type %s in call to function %q, got %s", DocumentedType(n.Func.ArgTypes[i]), n.Func.Name, DocumentedType(t))
 			}
-		}
-		if p.options.EnableGeoFunctions && len(p.parseErrors) == 0 && IsGeoProjection(n) {
-			p.checkGeoPlan(n)
 		}
 
 	case *ParenExpr:

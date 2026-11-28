@@ -63,6 +63,8 @@ import (
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/discovery"
 	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/expr"
+	"github.com/prometheus/prometheus/geo/queryservice"
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
@@ -190,6 +192,7 @@ type flagConfig struct {
 	agentStoragePath            string
 	serverStoragePath           string
 	geoStoragePath              string
+	geoConfigFile               string
 	geoEnabled                  bool
 	geoStoreOpts                geo.StoreOptions
 	notifier                    notifier.Options
@@ -511,8 +514,10 @@ func main() {
 	serverOnlyFlag(a, "storage.tsdb.path", "Base path for metrics storage.").
 		Default("data/").StringVar(&cfg.serverStoragePath)
 
-	serverOnlyFlag(a, "web.enable-geo-receiver", "Enable Geo write and query endpoints and spatial PromQL functions.").
+	serverOnlyFlag(a, "web.enable-geo-receiver", "Enable Geo write, GeoQuery and Geo rule evaluation.").
 		Default("false").BoolVar(&cfg.geoEnabled)
+	serverOnlyFlag(a, "geo.config.file", "Independent Geo receiver configuration file. Requires --web.enable-geo-receiver.").
+		StringVar(&cfg.geoConfigFile)
 	serverOnlyFlag(a, "storage.geo.path", "Independent data directory for the Geo receiver.").
 		Default("geo-data/").StringVar(&cfg.geoStoragePath)
 	geoDefaults := geo.DefaultStoreOptions()
@@ -732,12 +737,20 @@ func main() {
 		os.Exit(1)
 	}
 
-	cfg.parserOpts.EnableGeoFunctions = cfg.geoEnabled
 	promqlParser := parser.NewParser(cfg.parserOpts)
+	ruleParser := promqlParser
+	if cfg.geoEnabled {
+		ruleParser = expr.NewRuleParser(cfg.parserOpts)
+	}
 
 	if agentMode && len(serverOnlyFlags) > 0 {
 		fmt.Fprintf(os.Stderr, "The following flag(s) can not be used in agent mode: %q", serverOnlyFlags)
 		os.Exit(3)
+	}
+
+	if cfg.geoConfigFile != "" && !cfg.geoEnabled {
+		fmt.Fprintln(os.Stderr, "--geo.config.file requires --web.enable-geo-receiver")
+		os.Exit(2)
 	}
 
 	if !agentMode && len(agentOnlyFlags) > 0 {
@@ -794,6 +807,11 @@ func main() {
 		logger.Error(fmt.Sprintf("Error loading config (--config.file=%s)", cfg.configFile), "file", absPath, "err", err)
 		os.Exit(2)
 	}
+	geoOptions, _, err := geo.LoadReceiverConfig(cfg.geoConfigFile)
+	if err != nil {
+		logger.Error("Error loading Geo configuration", "err", err)
+		os.Exit(2)
+	}
 	// Get scrape configs to validate dynamically loaded scrape_config_files.
 	// They can change over time, but do the extra validation on startup for better experience.
 	if _, err := cfgFile.GetScrapeConfigs(); err != nil {
@@ -806,7 +824,7 @@ func main() {
 	}
 
 	// Parse rule files to verify they exist and contain valid rules.
-	if err := rules.ParseFiles(cfgFile.RuleFiles, cfgFile.GlobalConfig.MetricNameValidationScheme, promqlParser, logger); err != nil {
+	if err := rules.ParseFiles(cfgFile.RuleFiles, cfgFile.GlobalConfig.MetricNameValidationScheme, ruleParser, logger); err != nil {
 		absPath, pathErr := filepath.Abs(cfg.configFile)
 		if pathErr != nil {
 			absPath = cfg.configFile
@@ -1044,7 +1062,7 @@ func main() {
 	var geoSvc *geoService
 	if cfg.geoEnabled {
 		cfg.geoStoreOpts.Registerer = prometheus.DefaultRegisterer
-		geoSvc, err = openGeoService(ctxWeb, cfg.geoStoragePath, localStoragePath, cfg.geoStoreOpts, cfgFile.GeoReceiverOptions())
+		geoSvc, err = openGeoService(ctxWeb, cfg.geoStoragePath, localStoragePath, cfg.geoStoreOpts, geoOptions)
 		if err != nil {
 			logger.Error("Error starting Geo receiver", "err", err)
 			os.Exit(1)
@@ -1081,19 +1099,19 @@ func main() {
 			Parser:                   promqlParser,
 		}
 
-		if geoSvc != nil {
-			opts.GeoQuery = geoSvc.numericQuery
-		}
 		queryEngine = promql.NewEngine(opts)
+		ruleQuery := rules.EngineQueryFunc(queryEngine, fanoutStorage)
 		if geoSvc != nil {
-			cfg.web.GeoQueryHandler = geoSvc.withLifetime(geoapi.NewQueryHandler(promqlParser, geoSvc.query, time.Duration(cfg.queryTimeout), cfg.queryConcurrency, queryEngine, fanoutStorage))
+			service := queryservice.NewService(expr.NewParser(cfg.parserOpts), queryEngine, fanoutStorage, geoSvc.query)
+			cfg.web.GeoQueryHandler = geoSvc.withLifetime(geoapi.NewQueryHandler(service, cfg.queryConcurrency))
+			ruleQuery = service.RuleQuery(ruleQuery, geoSvc.ruleContext)
 		}
 
 		ruleManager = rules.NewManager(&rules.ManagerOptions{
 			NameValidationScheme:   cfgFile.GlobalConfig.MetricNameValidationScheme,
 			AppendableV2:           fanoutStorage,
 			Queryable:              localStorage,
-			QueryFunc:              rules.EngineQueryFunc(queryEngine, fanoutStorage),
+			QueryFunc:              ruleQuery,
 			NotifyFunc:             rules.SendAlerts(notifierManager, cfg.web.ExternalURL.String()),
 			Context:                ctxRule,
 			ExternalURL:            cfg.web.ExternalURL,
@@ -1108,7 +1126,7 @@ func main() {
 				return time.Duration(cfgFile.GlobalConfig.RuleQueryOffset)
 			},
 			FeatureRegistry: features.DefaultRegistry,
-			Parser:          promqlParser,
+			Parser:          ruleParser,
 		})
 	}
 
@@ -1290,13 +1308,13 @@ func main() {
 		},
 	}
 
+	watch := configWatch{file: cfg.configFile, geoFile: cfg.geoConfigFile, auto: cfg.enableAutoReload}
 	if geoSvc != nil {
-		reloaders = append(reloaders, reloader{
-			name:                     "geo_receiver",
-			afterSuccessfulReloaders: true,
-			reloader: func(conf *config.Config) error {
-				return geoSvc.receiver.ApplyOptions(conf.GeoReceiverOptions())
-			},
+		reloaders = append(reloaders, watch.geoReloader(geoSvc.receiver, ruleParser, logger))
+	}
+	reload := func(callback func(bool)) error {
+		return watch.apply(func() error {
+			return reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, cfg.promslogConfig.Level, callback, reloaders...)
 		})
 	}
 	prometheus.MustRegister(configSuccess)
@@ -1400,6 +1418,10 @@ func main() {
 			},
 			func(error) {
 				logger.Info("Stopping rule manager manager...")
+				// Stop spatial reads before Stop waits for in-flight rule evaluations.
+				if geoSvc != nil {
+					geoSvc.stop()
+				}
 				ruleManager.Stop()
 			},
 		)
@@ -1452,20 +1474,11 @@ func main() {
 		signal.Notify(hup, syscall.SIGHUP)
 		cancel := make(chan struct{})
 
-		var checksum string
-		if cfg.enableAutoReload {
-			checksum, err = config.GenerateChecksum(cfg.configFile)
-			if err != nil {
-				logger.Error("Failed to generate initial checksum for configuration file", "err", err)
-			}
-		}
-
 		callback := func(success bool) {
 			if success {
 				notifs.DeleteNotification(notifications.ConfigurationUnsuccessful)
 				return
 			}
-			checksum = ""
 			notifs.AddNotification(notifications.ConfigurationUnsuccessful)
 		}
 
@@ -1476,44 +1489,22 @@ func main() {
 				for {
 					select {
 					case <-hup:
-						if err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, cfg.promslogConfig.Level, callback, reloaders...); err != nil {
+						if err := reload(callback); err != nil {
 							logger.Error("Error reloading config", "err", err)
-						} else if cfg.enableAutoReload {
-							checksum, err = config.GenerateChecksum(cfg.configFile)
-							if err != nil {
-								logger.Error("Failed to generate checksum during configuration reload", "err", err)
-							}
 						}
 					case rc := <-webHandler.Reload():
-						if err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, cfg.promslogConfig.Level, callback, reloaders...); err != nil {
-							logger.Error("Error reloading config", "err", err)
-							rc <- err
-						} else {
-							rc <- nil
-							if cfg.enableAutoReload {
-								checksum, err = config.GenerateChecksum(cfg.configFile)
-								if err != nil {
-									logger.Error("Failed to generate checksum during configuration reload", "err", err)
-								}
-							}
-						}
-					case <-time.Tick(time.Duration(cfg.autoReloadInterval)):
-						if !cfg.enableAutoReload {
-							continue
-						}
-						currentChecksum, err := config.GenerateChecksum(cfg.configFile)
+						err := reload(callback)
 						if err != nil {
-							checksum = currentChecksum
-							logger.Error("Failed to generate checksum during configuration reload", "err", err)
-						} else if currentChecksum == checksum {
+							logger.Error("Error reloading config", "err", err)
+						}
+						rc <- err
+					case <-time.Tick(time.Duration(cfg.autoReloadInterval)):
+						if !watch.changed() {
 							continue
 						}
 						logger.Info("Configuration file change detected, reloading the configuration.")
-
-						if err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, cfg.promslogConfig.Level, callback, reloaders...); err != nil {
+						if err := reload(callback); err != nil {
 							logger.Error("Error reloading config", "err", err)
-						} else {
-							checksum = currentChecksum
 						}
 					case <-cancel:
 						logger.Info("Reloaders stopped")
@@ -1542,7 +1533,7 @@ func main() {
 					return nil
 				}
 
-				if err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, cfg.promslogConfig.Level, func(bool) {}, reloaders...); err != nil {
+				if err := reload(func(bool) {}); err != nil {
 					return fmt.Errorf("error loading config from %q: %w", cfg.configFile, err)
 				}
 
@@ -1787,6 +1778,7 @@ func (i *safePromQLNoStepSubqueryInterval) Get(int64) int64 {
 type reloader struct {
 	name                     string
 	reloader                 func(*config.Config) error
+	prepare                  func(*config.Config) error
 	afterSuccessfulReloaders bool
 }
 
@@ -1817,6 +1809,13 @@ func reloadConfig(filename string, enableExemplarStorage bool, logger *slog.Logg
 		}
 	}
 
+	for _, rl := range rls {
+		if rl.prepare != nil {
+			if err := rl.prepare(conf); err != nil {
+				return fmt.Errorf("preparing %s: %w", rl.name, err)
+			}
+		}
+	}
 	failed := false
 	for _, rl := range rls {
 		if failed && rl.afterSuccessfulReloaders {

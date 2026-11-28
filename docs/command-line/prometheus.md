@@ -36,7 +36,8 @@ The Prometheus monitoring server
 | <code class="text-nowrap">--web.page-title</code> | Document title of Prometheus instance. | `Prometheus Time Series Collection and Processing Server` |
 | <code class="text-nowrap">--web.cors.origin</code> | Regex for CORS origin. It is fully anchored. Example: 'https?://(domain1\|domain2)\.com' | `.*` |
 | <code class="text-nowrap">--storage.tsdb.path</code> | Base path for metrics storage. Use with server mode only. | `data/` |
-| <code class="text-nowrap">--web.enable-geo-receiver</code> | Enable Geo write and query endpoints and spatial PromQL functions. Use with server mode only. | `false` |
+| <code class="text-nowrap">--web.enable-geo-receiver</code> | Enable Geo write, GeoQuery and Geo rule evaluation. Use with server mode only. | `false` |
+| <code class="text-nowrap">--geo.config.file</code> | Independent Geo receiver configuration file. Requires --web.enable-geo-receiver. Use with server mode only. |  |
 | <code class="text-nowrap">--storage.geo.path</code> | Independent data directory for the Geo receiver. Use with server mode only. | `geo-data/` |
 | <code class="text-nowrap">--storage.geo.queue-bytes</code> | Byte capacity of the Geo write queue. Use with server mode only. | `67108864` |
 | <code class="text-nowrap">--storage.geo.head-bytes</code> | Byte budget for the GeoStore in-memory head. Use with server mode only. | `134217728` |

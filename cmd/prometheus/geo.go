@@ -24,13 +24,12 @@ import (
 	"time"
 
 	"github.com/prometheus/prometheus/geo"
-	"github.com/prometheus/prometheus/geo/plan"
-	"github.com/prometheus/prometheus/promql"
 )
 
 // geoService owns the receiver and waits for in-flight requests before releasing the store.
 type geoService struct {
 	ctx      context.Context
+	stop     context.CancelFunc
 	inFlight sync.RWMutex
 	store    *geo.Store
 	receiver *geo.Receiver
@@ -48,7 +47,8 @@ func openGeoService(ctx context.Context, dir, tsdbDir string, storeOpts geo.Stor
 	if err != nil {
 		return nil, errors.Join(err, store.Close())
 	}
-	return &geoService{ctx: ctx, store: store, receiver: receiver}, nil
+	lifetime, stop := context.WithCancel(ctx)
+	return &geoService{ctx: lifetime, stop: stop, store: store, receiver: receiver}, nil
 }
 
 func checkGeoStoragePaths(dir, tsdbDir string) error {
@@ -104,29 +104,18 @@ func (s *geoService) query() *geo.Query {
 	return geo.NewQuery(s.store.Snapshot(), s.receiver.QuerySchemas(), geo.DefaultQueryLimits())
 }
 
-func (s *geoService) numericQuery() promql.GeoQueryFunc {
-	q := s.query()
-	return func(ctx context.Context, p *plan.Expr, referenceMS int64) (promql.Vector, error) {
-		s.inFlight.RLock()
-		defer s.inFlight.RUnlock()
-		if err := s.ctx.Err(); err != nil {
-			return nil, err
-		}
-		ctx, cancel := context.WithCancel(ctx)
-		stop := context.AfterFunc(s.ctx, cancel)
-		defer func() {
-			stop()
-			cancel()
-		}()
-		counts, err := q.Count(ctx, p, referenceMS)
-		if err != nil {
-			return nil, err
-		}
-		vector := make(promql.Vector, 0, len(counts))
-		for _, count := range counts {
-			vector = append(vector, promql.Sample{Metric: count.Labels, F: count.Value})
-		}
-		return vector, nil
+// ruleContext protects the store for one whole rule evaluation, including all projections.
+func (s *geoService) ruleContext(parent context.Context) (context.Context, func()) {
+	s.inFlight.RLock()
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(s.ctx, cancel)
+	if s.ctx.Err() != nil {
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
+		s.inFlight.RUnlock()
 	}
 }
 
@@ -160,8 +149,9 @@ func (s *geoService) withLifetime(next http.Handler) http.Handler {
 	})
 }
 
-// close runs after cancellation of the web context.
+// Drain active readers and writers before releasing the store.
 func (s *geoService) close() error {
+	s.stop()
 	s.inFlight.Lock()
 	defer s.inFlight.Unlock()
 	return s.store.Close()

@@ -104,14 +104,16 @@ func TestGeoRulesNotifyHTTP(t *testing.T) {
 	rulePath := filepath.Join(dir, "fire.yml")
 	setRules := func(s string) { require.NoError(t, os.WriteFile(rulePath, []byte(s), 0o600)) }
 	cfg := filepath.Join(dir, "prometheus.yml")
-	text := fmt.Sprintf("global:\n  evaluation_interval: 1s\nrule_files: [%q]\nalerting:\n  alertmanagers:\n    - static_configs:\n        - targets: [%q]\ngeo:\n  metrics:\n    fire_hotspots:\n      geometry: multipoint\n      identity_labels: [region, source]\n      point_attributes: {confidence: float64}\n", rulePath, addr)
+	text := fmt.Sprintf("global:\n  evaluation_interval: 1s\nrule_files: [%q]\nalerting:\n  alertmanagers:\n    - static_configs:\n        - targets: [%q]\n", rulePath, addr)
+	geoConfig := filepath.Join(dir, "geo.yml")
+	require.NoError(t, os.WriteFile(geoConfig, []byte("metrics:\n    fire_hotspots:\n      geometry: multipoint\n      identity_labels: [region, source]\n      point_attributes: {confidence: float64}\n"), 0o600))
 	require.NoError(t, os.WriteFile(cfg, []byte(text), 0o600))
 	const invalid = `geo_latest(fire_hotspots,2m)`
 	bad := strings.Replace(rules, count, invalid, 1)
 	require.NotEqual(t, rules, bad)
 	setRules(bad)
 	binary := os.Getenv("GEOPROMETHEUS_TEST_BINARY")
-	args := []string{"--config.file=" + cfg, "--web.enable-geo-receiver", "--web.listen-address=127.0.0.1:0", "--storage.tsdb.path=" + filepath.Join(dir, "preflight-tsdb"), "--storage.geo.path=" + filepath.Join(dir, "preflight-geo")}
+	args := []string{"--config.file=" + cfg, "--geo.config.file=" + geoConfig, "--web.enable-geo-receiver", "--web.listen-address=127.0.0.1:0", "--storage.tsdb.path=" + filepath.Join(dir, "preflight-tsdb"), "--storage.geo.path=" + filepath.Join(dir, "preflight-geo")}
 	if binary == "" {
 		binary = promPath
 		args = append([]string{"-test.main"}, args...)

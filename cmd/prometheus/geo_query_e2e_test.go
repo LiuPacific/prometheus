@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -55,10 +54,11 @@ type mapResponse struct {
 func TestGeoQueryHTTP(t *testing.T) {
 	dir := t.TempDir()
 	config := filepath.Join(dir, "prometheus.yml")
-	writeConfig := func(crs string, identity bool) {
+	geoConfig := filepath.Join(dir, "geo.yml")
+	legacy := os.Getenv("GEOPROMETHEUS_M1_BINARY")
+	writeConfig := func(crs string, identity, inline bool) {
 		t.Helper()
-		content := fmt.Sprintf(`geo:
-  metrics:
+		content := fmt.Sprintf(`metrics:
     vehicle_position:
       geometry: point
       default_crs: %s
@@ -72,7 +72,12 @@ func TestGeoQueryHTTP(t *testing.T) {
 			content = strings.Replace(content, "geometry: point\n", "geometry: point\n      identity_labels: [fleet, vehicle_id]\n", 1)
 			content = strings.Replace(content, "geometry: multipoint\n", "geometry: multipoint\n      identity_labels: [region, source]\n", 1)
 		}
-		require.NoError(t, os.WriteFile(config, []byte(content), 0o600))
+		if inline {
+			require.NoError(t, os.WriteFile(config, []byte("geo:\n  "+strings.ReplaceAll(strings.TrimSuffix(content, "\n"), "\n", "\n  ")+"\n"), 0o600))
+			return
+		}
+		require.NoError(t, os.WriteFile(config, []byte("{}\n"), 0o600))
+		require.NoError(t, os.WriteFile(geoConfig, []byte(content), 0o600))
 	}
 	addr := "127.0.0.1:" + strconv.Itoa(testutil.RandomUnprivilegedPort(t))
 	base := "http://" + addr + "/spatial"
@@ -111,8 +116,13 @@ func TestGeoQueryHTTP(t *testing.T) {
 		}
 		return o
 	}
-	writeConfig("OGC:CRS84", false)
-	stop := startGeoTestServer(t, os.Getenv("GEOPROMETHEUS_M1_BINARY"), args, base, client)
+	writeConfig("OGC:CRS84", false, legacy != "")
+	newArgs := append([]string{"--geo.config.file=" + geoConfig}, args...)
+	firstArgs := newArgs
+	if legacy != "" {
+		firstArgs = args
+	}
+	stop := startGeoTestServer(t, legacy, firstArgs, base, client)
 	vehicle := &writepb.Series{Labels: map[string]string{"__name__": "vehicle_position", "fleet": "east", "vehicle_id": "42"}}
 	for i := range 10 {
 		p := point(float64(i), 0)
@@ -123,7 +133,7 @@ func TestGeoQueryHTTP(t *testing.T) {
 	}
 	one, two := point(10, 11), point(12, 13)
 	write(vehicle, &writepb.Series{Labels: map[string]string{"__name__": "fire_hotspots", "region": "forest_17"}, Observations: []*writepb.Observation{scan(0, "explicit", one, two, one), scan(1, "")}})
-	writeConfig("LOCAL", false)
+	writeConfig("LOCAL", false, legacy != "")
 	resp, err := client.Post(base+"/-/reload", "text/plain", nil)
 	require.NoError(t, err)
 	resp.Body.Close()
@@ -132,8 +142,8 @@ func TestGeoQueryHTTP(t *testing.T) {
 	next.TimestampMs = proto.Int64(10)
 	write(&writepb.Series{Labels: vehicle.Labels, Observations: []*writepb.Observation{next}})
 	stop()
-	writeConfig("LOCAL", true)
-	stop = startGeoTestServer(t, os.Getenv("GEOPROMETHEUS_TEST_BINARY"), args, base, client)
+	writeConfig("LOCAL", true, false)
+	stop = startGeoTestServer(t, os.Getenv("GEOPROMETHEUS_TEST_BINARY"), newArgs, base, client)
 	defer stop()
 
 	mapQuery := func(expr string, ms int64, status int) mapResponse {
@@ -250,21 +260,22 @@ func TestGeoQueryHTTP(t *testing.T) {
 	require.Len(t, crs.Diagnostics, 1)
 	require.Equal(t, "incompatible_crs", crs.Diagnostics[0].Code)
 	require.Empty(t, mapQuery(`geo_bbox(geo_latest(`+cars+`,10m),0,0,1,0,"OGC:CRS84")`, 9, 200).Observations[0].Points)
-	mapQuery(count, at(2), 400)
 
 	type sample struct {
 		Metric map[string]string
 		Value  []any
 		Values [][]any
 	}
-	query := func(path string, params url.Values, status int) []sample {
+	query := func(params map[string]string, status int) []sample {
 		t.Helper()
-		resp, err := client.Get(base + "/api/v1/" + path + "?" + params.Encode())
+		body, err := json.Marshal(params)
+		require.NoError(t, err)
+		resp, err := client.Post(base+"/api/geo/v1/query", "application/json", bytes.NewReader(body))
 		require.NoError(t, err)
 		data, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		require.NoError(t, err)
-		require.Equal(t, status, resp.StatusCode, "%s: %s", params.Get("query"), data)
+		require.Equal(t, status, resp.StatusCode, "%s: %s", params["query"], data)
 		var reply struct {
 			Error string
 			Data  struct{ Result []sample }
@@ -277,7 +288,7 @@ func TestGeoQueryHTTP(t *testing.T) {
 	}
 	instant := func(expr string, ms int64, status int) []sample {
 		t.Helper()
-		return query("query", url.Values{"query": {expr}, "time": {time.UnixMilli(ms).UTC().Format(time.RFC3339Nano)}}, status)
+		return query(map[string]string{"query": expr, "time": time.UnixMilli(ms).UTC().Format(time.RFC3339Nano)}, status)
 	}
 	check := func(expr string, ms int64, want string) {
 		t.Helper()
@@ -304,23 +315,22 @@ func TestGeoQueryHTTP(t *testing.T) {
 	require.Len(t, anchored.Observations, 1)
 	require.Equal(t, at(0), anchored.Observations[0].MS)
 	check("sum_over_time(("+count+")[5m:1m])", at(7), "4")
-	instant(latest, at(2), 400)
 	instant("geo_count(geo_raw("+fires+"[1m]))", at(2), 400)
 	instant("geo_count_over_time("+latest+")", at(2), 400)
 	instant("geo_count(geo_attr_eq("+latest+`,"confidence","high"))`, at(2), 422)
 	instant(`geo_count(geo_bbox(geo_latest(`+fires+`,10m),0,0,1,1,"OTHER"))`, at(2), 422)
 	for _, invalidTime := range []string{"NaN", "1e16", "-1e16"} {
-		query("query", url.Values{"query": {count}, "time": {invalidTime}}, 400)
+		query(map[string]string{"query": count, "time": invalidTime}, 400)
 	}
-	rangeParams := url.Values{"query": {count}, "start": {strconv.FormatInt(at(2)/1000, 10)}, "end": {strconv.FormatInt(at(12)/1000, 10)}, "step": {"300"}}
-	ranged := query("query_range", rangeParams, 200)
+	rangeParams := map[string]string{"query": count, "start": time.UnixMilli(at(2)).UTC().Format(time.RFC3339), "end": time.UnixMilli(at(12)).UTC().Format(time.RFC3339), "step": "5m"}
+	ranged := query(rangeParams, 200)
 	require.Len(t, ranged, 1)
 	require.Len(t, ranged[0].Values, 3)
 	for i, row := range ranged[0].Values {
 		require.Equal(t, instant(count, at(2+5*i), 200)[0].Value, row)
 	}
-	rangeParams.Set("query", "geo_count(geo_latest("+fires+" @ start(),10m))")
-	anchoredRange := query("query_range", rangeParams, 200)
+	rangeParams["query"] = "geo_count(geo_latest(" + fires + " @ start(),10m))"
+	anchoredRange := query(rangeParams, 200)
 	require.Len(t, anchoredRange, 1)
 	require.Len(t, anchoredRange[0].Values, 3)
 	for _, row := range anchoredRange[0].Values {

@@ -1,7 +1,7 @@
 // Copyright The Prometheus Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package parser
+package expr
 
 import (
 	"testing"
@@ -10,22 +10,23 @@ import (
 
 	"github.com/prometheus/prometheus/geo/plan"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/util/features"
 )
 
 func TestGeoParserIsolation(t *testing.T) {
-	off := NewParser(Options{})
-	on := NewParser(Options{EnableGeoFunctions: true})
-	for _, enabled := range []bool{false, true} {
+	off := parser.NewParser(parser.Options{})
+	on := NewParser(parser.Options{})
+	for enabled, parserInstance := range map[bool]parser.Parser{false: off, true: on} {
 		registry := features.NewRegistry()
-		NewParser(Options{EnableGeoFunctions: enabled}).RegisterFeatures(registry)
+		parserInstance.RegisterFeatures(registry)
 		for name := range geoFunctions {
 			value, present := registry.Get()[features.PromQLFunctions][name]
 			require.Equal(t, enabled, present, name)
 			require.Equal(t, enabled, value, name)
 		}
 	}
-	for _, p := range []Parser{off, on} {
+	for _, p := range []parser.Parser{off, on} {
 		_, err := p.ParseExpr("sum(up)")
 		require.NoError(t, err)
 	}
@@ -34,32 +35,32 @@ func TestGeoParserIsolation(t *testing.T) {
 	require.NoError(t, err)
 	_, err = off.ParseExpr(input)
 	require.ErrorContains(t, err, `unknown function with name "geo_latest"`)
-	require.NotContains(t, Functions, "geo_count")
+	require.NotContains(t, parser.Functions, "geo_count")
 
-	subset := map[string]*Function{"abs": Functions["abs"]}
-	restricted := NewParser(Options{EnableGeoFunctions: true, Functions: subset})
+	subset := map[string]*parser.Function{"abs": parser.Functions["abs"]}
+	restricted := NewParser(parser.Options{Functions: subset})
 	_, err = restricted.ParseExpr("abs(geo_count(geo_latest(v, 1m)))")
 	require.NoError(t, err)
 	_, err = restricted.ParseExpr("rate(up[5m])")
 	require.ErrorContains(t, err, "unknown function")
 	require.Len(t, subset, 1)
-	custom := NewParser(Options{Functions: map[string]*Function{
-		"geo_count": {Name: "geo_count", ArgTypes: []ValueType{ValueTypeScalar}, ReturnType: ValueTypeVector},
+	custom := parser.NewParser(parser.Options{Functions: map[string]*parser.Function{
+		"geo_count": {Name: "geo_count", ArgTypes: []parser.ValueType{parser.ValueTypeScalar}, ReturnType: parser.ValueTypeVector},
 	}})
 	expr, err := custom.ParseExpr("geo_count(1)")
 	require.NoError(t, err)
-	require.False(t, IsGeoProjection(expr.(*Call)))
+	require.False(t, IsGeoProjection(expr.(*parser.Call)))
 	_, err = off.ParseExpr("geo_join(up, up)")
 	require.ErrorContains(t, err, "unknown function")
 }
 
 func TestGeoCompile(t *testing.T) {
-	p := NewParser(Options{EnableGeoFunctions: true})
+	p := NewParser(parser.Options{})
 	q, err := p.ParseExpr(`geo_count_over_time(geo_attr_eq(geo_attr_ge(geo_bbox(
 		geo_raw(fire_hotspots{region=~"forest.*"}[5m] @ 3 offset -1m),
 		-10, 1, 3.5, 4, "OGC:CRS84"), "confidence", .9), "kind", ""))`)
 	require.NoError(t, err)
-	require.Equal(t, ValueTypeVector, q.Type())
+	require.Equal(t, parser.ValueTypeVector, q.Type())
 	compiled, err := CompileGeoPlan(q)
 	require.NoError(t, err)
 	require.True(t, compiled.History)
@@ -77,7 +78,7 @@ func TestGeoCompile(t *testing.T) {
 	q, err = p.ParseExpr(`(geo_latest((v @ end() offset 1s), (1.5)))`)
 	require.NoError(t, err)
 	require.Equal(t, ValueTypeGeometry, q.Type())
-	compiled, err = CompileGeoPlan(&StepInvariantExpr{Expr: q})
+	compiled, err = CompileGeoPlan(&parser.StepInvariantExpr{Expr: q})
 	require.NoError(t, err)
 	require.False(t, compiled.History)
 	require.True(t, compiled.AtEnd)
@@ -108,7 +109,7 @@ func TestGeoCompile(t *testing.T) {
 }
 
 func TestGeoTypeErrors(t *testing.T) {
-	p := NewParser(Options{EnableGeoFunctions: true})
+	p := NewParser(parser.Options{})
 	for _, tc := range []struct{ expr, problem string }{
 		{"geo_latest(sum(v), 1m)", "direct instant selector"},
 		{"geo_raw(v[3m:1m])", "direct range selector"},
@@ -130,7 +131,7 @@ func TestGeoTypeErrors(t *testing.T) {
 		t.Run(tc.expr, func(t *testing.T) {
 			_, err := p.ParseExpr(tc.expr)
 			require.ErrorContains(t, err, tc.problem)
-			var errs ParseErrors
+			var errs parser.ParseErrors
 			require.ErrorAs(t, err, &errs)
 			require.Equal(t, tc.expr, errs[0].Query)
 			require.Positive(t, errs[0].PositionRange.End-errs[0].PositionRange.Start)
@@ -139,7 +140,7 @@ func TestGeoTypeErrors(t *testing.T) {
 }
 
 func TestGeoJoinAndFormatting(t *testing.T) {
-	p := NewParser(Options{EnableGeoFunctions: true})
+	p := NewParser(parser.Options{})
 	const query = `(geo_join(geo_attr_ge(geo_latest(positions @ end(),2m),"score",0), max by(fleet,vehicle) (temp) > 90, "vehicle","fleet"))`
 	expr, err := p.ParseExpr(query)
 	require.NoError(t, err)
@@ -156,10 +157,10 @@ func TestGeoJoinAndFormatting(t *testing.T) {
 		require.True(t, geometry.AtEnd)
 		require.False(t, geometry.History)
 		require.Len(t, geometry.Filters, 1)
-		require.Equal(t, ValueTypeVector, j.Metric.Type())
+		require.Equal(t, parser.ValueTypeVector, j.Metric.Type())
 		require.NoError(t, ValidateNumericRoot(j.Metric))
 		region := j.Metric.PositionRange()
-		_, err = NewParser(Options{}).ParseExpr(input[region.Start:region.End])
+		_, err = parser.NewParser(parser.Options{}).ParseExpr(input[region.Start:region.End])
 		require.NoError(t, err)
 	}
 	for _, tc := range []struct{ query, msg string }{
@@ -177,5 +178,22 @@ func TestGeoJoinAndFormatting(t *testing.T) {
 	} {
 		_, err := p.ParseExpr(tc.query)
 		require.ErrorContains(t, err, tc.msg, tc.query)
+	}
+}
+
+func TestRuleParserPreservesNativeValidation(t *testing.T) {
+	p := NewRuleParser(parser.Options{})
+	for _, input := range []string{"up[5m]", "geo_temperature_celsius", "geo_count(geo_latest(fire, 10m)) > 3"} {
+		_, err := p.ParseExpr(input)
+		require.NoError(t, err, input)
+	}
+	for _, input := range []string{"geo_latest(fire, 10m)", "geo_join(geo_latest(fire, 10m),up,\"region\")", "geo_count(geo_latest(fire, 10m))[5m:]"} {
+		_, err := p.ParseExpr(input)
+		require.Error(t, err, input)
+	}
+	for _, input := range []string{"geo_temperature_celsius", `up{source="geo_count"}`, `"geo_latest"`} {
+		ast, err := p.ParseExpr(input)
+		require.NoError(t, err)
+		require.False(t, HasGeo(ast), input)
 	}
 }

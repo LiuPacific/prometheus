@@ -198,29 +198,6 @@ type RuleNode struct {
 	Annotations   map[string]string `yaml:"annotations,omitempty"`
 }
 
-func validateRuleExpression(p parser.Parser, input string) error {
-	expr, err := p.ParseExpr(input)
-	if err != nil {
-		return err
-	}
-	if err := parser.ValidateNumericRoot(expr); err != nil {
-		return err
-	}
-	if typ := expr.Type(); typ == parser.ValueTypeVector || typ == parser.ValueTypeScalar {
-		return nil
-	}
-	// A subquery can wrap a valid Geo count and change its result to a matrix.
-	// Keep the established validation behavior for expressions without Geo.
-	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
-		if call, ok := node.(*parser.Call); ok && parser.IsGeoProjection(call) {
-			pos := expr.PositionRange()
-			err = fmt.Errorf("rule expression at bytes %d..%d must return a scalar or instant vector, got %s", pos.Start, pos.End, expr.Type())
-		}
-		return err
-	})
-	return err
-}
-
 // Validate the rule and return a list of encountered errors.
 func (r *Rule) Validate(node RuleNode, nameValidationScheme model.ValidationScheme, p parser.Parser) (nodes []WrappedError) {
 	if r.Record != "" && r.Alert != "" {
@@ -243,7 +220,7 @@ func (r *Rule) Validate(node RuleNode, nameValidationScheme model.ValidationSche
 			err:  errors.New("field 'expr' must be set in rule"),
 			node: &node.Expr,
 		})
-	} else if err := validateRuleExpression(p, r.Expr); err != nil {
+	} else if _, err := p.ParseExpr(r.Expr); err != nil {
 		nodes = append(nodes, WrappedError{
 			err:  fmt.Errorf("could not parse expression: %w", err),
 			node: &node.Expr,

@@ -17,6 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/geo"
+	geoexpr "github.com/prometheus/prometheus/geo/expr"
+	"github.com/prometheus/prometheus/geo/queryservice"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
@@ -40,13 +42,21 @@ func (p *nativeQueryProbe) Exec(ctx context.Context) *promql.Result {
 func (p *nativeQueryProbe) Close() { p.closes++ }
 
 type nativeEngineProbe struct {
-	promql.QueryEngine
+	queryservice.Engine
+	timeout   time.Duration
 	calls     int
 	queryable storage.Queryable
 	query     string
 	at        time.Time
 	newErr    error
 	result    *nativeQueryProbe
+}
+
+func (p *nativeEngineProbe) EffectiveQueryTimeout() time.Duration {
+	if p.timeout == 0 {
+		return time.Second
+	}
+	return p.timeout
 }
 
 func (p *nativeEngineProbe) NewInstantQuery(_ context.Context, q storage.Queryable, _ promql.QueryOpts, qs string, t time.Time) (promql.Query, error) {
@@ -71,7 +81,7 @@ func TestJoinHTTPNativeBranchLifecycle(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	fanout := &storage.MockQueryable{}
 	sample := promql.Sample{Metric: labels.FromStrings("fleet", "east", "vehicle_id", "42"), F: 94.5}
-	p := parser.NewParser(parser.Options{EnableGeoFunctions: true})
+	p := geoexpr.NewParser(parser.Options{})
 	for _, tc := range []struct {
 		name            string
 		value           parser.Value
@@ -96,7 +106,7 @@ func TestJoinHTTPNativeBranchLifecycle(t *testing.T) {
 			q := &nativeQueryProbe{r: &promql.Result{Value: tc.value, Err: tc.execErr, Warnings: notes}}
 			engine := &nativeEngineProbe{result: q, newErr: tc.newErr}
 			snapshots := 0
-			h := NewQueryHandler(p, func() *geo.Query { snapshots++; return geo.NewQuery(store.Snapshot(), nil, geo.DefaultQueryLimits()) }, time.Second, 1, engine, fanout)
+			h := NewQueryHandler(queryservice.NewService(p, engine, fanout, func() *geo.Query { snapshots++; return geo.NewQuery(store.Snapshot(), nil, geo.DefaultQueryLimits()) }), 1)
 			b, err := json.Marshal(map[string]string{"query": expr, "time": tText})
 			require.NoError(t, err)
 			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/geo/v1/query", bytes.NewReader(b))

@@ -713,6 +713,39 @@ func TestCheckRulesWithFeatureFlag(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestCheckIndependentGeoConfiguration(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "prometheus.yml")
+	geoFile := filepath.Join(dir, "geo.yml")
+	for _, tc := range []struct {
+		name, main, geo string
+		feature         bool
+		wantError       string
+	}{
+		{"valid", "{}", "metrics: {position: {geometry: point}}", true, ""},
+		{"old inline config", "geo: {metrics: {}}", "{}", true, "field geo not found"},
+		{"invalid receiver", "{}", "max_members: 0", true, "must be positive"},
+		{"requires feature", "{}", "{}", false, "requires --enable-feature=geo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(mainFile, []byte(tc.main), 0o600))
+			require.NoError(t, os.WriteFile(geoFile, []byte(tc.geo), 0o600))
+			args := []string{"-test.main", "--geo.config.file=" + geoFile}
+			if tc.feature {
+				args = append(args, "--enable-feature=geo")
+			}
+			out, err := exec.CommandContext(t.Context(), promtoolPath, append(args, "check", "config", mainFile)...).CombinedOutput()
+			if tc.wantError == "" {
+				require.NoError(t, err, "%s", out)
+			} else {
+				require.Error(t, err)
+				require.Contains(t, string(out), tc.wantError)
+			}
+		})
+	}
+}
+
 func TestCheckGeoRules(t *testing.T) {
 	t.Parallel()
 	const latest = `geo_latest(fire_hotspots{region="forest_17",source="satellite_a"}, 10m)`

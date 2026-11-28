@@ -4509,15 +4509,6 @@ func TestParseTime(t *testing.T) {
 		fail   bool
 		result time.Time
 	}{
-		{input: "NaN", fail: true},
-		{input: "+Inf", fail: true},
-		{input: "-Inf", fail: true},
-		{input: "1e16", fail: true},
-		{input: "-1e16", fail: true},
-		{input: "9223372036854776", fail: true},
-		{input: "-9223372036854776", fail: true},
-		{input: "9223372036854774", result: time.Unix(9223372036854774, 0)},
-		{input: "-9223372036854774", result: time.Unix(-9223372036854774, 0)},
 		{
 			input: "",
 			fail:  true,

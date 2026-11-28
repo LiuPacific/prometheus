@@ -21,8 +21,7 @@ import {
   lightTheme,
   promqlHighlighter,
 } from "../codemirror/theme";
-import { useGeoFunctions } from "../api/api";
-import { LanguageType, PromQLExtension } from "@prometheus-io/codemirror-promql";
+import { PromQLExtension } from "@prometheus-io/codemirror-promql";
 import { LabelBadges } from "./LabelBadges";
 import { useSettings } from "../state/settingsSlice";
 import { actionIconStyle, badgeIconStyle } from "../styles";
@@ -32,7 +31,6 @@ const promqlExtension = new PromQLExtension();
 const RuleDefinition: FC<{ rule: Rule }> = ({ rule }) => {
   const theme = useComputedColorScheme();
   const { pathPrefix } = useSettings();
-  const enableGeoFunctions = useGeoFunctions();
 
   return (
     <>
@@ -47,7 +45,7 @@ const RuleDefinition: FC<{ rule: Rule }> = ({ rule }) => {
             syntaxHighlighting(
               theme === "light" ? promqlHighlighter : darkPromqlHighlighter
             ),
-            promqlExtension.asExtension(LanguageType.PromQL, enableGeoFunctions),
+            promqlExtension.asExtension(),
             EditorView.lineWrapping,
           ]}
         />

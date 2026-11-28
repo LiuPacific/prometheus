@@ -17,12 +17,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/expr"
+	"github.com/prometheus/prometheus/geo/queryservice"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 )
 
 func TestRejectInvalidMapRequestsBeforeStorage(t *testing.T) {
-	p := parser.NewParser(parser.Options{EnableGeoFunctions: true})
-	handler := NewQueryHandler(p, func() *geo.Query { t.Fatal("invalid request opened storage"); return nil }, time.Second, 1, nil, nil)
+	p := expr.NewParser(parser.Options{})
+	handler := NewQueryHandler(queryservice.NewService(p, &nativeEngineProbe{}, nil, func() *geo.Query { t.Fatal("invalid request opened storage"); return nil }), 1)
 	const valid = `{"query":"geo_raw(x[10m])","time":"2026-11-28T10:00:00Z"}`
 	for _, tc := range []struct {
 		name, method, media, body string
@@ -36,8 +39,13 @@ func TestRejectInvalidMapRequestsBeforeStorage(t *testing.T) {
 		{"extra_field", "POST", "application/json", `{"query":"x","limit":1}`, 400},
 		{"multiple_bodies", "POST", "application/json", valid + valid, 400},
 		{"oversize", "POST", "application/json", strings.Repeat(" ", maxRequestBytes) + valid, 413},
-		{"scalar", "POST", "application/json", strings.ReplaceAll(valid, "geo_raw(x[10m])", "42"), 400},
-		{"count", "POST", "application/json", strings.ReplaceAll(valid, "geo_raw(x[10m])", "geo_count(geo_latest(x,10m))"), 400},
+		{"incomplete_range", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z"}`, 400},
+		{"range_and_time", "POST", "application/json", strings.Replace(valid, "}", `,"step":"1s"}`, 1), 400},
+		{"null_time", "POST", "application/json", strings.Replace(valid, "}", `,"end":null}`, 1), 400},
+		{"range_geometry", "POST", "application/json", `{"query":"geo_raw(x[10m])","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"5m"}`, 400},
+		{"range_step_type", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":5}`, 400},
+		{"range_step_zero", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"0s"}`, 400},
+		{"range_too_many_steps", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"1ms"}`, 400},
 		{"invalid_geo_shape", "POST", "application/json", strings.ReplaceAll(valid, "geo_raw(x[10m])", "geo_latest(x[1m],1s)"), 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,7 +70,7 @@ func TestQueryErrors(t *testing.T) {
 }
 
 func TestQueryCancellationAndReadTimeout(t *testing.T) {
-	p := parser.NewParser(parser.Options{EnableGeoFunctions: true})
+	p := expr.NewParser(parser.Options{})
 	open := func() *geo.Query { t.Fatal("canceled request opened storage"); return nil }
 	for _, tc := range []struct {
 		name     string
@@ -83,11 +91,65 @@ func TestQueryCancellationAndReadTimeout(t *testing.T) {
 			r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", iotest.ErrReader(os.ErrDeadlineExceeded))
 			r.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
-			NewQueryHandler(p, open, tc.timeout, 1, nil, nil).ServeHTTP(w, r)
+			NewQueryHandler(queryservice.NewService(p, &nativeEngineProbe{timeout: tc.timeout}, nil, open), 1).ServeHTTP(w, r)
 			require.Equal(t, http.StatusServiceUnavailable, w.Code)
 			var result struct{ ErrorType string }
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
 			require.Equal(t, tc.want, result.ErrorType)
 		})
+	}
+}
+
+type slowParser struct {
+	parser.Parser
+	delay time.Duration
+}
+
+func (p slowParser) ParseExpr(text string) (parser.Expr, error) {
+	time.Sleep(p.delay)
+	return p.Parser.ParseExpr(text)
+}
+
+func TestEntryDeadlineIncludesClassification(t *testing.T) {
+	// The native constructor is never reached, even when parsing returns a
+	// syntax error after the budget elapsed. Exercise both service entry points.
+	p := slowParser{expr.NewParser(parser.Options{}), 20 * time.Millisecond}
+	engine := &nativeEngineProbe{timeout: time.Millisecond}
+	s := queryservice.NewService(p, engine, nil, nil)
+	body := strings.NewReader(`{"query":"(", "time":"1970-01-01T00:00:00Z"}`)
+	r := httptest.NewRequest(http.MethodPost, "/", body)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	NewQueryHandler(s, 1).ServeHTTP(w, r)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.Contains(t, w.Body.String(), `"errorType":"timeout"`)
+	_, err := s.RuleQuery(nil, nil)(t.Context(), "up", time.Now())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, engine.calls)
+}
+
+func TestEntryDeadlineFollowsReloadAndCaller(t *testing.T) {
+	p := expr.NewParser(parser.Options{})
+	q := &nativeQueryProbe{r: &promql.Result{Value: promql.Vector{}}}
+	engine := &nativeEngineProbe{result: q}
+	handler := NewQueryHandler(queryservice.NewService(p, engine, nil, nil), 1)
+	for _, tc := range []struct{ server, caller time.Duration }{
+		{10 * time.Minute, time.Hour},
+		{2 * time.Hour, 3 * time.Hour},
+		{time.Hour, 5 * time.Minute},
+	} {
+		engine.timeout = tc.server
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), tc.caller)
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", strings.NewReader(`{"query":"up","time":"1970-01-01T00:00:00Z"}`))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		cancel()
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		d, ok := q.ctx.Deadline()
+		require.True(t, ok)
+		expect := min(tc.server, tc.caller)
+		require.WithinDuration(t, start.Add(expect), d, time.Second)
 	}
 }

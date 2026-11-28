@@ -36,9 +36,9 @@ func TestGeoRuleRestoreHTTP(t *testing.T) {
 `, expr, expr)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "rules.yml"), []byte(rules), 0o600))
 	config := filepath.Join(dir, "prometheus.yml")
-	require.NoError(t, os.WriteFile(config, []byte(`rule_files: [rules.yml]
-geo:
-  metrics:
+	require.NoError(t, os.WriteFile(config, []byte("rule_files: [rules.yml]\n"), 0o600))
+	geoConfig := filepath.Join(dir, "geo.yml")
+	require.NoError(t, os.WriteFile(geoConfig, []byte(`metrics:
     fire_hotspots:
       geometry: multipoint
       identity_labels: [region, source]
@@ -46,7 +46,7 @@ geo:
 	addr := fmt.Sprintf("127.0.0.1:%d", testutil.RandomUnprivilegedPort(t))
 	api := geoTestAPI{base: "http://" + addr, client: &http.Client{Timeout: 5 * time.Second}}
 	args := []string{
-		"--config.file=" + config, "--web.listen-address=" + addr, "--web.enable-geo-receiver",
+		"--config.file=" + config, "--geo.config.file=" + geoConfig, "--web.listen-address=" + addr, "--web.enable-geo-receiver",
 		"--storage.geo.path=" + filepath.Join(dir, "geo"), "--storage.tsdb.path=" + filepath.Join(dir, "tsdb"),
 		"--rules.alert.for-grace-period=1s", "--rules.alert.for-outage-tolerance=1m",
 	}

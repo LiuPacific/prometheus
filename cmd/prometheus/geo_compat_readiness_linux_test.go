@@ -56,11 +56,13 @@ func TestGeoCompatibilityRecoveryReadiness(t *testing.T) {
 	dir := t.TempDir()
 	geoDir, tsDir := filepath.Join(dir, "geo"), filepath.Join(dir, "tsdb")
 	cfg := filepath.Join(dir, "prometheus.yml")
-	require.NoError(t, os.WriteFile(cfg, []byte("geo:\n  metrics:\n    vehicle_position: {geometry: point}\n    fire_hotspots: {geometry: multipoint}\n"), 0o600))
+	require.NoError(t, os.WriteFile(cfg, []byte("{}\n"), 0o600))
+	geoConfig := filepath.Join(dir, "geo.yml")
+	require.NoError(t, os.WriteFile(geoConfig, []byte("metrics:\n    vehicle_position: {geometry: point}\n    fire_hotspots: {geometry: multipoint}\n"), 0o600))
 	addr := fmt.Sprintf("127.0.0.1:%d", testutil.RandomUnprivilegedPort(t))
 	api := geoTestAPI{base: "http://" + addr + "/geo-compat", client: &http.Client{Timeout: 2 * time.Second}}
 	binary := os.Getenv("GEOPROMETHEUS_TEST_BINARY")
-	args := []string{"--config.file=" + cfg, "--web.listen-address=" + addr, "--web.route-prefix=/geo-compat", "--web.enable-geo-receiver", "--web.enable-remote-write-receiver", "--storage.geo.path=" + geoDir, "--storage.tsdb.path=" + tsDir}
+	args := []string{"--config.file=" + cfg, "--geo.config.file=" + geoConfig, "--web.listen-address=" + addr, "--web.route-prefix=/geo-compat", "--web.enable-geo-receiver", "--web.enable-remote-write-receiver", "--storage.geo.path=" + geoDir, "--storage.tsdb.path=" + tsDir}
 	stop := sync.OnceFunc(startGeoTestServer(t, binary, args, api.base, api.client))
 	t.Cleanup(stop)
 	now := time.Now().Truncate(time.Millisecond)
@@ -147,7 +149,7 @@ func TestGeoCompatibilityRecoveryReadiness(t *testing.T) {
 	}{
 		{"native_block_sample", old, "11"}, {"native_wal_sample", now, "17"}, {"geo_count(geo_latest(fire_hotspots,1m))", now, "3"},
 	} {
-		v := api.instant(t, tc.expr, tc.when)
+		v := api.projectInstant(t, tc.expr, tc.when)
 		require.Len(t, v, 1)
 		require.Equal(t, tc.want, v[0].Value[1])
 	}

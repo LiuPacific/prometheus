@@ -13,6 +13,7 @@ Tooling for the Prometheus monitoring system.
 | <code class="text-nowrap">--version</code> | Show application version. |
 | <code class="text-nowrap">--experimental</code> | Enable experimental commands. |
 | <code class="text-nowrap">--enable-feature</code> <code class="text-nowrap">...</code> | Comma separated feature names to enable. Valid options: promql-experimental-functions, promql-delayed-name-removal, promql-unquoted-utf8-names, geo. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details |
+| <code class="text-nowrap">--geo.config.file</code> | Independent Geo receiver configuration to validate with check config. Requires --enable-feature=geo. |
 
 
 

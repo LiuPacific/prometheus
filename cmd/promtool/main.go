@@ -51,6 +51,8 @@ import (
 	"github.com/prometheus/prometheus/discovery/file"
 	"github.com/prometheus/prometheus/discovery/kubernetes"
 	"github.com/prometheus/prometheus/discovery/targetgroup"
+	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/expr"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/rulefmt"
 	"github.com/prometheus/prometheus/notifier"
@@ -326,6 +328,8 @@ func main() {
 
 	featureList := app.Flag("enable-feature", "Comma separated feature names to enable. Valid options: promql-experimental-functions, promql-delayed-name-removal, promql-unquoted-utf8-names, geo. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details").Default("").Strings()
 
+	geoConfigFile := app.Flag("geo.config.file", "Independent Geo receiver configuration to validate with check config. Requires --enable-feature=geo.").PlaceHolder("<filename>").String()
+
 	documentationCmd := app.Command("write-documentation", "Generate command line documentation. Internal use.").Hidden()
 
 	parsedCmd := kingpin.MustParse(app.Parse(os.Args[1:]))
@@ -363,11 +367,12 @@ func main() {
 		}
 	}
 
+	var geoEnabled bool
 	for _, f := range *featureList {
 		for o := range strings.SplitSeq(f, ",") {
 			switch o {
 			case "geo":
-				promtoolParserOpts.EnableGeoFunctions = true
+				geoEnabled = true
 			case "promql-unquoted-utf8-names":
 				promtoolParserOpts.EnableUnquotedUTF8Names = true
 			case "promql-experimental-functions":
@@ -388,13 +393,25 @@ func main() {
 		}
 	}
 	promtoolParser := parser.NewParser(promtoolParserOpts)
+	ruleParser := promtoolParser
+	if geoEnabled {
+		ruleParser = expr.NewRuleParser(promtoolParserOpts)
+	}
+	if *geoConfigFile != "" {
+		if !geoEnabled || parsedCmd != checkConfigCmd.FullCommand() || *agentMode {
+			kingpin.Fatalf("--geo.config.file requires --enable-feature=geo and server-mode check config")
+		}
+		if _, _, err := geo.LoadReceiverConfig(*geoConfigFile); err != nil {
+			kingpin.Fatalf("%v", err)
+		}
+	}
 
 	switch parsedCmd {
 	case sdCheckCmd.FullCommand():
 		os.Exit(CheckSD(*sdConfigFile, *sdJobName, *sdTimeout, prometheus.DefaultRegisterer))
 
 	case checkConfigCmd.FullCommand():
-		os.Exit(CheckConfig(*agentMode, *checkConfigSyntaxOnly, newConfigLintConfig(*checkConfigLint, *checkConfigLintFatal, *checkConfigIgnoreUnknownFields, model.UTF8Validation, model.Duration(*checkLookbackDelta)), promtoolParser, *configFiles...))
+		os.Exit(CheckConfig(*agentMode, *checkConfigSyntaxOnly, newConfigLintConfig(*checkConfigLint, *checkConfigLintFatal, *checkConfigIgnoreUnknownFields, model.UTF8Validation, model.Duration(*checkLookbackDelta)), ruleParser, *configFiles...))
 
 	case checkServerHealthCmd.FullCommand():
 		os.Exit(checkErr(CheckServerStatus(serverURL, checkHealth, httpRoundTripper)))
@@ -406,7 +423,7 @@ func main() {
 		os.Exit(CheckWebConfig(*webConfigFiles...))
 
 	case checkRulesCmd.FullCommand():
-		os.Exit(CheckRules(newRulesLintConfig(*checkRulesLint, *checkRulesLintFatal, *checkRulesIgnoreUnknownFields, model.UTF8Validation), promtoolParser, *ruleFiles...))
+		os.Exit(CheckRules(newRulesLintConfig(*checkRulesLint, *checkRulesLintFatal, *checkRulesIgnoreUnknownFields, model.UTF8Validation), ruleParser, *ruleFiles...))
 
 	case checkMetricsCmd.FullCommand():
 		os.Exit(CheckMetrics(*checkMetricsExtended, *checkMetricsLint))

@@ -311,6 +311,7 @@ type QueryCostOpts interface {
 
 // query implements the Query interface.
 type query struct {
+	projections ProjectionProvider
 	// Underlying data provider.
 	queryable storage.Queryable
 	// The original query string.
@@ -505,9 +506,6 @@ type EngineOpts struct {
 
 	// Parser is the PromQL parser instance used for parsing expressions.
 	Parser parser.Parser
-
-	// GeoQuery opens one spatial read snapshot for an expression with Geo projections.
-	GeoQuery func() GeoQueryFunc
 }
 
 // Engine handles the lifetime of queries from beginning to end.
@@ -530,7 +528,6 @@ type Engine struct {
 	useStartTimestamps       bool
 	enableQueryCost          bool
 	parser                   parser.Parser
-	geoQuery                 func() GeoQueryFunc
 
 	// queryLimitsLock guards the reloadable query-cost limits below.
 	queryLimitsLock  sync.RWMutex
@@ -558,6 +555,19 @@ func (ng *Engine) queryLimits() (maxSeries, maxSamplesRead uint64, maxQueryDurat
 	ng.queryLimitsLock.RLock()
 	defer ng.queryLimitsLock.RUnlock()
 	return ng.maxSeries, ng.maxSamplesRead, ng.maxQueryDuration
+}
+
+// EffectiveQueryTimeout returns the current server-wide duration ceiling for a
+// new query without per-query overrides. Callers doing work before query
+// construction can use it to bound the whole operation, including that work.
+func (ng *Engine) EffectiveQueryTimeout() time.Duration {
+	if ng.enableQueryCost {
+		_, _, limit := ng.queryLimits()
+		if limit > 0 {
+			return limit
+		}
+	}
+	return ng.timeout
 }
 
 // NewEngine returns a new engine.
@@ -739,7 +749,6 @@ func NewEngine(opts EngineOpts) *Engine {
 		useStartTimestamps:       opts.UseStartTimestamps,
 		enableQueryCost:          opts.EnableQueryCost,
 		parser:                   opts.Parser,
-		geoQuery:                 opts.GeoQuery,
 	}
 }
 
@@ -782,53 +791,15 @@ func (ng *Engine) SetQueryLogger(l QueryLogger) {
 
 // NewInstantQuery returns an evaluation query for the given expression at the given time.
 func (ng *Engine) NewInstantQuery(ctx context.Context, q storage.Queryable, opts QueryOpts, qs string, ts time.Time) (Query, error) {
-	pExpr, qry, err := ng.newQuery(q, qs, opts, ts, ts, 0*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	if ng.enableQueryCost {
-		var cancel context.CancelFunc
-		ctx, cancel = qry.executionContext(ctx)
-		defer cancel()
-		defer func() { ng.observeQueryRejection(ctx, err) }()
-	}
-	finishQueue, err := ng.queueActive(ctx, qry)
-	if err != nil {
-		if ng.enableQueryCost {
-			err = contextErr(err, env)
-		}
-		return nil, err
-	}
-	defer finishQueue()
-	if ng.enableQueryCost {
-		if contextError := contextDone(ctx, env); contextError != nil {
-			err = contextError
-			return nil, err
-		}
-	}
-	expr, err := ng.parser.ParseExpr(qs)
-	err = qry.constructionError(ctx, err)
-	if err != nil {
-		return nil, err
-	}
-	err = qry.constructionError(ctx, ng.validateOpts(expr))
-	if err != nil {
-		return nil, err
-	}
-	*pExpr, err = PreprocessExpr(expr, ts, ts, 0)
-	if ng.enableQueryCost {
-		if contextError := contextDone(ctx, env); contextError != nil {
-			err = contextError
-			return nil, err
-		}
-	}
-
-	return qry, err
+	return ng.newEvalQuery(ctx, q, opts, qs, ts, ts, 0, false, nil, nil)
 }
 
-// NewRangeQuery returns an evaluation query for the given time range and with
-// the resolution set by the interval.
+// NewRangeQuery returns an evaluation query for the given time range and resolution.
 func (ng *Engine) NewRangeQuery(ctx context.Context, q storage.Queryable, opts QueryOpts, qs string, start, end time.Time, interval time.Duration) (Query, error) {
+	return ng.newEvalQuery(ctx, q, opts, qs, start, end, interval, true, nil, nil)
+}
+
+func (ng *Engine) newEvalQuery(ctx context.Context, q storage.Queryable, opts QueryOpts, qs string, start, end time.Time, interval time.Duration, ranged bool, expr parser.Expr, provider ProjectionProvider) (Query, error) {
 	pExpr, qry, err := ng.newQuery(q, qs, opts, start, end, interval)
 	if err != nil {
 		return nil, err
@@ -853,7 +824,18 @@ func (ng *Engine) NewRangeQuery(ctx context.Context, q storage.Queryable, opts Q
 			return nil, err
 		}
 	}
-	expr, err := ng.parser.ParseExpr(qs)
+	if expr == nil {
+		expr, err = ng.parser.ParseExpr(qs)
+	} else {
+		// The supplied parser may also define result types that its caller
+		// evaluates outside the PromQL engine.
+		switch expr.Type() {
+		case parser.ValueTypeScalar, parser.ValueTypeVector, parser.ValueTypeMatrix, parser.ValueTypeString:
+		default:
+			err = fmt.Errorf("unsupported expression type %q for numeric evaluation", expr.Type())
+		}
+	}
+	qry.projections = provider
 	err = qry.constructionError(ctx, err)
 	if err != nil {
 		return nil, err
@@ -862,7 +844,7 @@ func (ng *Engine) NewRangeQuery(ctx context.Context, q storage.Queryable, opts Q
 	if err != nil {
 		return nil, err
 	}
-	if expr.Type() != parser.ValueTypeVector && expr.Type() != parser.ValueTypeScalar {
+	if ranged && expr.Type() != parser.ValueTypeVector && expr.Type() != parser.ValueTypeScalar {
 		return nil, fmt.Errorf("invalid expression type %q for range query, must be Scalar or instant Vector", parser.DocumentedType(expr.Type()))
 	}
 	*pExpr, err = PreprocessExpr(expr, start, end, interval)
@@ -1012,9 +994,6 @@ var (
 )
 
 func (ng *Engine) validateOpts(expr parser.Expr) error {
-	if err := parser.ValidateNumericRoot(expr); err != nil {
-		return err
-	}
 	if ng.enableAtModifier && ng.enableNegativeOffset {
 		return nil
 	}
@@ -1261,9 +1240,9 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 		}()
 	}
 	prepareSpanTimer, ctxPrepare := query.stats.GetSpanTimer(ctx, stats.QueryPreparationTime, ng.metrics.queryPrepareTime, ng.metrics.queryPrepareTimeHistogram)
-	bounds := findStorageSelectors(s)
+	bounds := findStorageSelectors(s, query.projections)
 	mint, maxt := bounds.mint, bounds.maxt
-	geo, err := prepareGeoEvaluation(s, bounds.geo, ng.geoQuery)
+	projections, err := bindProjections(ctxPrepare, query.projections, bounds.projections, s)
 	if err != nil {
 		prepareSpanTimer.Finish()
 		return nil, nil, err
@@ -1274,7 +1253,7 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 		attribute.Int64("maxt", maxt),
 	))
 	querier := storage.NoopQuerier()
-	if bounds.native || geo == nil {
+	if bounds.native || projections == nil {
 		querier, err = query.queryable.Querier(mint, maxt)
 	}
 	if err != nil {
@@ -1287,7 +1266,7 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 	querierSpan.End()
 	defer querier.Close()
 
-	ng.populateSeries(ctxPrepare, querier, s)
+	ng.populateSeries(ctxPrepare, querier, s, query.projections)
 	prepareSpanTimer.Finish()
 
 	// Modify the offset of vector and matrix selectors for the @ modifier
@@ -1303,7 +1282,7 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 			interval:                 1,
 			maxSamples:               ng.maxSamplesPerQuery,
 			budget:                   budget,
-			geo:                      geo,
+			projections:              projections,
 			logger:                   ng.logger,
 			lookbackDelta:            s.LookbackDelta,
 			samplesStats:             query.sampleStats,
@@ -1366,7 +1345,7 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 		interval:                 durationMilliseconds(s.Interval),
 		maxSamples:               ng.maxSamplesPerQuery,
 		budget:                   budget,
-		geo:                      geo,
+		projections:              projections,
 		logger:                   ng.logger,
 		lookbackDelta:            s.LookbackDelta,
 		samplesStats:             query.sampleStats,
@@ -1437,32 +1416,32 @@ func subqueryTimes(path []parser.Node) (time.Duration, time.Duration, *int64) {
 }
 
 // FindMinMaxTime returns the earliest and latest timestamps in milliseconds that
-// the statement will read from the native queryable. Spatial selectors have their own read view.
+// the statement will read from the native queryable. This includes only selectors served by the native storage.
 // This takes into account offsets, @ modifiers, and range selectors.
 // If the statement does not select series, then FindMinMaxTime returns (0, 0).
 func FindMinMaxTime(s *parser.EvalStmt) (int64, int64) {
-	bounds := findStorageSelectors(s)
+	bounds := findStorageSelectors(s, nil)
 	return bounds.mint, bounds.maxt
 }
 
 type storageSelectors struct {
-	mint, maxt int64
-	native     bool
-	geo        []*parser.Call
+	mint, maxt  int64
+	native      bool
+	projections []*parser.Call
 }
 
-func findStorageSelectors(s *parser.EvalStmt) storageSelectors {
+func findStorageSelectors(s *parser.EvalStmt, provider ProjectionProvider) storageSelectors {
 	var bounds storageSelectors
 	var minTimestamp, maxTimestamp int64 = math.MaxInt64, math.MinInt64
 	// Whenever a MatrixSelector is evaluated, evalRange is set to the corresponding range.
 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
 	// the variable.
 	var evalRange time.Duration
-	inspectStorageSelectors(s.Expr, func(node parser.Node, path []parser.Node) {
+	inspectStorageSelectors(s.Expr, provider, func(node parser.Node, path []parser.Node) {
 		switch n := node.(type) {
 		case *parser.Call:
-			if parser.IsGeoProjection(n) {
-				bounds.geo = append(bounds.geo, n)
+			if provider != nil && provider.IsProjection(n) {
+				bounds.projections = append(bounds.projections, n)
 				break
 			}
 			if n.Func.Name != "info" {
@@ -1575,13 +1554,13 @@ func (ng *Engine) getLastSubqueryInterval(path []parser.Node) time.Duration {
 	return interval
 }
 
-func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt) {
+func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s *parser.EvalStmt, provider ProjectionProvider) {
 	// Whenever a MatrixSelector is evaluated, evalRange is set to the corresponding range.
 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
 	// the variable.
 	var evalRange time.Duration
 
-	inspectStorageSelectors(s.Expr, func(node parser.Node, path []parser.Node) {
+	inspectStorageSelectors(s.Expr, provider, func(node parser.Node, path []parser.Node) {
 		switch n := node.(type) {
 		case *parser.VectorSelector:
 			start, end := getTimeRangesForSelector(s, n, path, evalRange)
@@ -1753,7 +1732,7 @@ type evaluator struct {
 	currentSamples int
 	// Budget is shared with child evaluators; nil disables cost enforcement.
 	budget                   *queryBudget
-	geo                      *geoEvaluation
+	projections              map[*parser.Call]StepProjection
 	logger                   *slog.Logger
 	lookbackDelta            time.Duration
 	samplesStats             *stats.QuerySamples
@@ -2592,7 +2571,7 @@ func (ev *evaluator) runSubquery(ctx context.Context, e *parser.SubqueryExpr) (p
 		currentSamples:           ev.currentSamples,
 		maxSamples:               ev.maxSamples,
 		budget:                   ev.budget,
-		geo:                      ev.geo,
+		projections:              ev.projections,
 		logger:                   ev.logger,
 		lookbackDelta:            ev.lookbackDelta,
 		samplesStats:             childStats,
@@ -2751,8 +2730,8 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		return result, warnings
 
 	case *parser.Call:
-		if parser.IsGeoProjection(e) {
-			return ev.evalGeo(ctx, e)
+		if project := ev.projections[e]; project != nil {
+			return ev.evalProjection(ctx, project)
 		}
 		call := FunctionCalls[e.Func.Name]
 		if e.Func.Name == "timestamp" || e.Func.Name == "start_timestamp" {
@@ -3228,7 +3207,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 			currentSamples:           ev.currentSamples,
 			maxSamples:               ev.maxSamples,
 			budget:                   ev.budget,
-			geo:                      ev.geo,
+			projections:              ev.projections,
 			logger:                   ev.logger,
 			lookbackDelta:            ev.lookbackDelta,
 			samplesStats:             ev.samplesStats.NewChild(),

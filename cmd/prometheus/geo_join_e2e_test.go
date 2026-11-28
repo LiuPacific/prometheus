@@ -36,7 +36,7 @@ func openGeoTestAPI(t *testing.T, config, dir string) geoTestAPI {
 	t.Helper()
 	addr := fmt.Sprintf("127.0.0.1:%d", testutil.RandomUnprivilegedPort(t))
 	api := geoTestAPI{base: "http://" + addr + "/spatial", client: &http.Client{Timeout: 8 * time.Second}}
-	args := []string{"--config.file=" + config, "--web.listen-address=" + addr, "--web.route-prefix=/spatial", "--web.enable-lifecycle", "--web.enable-remote-write-receiver", "--web.enable-geo-receiver", "--storage.geo.path=" + filepath.Join(dir, "geo"), "--storage.tsdb.path=" + filepath.Join(dir, "tsdb")}
+	args := []string{"--config.file=" + config, "--geo.config.file=" + filepath.Join(dir, "geo.yml"), "--query.max-concurrency=1", "--web.listen-address=" + addr, "--web.route-prefix=/spatial", "--web.enable-lifecycle", "--web.enable-remote-write-receiver", "--web.enable-geo-receiver", "--storage.geo.path=" + filepath.Join(dir, "geo"), "--storage.tsdb.path=" + filepath.Join(dir, "tsdb")}
 	stop := startGeoTestServer(t, os.Getenv("GEOPROMETHEUS_TEST_BINARY"), args, api.base, api.client)
 	t.Cleanup(stop)
 	return api
@@ -85,6 +85,16 @@ func (a geoTestAPI) instant(t *testing.T, expr string, at time.Time) []geoTestSa
 	t.Helper()
 	params := url.Values{"query": {expr}, "time": {at.UTC().Format(time.RFC3339Nano)}}
 	raw := a.request(t, http.MethodGet, "/api/v1/query?"+params.Encode(), nil, nil, 200)
+	return geoSamples(t, raw)
+}
+
+func (a geoTestAPI) projectInstant(t *testing.T, expr string, at time.Time) []geoTestSample {
+	t.Helper()
+	return geoSamples(t, a.mapAt(t, expr, at, http.StatusOK))
+}
+
+func geoSamples(t *testing.T, raw []byte) []geoTestSample {
+	t.Helper()
 	var reply struct {
 		Data struct{ Result []geoTestSample }
 	}
@@ -95,7 +105,8 @@ func (a geoTestAPI) instant(t *testing.T, expr string, at time.Time) []geoTestSa
 func TestGeoJoinHTTP(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "prometheus.yml")
-	require.NoError(t, os.WriteFile(cfg, []byte("geo:\n  metrics:\n    vehicle_position:\n      geometry: point\n      identity_labels: [fleet, vehicle_id]\n      default_crs: 'OGC:CRS84'\n"), 0o600))
+	require.NoError(t, os.WriteFile(cfg, []byte("{}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "geo.yml"), []byte("metrics:\n    vehicle_position:\n      geometry: point\n      identity_labels: [fleet, vehicle_id]\n      default_crs: 'OGC:CRS84'\n"), 0o600))
 	api := openGeoTestAPI(t, cfg, dir)
 	at := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
 	vehicle := func(fleet, version string, age time.Duration, x float64) *writepb.Series {
@@ -140,16 +151,14 @@ func TestGeoJoinHTTP(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(api.request(t, http.MethodGet, "/api/v1/features", nil, nil, http.StatusOK), &features))
 	for _, fn := range []string{"geo_latest", "geo_raw", "geo_bbox", "geo_attr_ge", "geo_attr_eq", "geo_count", "geo_count_over_time", "geo_join"} {
-		require.True(t, features.Data.Functions[fn], fn)
+		require.NotContains(t, features.Data.Functions, fn)
 	}
 	params := url.Values{"query": {join(geom, metric)}}
-	var formatted struct{ Data string }
-	require.NoError(t, json.Unmarshal(api.request(t, http.MethodGet, "/api/v1/format_query?"+params.Encode(), nil, nil, http.StatusOK), &formatted))
-	var joined, pretty joinReply
+	for _, endpoint := range []string{"format_query", "parse_query", "query"} {
+		api.request(t, http.MethodGet, "/api/v1/"+endpoint+"?"+params.Encode(), nil, nil, http.StatusBadRequest)
+	}
+	var joined joinReply
 	require.NoError(t, json.Unmarshal(api.mapAt(t, join(geom, metric), at, http.StatusOK), &joined))
-	require.NoError(t, json.Unmarshal(api.mapAt(t, formatted.Data, at, http.StatusOK), &pretty))
-	require.ElementsMatch(t, joined.Data.Rows, pretty.Data.Rows)
-	require.ElementsMatch(t, joined.Data.Diagnostics, pretty.Data.Diagnostics)
 	require.Equal(t, at.UnixMilli(), joined.Data.EvaluationMS)
 	require.Len(t, joined.Data.Rows, 2)
 	native := api.instant(t, metric, at)
@@ -197,7 +206,7 @@ func TestGeoJoinHTTP(t *testing.T) {
 		require.NotEmpty(t, failure.Error)
 		require.Nil(t, failure.Data)
 	}
-	num := api.instant(t, "("+metric+") and on (fleet,vehicle_id) (geo_count(geo_bbox("+geom+`,121,31,122,32,"OGC:CRS84")) > 0)`, at)
+	num := api.projectInstant(t, "("+metric+") and on (fleet,vehicle_id) (geo_count(geo_bbox("+geom+`,121,31,122,32,"OGC:CRS84")) > 0)`, at)
 	require.Len(t, num, 1)
 	require.Equal(t, "east", num[0].Metric["fleet"])
 	require.Equal(t, "94.5", num[0].Value[1])

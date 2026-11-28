@@ -23,14 +23,12 @@ export enum LanguageType {
   MetricName = 'MetricName',
 }
 
-export function promQLLanguage(top: LanguageType, enableGeoFunctions = false): LRLanguage {
+export function promQLLanguage(top: LanguageType): LRLanguage {
   return LRLanguage.define({
     parser: parser.configure({
-      top,
-      dialect: enableGeoFunctions ? 'geo' : '',
+      top: top,
     }),
     languageData: {
-      promqlGeoFunctions: enableGeoFunctions,
       closeBrackets: { brackets: ['(', '[', '{', "'", '"', '`'] },
       commentTokens: { line: '#' },
     },
@@ -85,8 +83,8 @@ export class PromQLExtension {
     this.complete.destroy?.();
   }
 
-  asExtension(languageType = LanguageType.PromQL, enableGeoFunctions = false): Extension {
-    const language = promQLLanguage(languageType, enableGeoFunctions);
+  asExtension(languageType = LanguageType.PromQL): Extension {
+    const language = promQLLanguage(languageType);
     let extension: Extension = [language];
     if (this.enableCompletion) {
       const completion = language.data.of({

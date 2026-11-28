@@ -97,9 +97,6 @@ scrape_configs:
   - targets: [%q]
 rule_files: [rules.yml]
 `, prefix, addr)
-			if tc.geo {
-				content += "geo:\n  metrics:\n    vehicle_position: {geometry: point}\n    fire_hotspots: {geometry: multipoint}\n"
-			}
 			require.NoError(t, os.WriteFile(cfg, []byte(content), 0o600))
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "rules.yml"), []byte("groups:\n- name: compat\n  rules:\n  - record: job:up:sum\n    expr: sum by(job) (up)\n"), 0o600))
 			args := []string{"--config.file=" + cfg, "--web.listen-address=" + addr, "--web.route-prefix=" + prefix, "--storage.tsdb.path=" + filepath.Join(dir, "tsdb")}
@@ -110,7 +107,9 @@ rule_files: [rules.yml]
 				args = append(args, "--storage.geo.path="+filepath.Join(dir, "geo"))
 			}
 			if tc.geo {
-				args = append(args, "--web.enable-geo-receiver")
+				geoConfig := filepath.Join(dir, "geo.yml")
+				require.NoError(t, os.WriteFile(geoConfig, []byte("metrics:\n  vehicle_position: {geometry: point}\n  fire_hotspots: {geometry: multipoint}\n"), 0o600))
+				args = append(args, "--web.enable-geo-receiver", "--geo.config.file="+geoConfig)
 			}
 			t.Cleanup(startGeoTestServer(t, tc.binary, args, api.base, api.client))
 			var build struct{ Data struct{ Version string } }
@@ -214,7 +213,7 @@ rule_files: [rules.yml]
 			require.NoError(t, err)
 			if tc.geo {
 				require.NoError(t, writepb.CheckAcknowledgement(r, 2))
-				v := api.instant(t, `geo_count(geo_latest(fire_hotspots,1m))`, now.Add(time.Second))
+				v := api.projectInstant(t, `geo_count(geo_latest(fire_hotspots,1m))`, now.Add(time.Second))
 				require.Len(t, v, 1)
 				require.Equal(t, "3", v[0].Value[1])
 			} else {
