@@ -20,6 +20,7 @@ import {
   APIQueryMetadata,
   SuccessAPIResponse,
   useAPIQuery,
+  useGeoFunctions,
   useSuspenseAPIQuery,
 } from "./api";
 
@@ -110,6 +111,23 @@ describe("API queries", () => {
       }
     },
   );
+
+  it.each([true, false])("reads the active server Geo dialect (%s)", async (enabled) => {
+    const data = { promql_functions: enabled ? { geo_join: true } : {} };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ status: "success", data }),
+      }),
+    );
+    const { result } = renderHook(() => useGeoFunctions(), { wrapper });
+    await waitFor(() =>
+      expect(client.getQueryState(["/features", undefined])?.status).toBe("success"),
+    );
+    expect(result.current).toBe(enabled);
+    expect(fetch).toHaveBeenCalledWith("/prometheus/api/v1/features", expect.anything());
+  });
 
   it("returns successful responses unchanged", async () => {
     const response = { status: "success", data: { value: 1 } };

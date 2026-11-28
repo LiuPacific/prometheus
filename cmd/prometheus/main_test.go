@@ -46,6 +46,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/geo"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/notifier"
 	"github.com/prometheus/prometheus/promql"
@@ -816,6 +817,7 @@ func TestModeSpecificFlags(t *testing.T) {
 		{"server", "--storage.tsdb.path", 0},
 		{"server", "--storage.agent.path", 3},
 		{"agent", "--storage.tsdb.path", 3},
+		{"agent", "--storage.geo.path", 3},
 	}
 
 	for _, tc := range testcases {
@@ -1261,6 +1263,13 @@ func TestReloadConfigLogLevel(t *testing.T) {
 		reloader: func(*config.Config) error {
 			return errors.New("failed to apply")
 		},
+	}, reloader{
+		name:                     "requires_success",
+		afterSuccessfulReloaders: true,
+		reloader: func(*config.Config) error {
+			t.Fatal("configuration must stay active when a previous reloader fails")
+			return nil
+		},
 	})
 	require.Error(t, err)
 	require.Equal(t, "debug", level.String())
@@ -1574,4 +1583,109 @@ func TestFeatureFlagsDocumented(t *testing.T) {
 	require.NotEmpty(t, docFlags)
 	require.True(t, slices.IsSorted(helpFlags))
 	require.ElementsMatch(t, helpFlags, docFlags)
+}
+
+func TestGeoStorageDirectories(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "existing")
+	require.NoError(t, os.Mkdir(target, 0o700))
+	alias := filepath.Join(dir, "alias")
+	require.NoError(t, os.Symlink(target, alias))
+	for _, tc := range []struct {
+		geo, tsdb string
+		overlap   bool
+	}{
+		{alias, target, true},
+		{filepath.Join(alias, "wal"), target, true},
+		{alias, filepath.Join(target, "new", "nested"), true},
+		{filepath.Join(dir, "storage"), filepath.Join(dir, "storage-geo"), false},
+	} {
+		err := checkGeoStoragePaths(tc.geo, tc.tsdb)
+		if tc.overlap {
+			require.ErrorContains(t, err, "overlap")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}
+
+func TestGeoShutdownDuringUpload(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	root := t.TempDir()
+	svc, err := openGeoService(ctx, filepath.Join(root, "geo"), filepath.Join(root, "tsdb"), geo.DefaultStoreOptions(), geo.DefaultReceiverOptions())
+	require.NoError(t, err)
+	server := httptest.NewServer(svc.withLifetime(svc.receiver))
+	defer server.Close()
+	body, writer := io.Pipe()
+	defer writer.Close()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, body)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/x-protobuf; proto=geoprometheus.write.v1.Request")
+	req.Header.Set("Content-Encoding", "snappy")
+
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		resp, err := server.Client().Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	require.Eventually(t, func() bool {
+		if !svc.inFlight.TryLock() {
+			return true
+		}
+		svc.inFlight.Unlock()
+		return false
+	}, 5*time.Second, time.Millisecond, "upload must be waiting for its body")
+
+	cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- svc.close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown blocked on an unfinished upload")
+	}
+	require.NoError(t, writer.Close())
+	<-clientDone
+
+	resp, err := server.Client().Post(server.URL, "", nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+}
+
+func TestGeoReceiverDisabled(t *testing.T) {
+	dir := t.TempDir()
+	geoDir := filepath.Join(dir, "geo")
+	configFile := filepath.Join(dir, "prometheus.yml")
+	require.NoError(t, os.WriteFile(configFile, []byte("geo: {metrics: {position: {geometry: point}}}"), 0o600))
+	port := testutil.RandomUnprivilegedPort(t)
+	server := prometheusCommandWithLogging(t, configFile, port,
+		"--storage.tsdb.path="+filepath.Join(dir, "metrics"), "--storage.geo.path="+geoDir)
+	require.NoError(t, server.Start())
+	waitForPrometheusReady(t, port)
+	base := "http://127.0.0.1:" + strconv.Itoa(port)
+	resp, err := http.Post(base+"/api/geo/v1/write", "", nil)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+	resp, err = http.Post(base+"/api/geo/v1/query", "application/json", nil)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+	resp, err = http.Get(base + "/api/v1/query?query=geo_count(geo_latest(position,1m))")
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	_, err = os.Stat(geoDir)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	resp, err = http.Get(base + "/api/v1/query?query=vector(1)")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
 }

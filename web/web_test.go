@@ -280,6 +280,8 @@ func TestRoutePrefix(t *testing.T) {
 		ScrapeManager:   nil,
 		RuleManager:     nil,
 		Notifier:        nil,
+		GeoWriteHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }),
+		GeoQueryHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
 		RoutePrefix:     "/prometheus",
 		EnableAdminAPI:  true,
 		ExternalURL: &url.URL{
@@ -327,8 +329,30 @@ func TestRoutePrefix(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 	cleanupTestResponse(t, resp)
 
+	geoURL := baseURL + opts.RoutePrefix + "/api/geo/v1/write"
+	resp, err = http.Post(geoURL, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	cleanupTestResponse(t, resp)
+
+	mapURL := baseURL + opts.RoutePrefix + "/api/geo/v1/query"
+	resp, err = http.Post(mapURL, "application/json", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	cleanupTestResponse(t, resp)
+
 	// Set to ready.
 	webHandler.SetReady(Ready)
+
+	resp, err = http.Post(mapURL, "application/json", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	cleanupTestResponse(t, resp)
+
+	resp, err = http.Post(geoURL, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	cleanupTestResponse(t, resp)
 
 	resp, err = http.Get(baseURL + opts.RoutePrefix + "/-/healthy")
 	require.NoError(t, err)

@@ -1,0 +1,45 @@
+// Copyright The Prometheus Authors
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package geoprometheus.write.v1;
+
+option go_package = "github.com/prometheus/prometheus/geo/writepb";
+
+// Request is the Snappy block-compressed payload of a Geo Remote Write POST.
+message Request {
+  reserved 1 to 5;
+  repeated Series series = 6;
+}
+
+message Series {
+  map<string, string> labels = 1;
+  repeated Observation observations = 2;
+}
+
+message Observation {
+  optional int64 timestamp_ms = 1;
+  map<string, Attribute> attrs = 2;
+  oneof geometry {
+    Point point = 3;
+    MultiPoint multipoint = 4;
+  }
+}
+
+message Point {
+  optional double x = 1;
+  optional double y = 2;
+  map<string, Attribute> attrs = 3;
+}
+
+message MultiPoint {
+  repeated Point points = 1;
+}
+
+message Attribute {
+  oneof value {
+    double number = 1;
+    string text = 2;
+  }
+}

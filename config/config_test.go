@@ -3766,3 +3766,40 @@ func TestGetScrapeConfigs_Loaded(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+func TestGeoConfig(t *testing.T) {
+	logger := promslog.NewNopLogger()
+	valid := `geo:
+  max_observations: 321
+  metrics:
+    position:
+      geometry: point
+      default_crs: OGC:CRS84
+      point_attributes: {speed: float64}
+      observation_attributes: {source: string}
+`
+	c, err := Load(valid, logger)
+	require.NoError(t, err)
+	opts := c.GeoReceiverOptions()
+	require.Equal(t, 321, opts.MaxObservations)
+	require.Positive(t, opts.MaxDecodedBytes)
+	require.Equal(t, "OGC:CRS84", opts.Metrics["position"].DefaultCRS)
+	require.Equal(t, "float64", opts.Metrics["position"].PointAttributes["speed"])
+	require.Equal(t, "string", opts.Metrics["position"].ObservationAttributes["source"])
+
+	for _, invalid := range []string{
+		"geo: {max_members: 0}",
+		"geo: {max_observations: -1}",
+		"geo: {bogus: 1}",
+		"geo: {metrics: {position: {geometry: polygon}}}",
+		"geo: {metrics: {position: {geometry: point, observation_attributes: {crs: float64}}}}",
+	} {
+		_, err := Load(invalid, logger)
+		require.Error(t, err, invalid)
+	}
+
+	path := filepath.Join(t.TempDir(), "prometheus.yml")
+	require.NoError(t, os.WriteFile(path, []byte(valid), 0o600))
+	_, err = LoadFile(path, true, logger)
+	require.ErrorContains(t, err, "geo is not allowed in agent mode")
+}

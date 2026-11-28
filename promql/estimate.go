@@ -144,12 +144,19 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 		evalRange time.Duration
 	)
 	var incomplete bool
+	var geoEstimateErr error
 	parser.Inspect(stmt.Expr, func(node parser.Node, path []parser.Node) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		switch n := node.(type) {
 		case *parser.Call:
+			if parser.IsGeoProjection(n) || n.Type() == parser.ValueTypeGeometry {
+				// Native sampling cannot measure a spatial read. Stop before
+				// opening a TSDB querier for any selectors inside the projection.
+				geoEstimateErr = errors.New("cost estimation of spatial queries is unavailable")
+				return geoEstimateErr
+			}
 			if n.Func.Name == "info" {
 				incomplete = true
 			}
@@ -194,6 +201,9 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 	})
 	if err := ctx.Err(); err != nil {
 		return CostEstimate{}, annos, err
+	}
+	if geoEstimateErr != nil {
+		return CostEstimate{}, annos, geoEstimateErr
 	}
 
 	if incomplete {

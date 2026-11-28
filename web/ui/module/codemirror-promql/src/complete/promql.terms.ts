@@ -69,6 +69,37 @@ export const atModifierTerms = [
   { label: 'end()', info: 'resolve to the end of the query', type: 'keyword' },
 ];
 
+export const geoFunctionTerms: Completion[] = [
+  { label: 'geo_latest', detail: '(selector, maxAge)', info: 'Select the latest observation per series within maxAge', type: 'function' },
+  { label: 'geo_raw', detail: '(rangeSelector)', info: 'Read all observations in the selected range', type: 'function' },
+  {
+    label: 'geo_bbox',
+    detail: '(geometry, minX, minY, maxX, maxY, crs)',
+    info: 'Keep members inside the bounding box in the specified CRS',
+    type: 'function',
+  },
+  {
+    label: 'geo_attr_ge',
+    detail: '(geometry, attribute, minimum)',
+    info: 'Keep members whose numeric attribute meets the minimum',
+    type: 'function',
+  },
+  { label: 'geo_attr_eq', detail: '(geometry, attribute, value)', info: 'Keep members whose string attribute equals the value', type: 'function' },
+  { label: 'geo_count', detail: '(instantGeometry)', info: 'Count members per series at the evaluation time', type: 'function' },
+  {
+    label: 'geo_count_over_time',
+    detail: '(historicalGeometry)',
+    info: 'Count members of all observations in the window per series',
+    type: 'function',
+  },
+  {
+    label: 'geo_join',
+    detail: '(instantGeometry, metricVector, key, …)',
+    info: 'Join latest geometry to a native instant vector by business labels at the map endpoint',
+    type: 'function',
+  },
+];
+
 export const functionIdentifierTerms = [
   {
     label: 'abs',

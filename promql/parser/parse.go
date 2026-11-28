@@ -29,7 +29,6 @@ import (
 
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
-	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
 	"github.com/prometheus/prometheus/util/features"
 	"github.com/prometheus/prometheus/util/strutil"
@@ -45,6 +44,8 @@ var parserPool = sync.Pool{
 type Options struct {
 	EnableExperimentalFunctions bool
 	EnableBinopFillModifiers    bool
+	// EnableGeoFunctions adds the Geo function signatures to this instance.
+	EnableGeoFunctions bool
 	// EnableUnquotedUTF8Names allows Unicode letters and non-leading dots in unquoted names.
 	EnableUnquotedUTF8Names bool
 	// Functions is the set of functions the parser accepts, keyed by name.
@@ -89,7 +90,12 @@ type promQLParser struct {
 func NewParser(opts Options) Parser {
 	// Copy the functions so that later changes to the caller's map
 	// cannot affect, or race with, parsing.
-	opts.Functions = maps.Clone(opts.Functions)
+	if opts.EnableGeoFunctions {
+		opts.Functions = maps.Clone(opts.functions())
+		maps.Copy(opts.Functions, geoFunctions)
+	} else {
+		opts.Functions = maps.Clone(opts.Functions)
+	}
 	return &promQLParser{options: opts}
 }
 
@@ -225,6 +231,16 @@ func (p *parser) parseExpr() (expr Expr, err error) {
 	// Only typecheck when there are no syntax errors.
 	if len(p.parseErrors) == 0 {
 		p.checkAST(expr)
+		if p.options.EnableGeoFunctions && len(p.parseErrors) == 0 {
+			switch expr.Type() {
+			case ValueTypeGeometry:
+				p.checkGeoPlan(expr)
+			case ValueTypeGeoJoin:
+				if _, err := compileGeoJoin(expr); err != nil {
+					p.addParseErr(err.PositionRange, err.Err)
+				}
+			}
+		}
 	}
 
 	if len(p.parseErrors) != 0 {
@@ -893,6 +909,9 @@ func (p *parser) checkAST(node Node) (typ ValueType) {
 				p.addParseErrf(arg.PositionRange(), "expected type %s in call to function %q, got %s", DocumentedType(n.Func.ArgTypes[i]), n.Func.Name, DocumentedType(t))
 			}
 		}
+		if p.options.EnableGeoFunctions && len(p.parseErrors) == 0 && IsGeoProjection(n) {
+			p.checkGeoPlan(n)
+		}
 
 	case *ParenExpr:
 		p.checkAST(n.Expr)
@@ -1144,9 +1163,11 @@ func (p *parser) setSmoothed(e Node) {
 
 // setTimestamp is used to set the timestamp from the @ modifier in the generated parser.
 func (p *parser) setTimestamp(e Node, ts float64) {
-	if math.IsInf(ts, -1) || math.IsInf(ts, 1) || math.IsNaN(ts) ||
-		ts >= float64(math.MaxInt64) || ts <= float64(math.MinInt64) {
+	// The input is in seconds, but the selector stores signed milliseconds.
+	ms := math.Round(ts * 1000)
+	if math.IsNaN(ms) || ms >= float64(math.MaxInt64) || ms < float64(math.MinInt64) {
 		p.addParseErrf(e.PositionRange(), "timestamp out of bounds for @ modifier: %f", ts)
+		return
 	}
 	var timestampp **int64
 	var endPosp *posrange.Pos
@@ -1158,7 +1179,7 @@ func (p *parser) setTimestamp(e Node, ts float64) {
 
 	if timestampp != nil {
 		*timestampp = new(int64)
-		**timestampp = timestamp.FromFloatSeconds(ts)
+		**timestampp = int64(ms)
 	}
 
 	*endPosp = p.lastClosing

@@ -22,7 +22,8 @@ import { faSearch, faSpinner, faGlobeEurope, faIndent, faCheck } from '@fortawes
 import MetricsExplorer from './MetricsExplorer';
 import { usePathPrefix } from '../../contexts/PathPrefixContext';
 import { useTheme } from '../../contexts/ThemeContext';
-import { CompleteStrategy, PromQLExtension } from '@prometheus-io/codemirror-promql';
+import { useFetch } from '../../hooks/useFetch';
+import { CompleteStrategy, LanguageType, PromQLExtension } from '@prometheus-io/codemirror-promql';
 import { newCompleteStrategy } from '@prometheus-io/codemirror-promql/dist/esm/complete';
 import { API_PATH } from '../../constants/constants';
 
@@ -98,6 +99,8 @@ const ExpressionInput: FC<CMExpressionInputProps> = ({
   const [showMetricsExplorer, setShowMetricsExplorer] = useState<boolean>(false);
   const pathPrefix = usePathPrefix();
   const { theme } = useTheme();
+  const { response: features } = useFetch<Record<string, Record<string, boolean>>>(`${pathPrefix}/${API_PATH}/features`);
+  const enableGeoFunctions = features.data?.promql_functions?.geo_join === true;
 
   const [formatError, setFormatError] = useState<string | null>(null);
   const [isFormatting, setIsFormatting] = useState<boolean>(false);
@@ -125,7 +128,7 @@ const ExpressionInput: FC<CMExpressionInputProps> = ({
 
     const dynamicConfig = [
       enableHighlighting ? highlighter : [],
-      promqlExtension.asExtension(),
+      promqlExtension.asExtension(LanguageType.PromQL, enableGeoFunctions),
       theme === 'dark' ? darkTheme : lightTheme,
     ];
 
@@ -208,7 +211,16 @@ const ExpressionInput: FC<CMExpressionInputProps> = ({
     // re-run this effect every time that "value" changes.
     //
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enableAutocomplete, enableHighlighting, enableLinter, executeQuery, onExpressionChange, queryHistory, theme]);
+  }, [
+    enableAutocomplete,
+    enableGeoFunctions,
+    enableHighlighting,
+    enableLinter,
+    executeQuery,
+    onExpressionChange,
+    queryHistory,
+    theme,
+  ]);
 
   const insertAtCursor = (value: string) => {
     const view = viewRef.current;

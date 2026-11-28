@@ -1,0 +1,219 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package rules
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/plan"
+	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/tsdb"
+)
+
+// Drive the same file loader, evaluator, disk stores, and for-state recovery as a
+// running server, with explicit rule evaluation times instead of wall clock sleeps.
+func TestGeoRuleGroup(t *testing.T) {
+	const count = `geo_count(geo_attr_ge(geo_latest(fire_hotspots{region="forest_17",source="satellite_a"}, 10m), "confidence", 0.9))`
+	dir := t.TempDir()
+	file := filepath.Join(dir, "rules.yml")
+	body := fmt.Sprintf(`groups:
+- name: forest
+  interval: 1m
+  rules:
+  - record: region_fire_hotspots_high_confidence
+    expr: %s
+  - alert: FireDirect
+    expr: %s > 3
+    for: 5m
+  - alert: FireRecorded
+    expr: region_fire_hotspots_high_confidence > 3
+    for: 5m
+- name: offset
+  interval: 1m
+  query_offset: 2m
+  rules:
+  - record: fire_lagged
+    expr: %s
+`, count, count, count)
+	require.NoError(t, os.WriteFile(file, []byte(body), 0o600))
+	base := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	at := func(minute int) time.Time { return base.Add(time.Duration(minute) * time.Minute) }
+	ctx := t.Context()
+	schemas := map[string]geo.MetricSchema{"fire_hotspots": {
+		Geometry: "multipoint", IdentityLabels: []string{"region", "source"},
+		PointAttributes: map[string]string{"confidence": "float64"},
+	}}
+	var (
+		db            *tsdb.DB
+		store         *geo.Store
+		group, offset *Group
+		query         QueryFunc
+	)
+	closeStores := func() {
+		if store != nil {
+			require.NoError(t, store.Close())
+			store = nil
+		}
+		if db != nil {
+			require.NoError(t, db.Close())
+			db = nil
+		}
+	}
+	t.Cleanup(closeStores)
+	open := func() {
+		t.Helper()
+		var err error
+		db, err = tsdb.Open(filepath.Join(dir, "tsdb"), nil, nil, nil, nil)
+		require.NoError(t, err)
+		store, err = geo.Open(filepath.Join(dir, "geo"), geo.DefaultStoreOptions())
+		require.NoError(t, err)
+		p := parser.NewParser(parser.Options{EnableGeoFunctions: true})
+		engine := promql.NewEngine(promql.EngineOpts{
+			Parser: p, MaxSamples: 10000, Timeout: time.Minute,
+			GeoQuery: func() promql.GeoQueryFunc {
+				q := geo.NewQuery(store.Snapshot(), schemas, geo.DefaultQueryLimits())
+				return func(ctx context.Context, p *plan.Expr, ref int64) (promql.Vector, error) {
+					counts, err := q.Count(ctx, p, ref)
+					var v promql.Vector
+					for _, c := range counts {
+						v = append(v, promql.Sample{Metric: c.Labels, F: c.Value})
+					}
+					return v, err
+				}
+			},
+		})
+		t.Cleanup(func() { require.NoError(t, engine.Close()) })
+		query = EngineQueryFunc(engine, db)
+		manager := NewManager(&ManagerOptions{
+			Parser: p, QueryFunc: query, Queryable: db, AppendableV2: db, Context: ctx,
+			ExternalURL: &url.URL{}, NotifyFunc: func(context.Context, string, ...*Alert) {},
+			OutageTolerance: time.Hour,
+		})
+		groups, errs := manager.LoadGroups(time.Minute, labels.EmptyLabels(), "", nil, false, file)
+		require.Empty(t, errs)
+		group = groups[GroupKey(file, "forest")]
+		offset = groups[GroupKey(file, "offset")]
+	}
+	writeScan := func(ts time.Time, confidence ...float64) {
+		t.Helper()
+		mp := &writepb.MultiPoint{}
+		for i, v := range confidence {
+			mp.Points = append(mp.Points, &writepb.Point{
+				X: proto.Float64(float64(i)), Y: proto.Float64(31),
+				Attrs: map[string]*writepb.Attribute{"confidence": {Value: &writepb.Attribute_Number{Number: v}}},
+			})
+		}
+		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(&writepb.Observation{
+			TimestampMs: proto.Int64(ts.UnixMilli()), Geometry: &writepb.Observation_Multipoint{Multipoint: mp},
+		})
+		require.NoError(t, err)
+		require.NoError(t, store.Write(ctx, []geo.Record{{
+			Series: `{"__name__":"fire_hotspots","region":"forest_17","source":"satellite_a"}`,
+			Time:   ts.UnixMilli(), CRS: "OGC:CRS84", Body: b,
+		}}))
+	}
+	checkRecord := func(name string, ts time.Time, want float64) {
+		t.Helper()
+		v, err := query(ctx, name, ts)
+		require.NoError(t, err)
+		require.Len(t, v, 1)
+		require.Equal(t, labels.FromStrings("__name__", name, "region", "forest_17", "source", "satellite_a"), v[0].Metric)
+		require.Equal(t, want, v[0].F)
+		// Verify the sample was actually written at ts (selectors have a lookback).
+		v, err = query(ctx, "timestamp("+name+")", ts)
+		require.NoError(t, err)
+		require.Len(t, v, 1)
+		require.Equal(t, float64(ts.Unix()), v[0].F)
+	}
+	checkState := func(state AlertState) {
+		t.Helper()
+		rules := group.AlertingRules()
+		require.Len(t, rules, 2)
+		for _, rule := range rules {
+			require.NoError(t, rule.LastError(), rule.Name())
+			require.Equal(t, state, rule.State(), rule.Name())
+			if state != StateInactive {
+				active := rule.ActiveAlerts()
+				require.Len(t, active, 1)
+				require.Equal(t, base, active[0].ActiveAt)
+				require.Equal(t, float64(4), active[0].Value)
+			}
+		}
+	}
+
+	open()
+	writeScan(base, 0.90, 0.94, 0.96, 0.98, 0.81)
+	group.RestoreForState(at(-1))
+	for i := range 6 {
+		group.Eval(ctx, at(i))
+		checkRecord("region_fire_hotspots_high_confidence", at(i), 4)
+		if i < 5 {
+			checkState(StatePending)
+		} else {
+			checkState(StateFiring)
+			for _, a := range group.AlertingRules() {
+				require.Equal(t, at(5), a.ActiveAlerts()[0].FiredAt)
+			}
+		}
+	}
+
+	// Restart both storage engines and recreate the rule manager.
+	closeStores()
+	open()
+	group.Eval(ctx, at(6))
+	group.Eval(ctx, at(7))
+	group.RestoreForState(at(7))
+	group.Eval(ctx, at(8))
+	checkState(StateFiring)
+	checkRecord("region_fire_hotspots_high_confidence", at(8), 4)
+
+	group.Eval(ctx, at(11))
+	currentRules := group.Rules()
+	for _, rule := range currentRules[:2] { // Recording rule and direct Geo alert.
+		require.Equal(t, HealthBad, rule.Health())
+		require.ErrorContains(t, rule.LastError(), "stale")
+	}
+	direct := currentRules[1].(*AlertingRule)
+	require.Equal(t, StateFiring, direct.State())
+	require.Equal(t, base, direct.ActiveAlerts()[0].ActiveAt)
+	// The downstream alert can still read the last recorded 4 within its lookback.
+	require.Equal(t, HealthGood, currentRules[2].Health())
+	require.Equal(t, StateFiring, currentRules[2].(*AlertingRule).State())
+	v, err := query(ctx, "timestamp(region_fire_hotspots_high_confidence)", at(11))
+	require.NoError(t, err)
+	require.Len(t, v, 1)
+	require.Equal(t, float64(at(8).Unix()), v[0].F)
+
+	writeScan(at(12))
+	group.Eval(ctx, at(12))
+	checkRecord("region_fire_hotspots_high_confidence", at(12), 0)
+	checkState(StateInactive)
+	offset.Eval(ctx, at(12))
+	checkRecord("fire_lagged", at(10), 4)
+	offset.Eval(ctx, at(14))
+	checkRecord("fire_lagged", at(12), 0)
+}

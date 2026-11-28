@@ -11,6 +11,7 @@ import {
   useComputedColorScheme,
 } from "@mantine/core";
 import {
+  LanguageType,
   PromQLExtension,
   newCompleteStrategy,
 } from "@prometheus-io/codemirror-promql";
@@ -67,7 +68,7 @@ import {
   IconTerminal,
   IconTrash,
 } from "@tabler/icons-react";
-import { useAPIQuery } from "../../api/api";
+import { useAPIQuery, useGeoFunctions } from "../../api/api";
 import { notifications } from "@mantine/notifications";
 import { useSettings } from "../../state/settingsSlice";
 import MetricsExplorer from "./MetricsExplorer/MetricsExplorer";
@@ -106,6 +107,9 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
     enableLinter,
     enableQueryHistory,
   } = useSettings();
+  const enableGeoFunctions = useGeoFunctions(
+    Boolean(enableAutocomplete || enableLinter || enableSyntaxHighlighting),
+  );
   const [expr, setExpr] = useState(initialExpr);
   const [previousInitialExpr, setPreviousInitialExpr] = useState(initialExpr);
   if (previousInitialExpr !== initialExpr) {
@@ -279,7 +283,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
                 theme === "light" ? promqlHighlighter : darkPromqlHighlighter,
               )
             : [],
-          promqlExtension.asExtension(),
+          promqlExtension.asExtension(LanguageType.PromQL, enableGeoFunctions),
           theme === "light" ? lightTheme : darkTheme,
           keymap.of([
             {

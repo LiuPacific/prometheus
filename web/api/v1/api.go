@@ -2911,6 +2911,11 @@ func parseTimeParam(r *http.Request, paramName string, defaultValue time.Time) (
 
 func parseTime(s string) (time.Time, error) {
 	if t, err := strconv.ParseFloat(s, 64); err == nil {
+		// At either int64 millisecond limit, float64 seconds round outwards
+		// to +/-9223372036854776. Check before converting to Unix time.
+		if math.IsNaN(t) || math.Abs(t) >= float64(math.MaxInt64)/1000 {
+			return time.Time{}, fmt.Errorf("timestamp %q is outside the Unix millisecond range", s)
+		}
 		s, ns := math.Modf(t)
 		ns = math.Round(ns*1000) / 1000
 		return time.Unix(int64(s), int64(ns*float64(time.Second))).UTC(), nil

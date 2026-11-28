@@ -41,6 +41,14 @@ import {
   Exp,
   FirstOverTime,
   Floor,
+  GeoLatest,
+  GeoRaw,
+  GeoBbox,
+  GeoAttrGe,
+  GeoAttrEq,
+  GeoCount,
+  GeoCountOverTime,
+  GeoJoin,
   HistogramAvg,
   HistogramCount,
   HistogramFraction,
@@ -109,6 +117,8 @@ export enum ValueType {
   scalar = 'scalar',
   matrix = 'matrix',
   string = 'string',
+  geometry = 'geometry',
+  geoJoin = 'geo_join',
 }
 
 export interface PromQLFunction {
@@ -294,6 +304,54 @@ const promqlFunctions: { [key: number]: PromQLFunction } = {
     argTypes: [ValueType.vector],
     variadic: 0,
     returnType: ValueType.vector,
+  },
+  [GeoLatest]: {
+    name: 'geo_latest',
+    argTypes: [ValueType.vector, ValueType.scalar],
+    variadic: 0,
+    returnType: ValueType.geometry,
+  },
+  [GeoRaw]: {
+    name: 'geo_raw',
+    argTypes: [ValueType.matrix],
+    variadic: 0,
+    returnType: ValueType.geometry,
+  },
+  [GeoBbox]: {
+    name: 'geo_bbox',
+    argTypes: [ValueType.geometry, ValueType.scalar, ValueType.scalar, ValueType.scalar, ValueType.scalar, ValueType.string],
+    variadic: 0,
+    returnType: ValueType.geometry,
+  },
+  [GeoAttrGe]: {
+    name: 'geo_attr_ge',
+    argTypes: [ValueType.geometry, ValueType.string, ValueType.scalar],
+    variadic: 0,
+    returnType: ValueType.geometry,
+  },
+  [GeoAttrEq]: {
+    name: 'geo_attr_eq',
+    argTypes: [ValueType.geometry, ValueType.string, ValueType.string],
+    variadic: 0,
+    returnType: ValueType.geometry,
+  },
+  [GeoCount]: {
+    name: 'geo_count',
+    argTypes: [ValueType.geometry],
+    variadic: 0,
+    returnType: ValueType.vector,
+  },
+  [GeoCountOverTime]: {
+    name: 'geo_count_over_time',
+    argTypes: [ValueType.geometry],
+    variadic: 0,
+    returnType: ValueType.vector,
+  },
+  [GeoJoin]: {
+    name: 'geo_join',
+    argTypes: [ValueType.geometry, ValueType.vector, ValueType.string, ValueType.string],
+    variadic: -1,
+    returnType: ValueType.geoJoin,
   },
   [HistogramAvg]: {
     name: 'histogram_avg',

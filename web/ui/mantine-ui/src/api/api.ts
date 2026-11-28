@@ -1,3 +1,4 @@
+import { FeaturesResult } from "./responseTypes/features";
 import {
   keepPreviousData,
   QueryKey,
@@ -182,3 +183,9 @@ export const useSuspenseAPIQuery = <T>({ key, path, params }: QueryOptions) => {
     select: (result) => result.response,
   });
 };
+
+// Geo syntax and hints are available only when this server advertises its Geo functions.
+export function useGeoFunctions(enabled = true): boolean {
+  const { data } = useAPIQuery<FeaturesResult>({ path: "/features", enabled });
+  return data?.data?.promql_functions?.geo_join === true;
+}

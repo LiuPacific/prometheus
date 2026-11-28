@@ -1,0 +1,264 @@
+// Copyright The Prometheus Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/golang/snappy"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/prompb"
+	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
+	"github.com/prometheus/prometheus/util/testutil"
+)
+
+// startGeoTestServer can run a release binary or the normal server main in the test executable.
+func startGeoTestServer(t *testing.T, binary string, args []string, base string, client *http.Client) func() {
+	t.Helper()
+	if binary == "" {
+		binary = promPath
+		args = append([]string{"-test.main"}, args...)
+	}
+	cmd := commandWithLogging(t, nil, binary, args...)
+	require.NoError(t, cmd.Start())
+	require.Eventually(t, func() bool {
+		resp, err := client.Get(base + "/-/ready")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, readyTimeout, 25*time.Millisecond)
+	return func() { require.NoError(t, cmd.Process.Kill()); require.Error(t, cmd.Wait()) }
+}
+
+func TestGeoWriteAndRecover(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "spatial")
+	configFile := filepath.Join(dir, "prometheus.yml")
+	writeConfig := func(defaultCRS string) {
+		t.Helper()
+		config := fmt.Sprintf(`geo:
+  metrics:
+    vehicle_position:
+      geometry: point
+      default_crs: %s
+      point_attributes: {speed: float64, state: string}
+    fire_hotspots:
+      geometry: multipoint
+`, defaultCRS)
+		require.NoError(t, os.WriteFile(configFile, []byte(config), 0o600))
+	}
+	writeConfig("OGC:CRS84")
+	port := testutil.RandomUnprivilegedPort(t)
+	addr := "127.0.0.1:" + strconv.Itoa(port)
+	base := "http://" + addr + "/geo-test"
+	client := &http.Client{Timeout: 10 * time.Second}
+	start := func(wait string) func() {
+		t.Helper()
+		args := []string{
+			"--config.file=" + configFile, "--web.listen-address=" + addr,
+			"--web.route-prefix=/geo-test", "--web.enable-lifecycle",
+			"--web.enable-remote-write-receiver", "--web.enable-geo-receiver",
+			"--storage.geo.path=" + data, "--storage.geo.group-bytes=400",
+			"--storage.geo.group-wait=" + wait, "--storage.tsdb.path=" + filepath.Join(dir, "metrics"),
+		}
+		return startGeoTestServer(t, os.Getenv("GEOPROMETHEUS_TEST_BINARY"), args, base, client)
+	}
+	post := func(t *testing.T, path, msg string, body []byte) (int, string, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+path, bytes.NewReader(snappy.Encode(nil, body)))
+		require.NoError(t, err)
+		contentType := "application/x-protobuf;proto=" + msg
+		if msg == "geoprometheus.write.v1.Request" {
+			contentType = "application/x-protobuf; proto=" + msg
+		}
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Content-Encoding", "snappy")
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		if path == "/api/v1/write" && msg == "geoprometheus.write.v1.Request" {
+			require.Error(t, writepb.CheckAcknowledgement(resp, 12))
+		}
+		p, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, resp.Header.Get(geo.AcknowledgedHeader), string(p)
+	}
+	vehicle := &writepb.Series{Labels: map[string]string{"__name__": "vehicle_position", "vehicle_id": "42", "fleet": "east"}}
+	for i := range 10 {
+		p := &writepb.Point{X: proto.Float64(float64(i)), Y: proto.Float64(0)}
+		if i == 0 {
+			p.Attrs = map[string]*writepb.Attribute{"speed": {Value: &writepb.Attribute_Number{Number: 0}}, "state": {Value: &writepb.Attribute_Text{Text: ""}}}
+		}
+		vehicle.Observations = append(vehicle.Observations, &writepb.Observation{TimestampMs: proto.Int64(int64(i)), Geometry: &writepb.Observation_Point{Point: p}})
+	}
+	one := &writepb.Point{X: proto.Float64(10), Y: proto.Float64(11)}
+	two := &writepb.Point{X: proto.Float64(12), Y: proto.Float64(13)}
+	scans := &writepb.Series{Labels: map[string]string{"__name__": "fire_hotspots", "region": "forest_17"}, Observations: []*writepb.Observation{
+		{TimestampMs: proto.Int64(0), Attrs: map[string]*writepb.Attribute{"crs": {Value: &writepb.Attribute_Text{Text: "explicit"}}}, Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: []*writepb.Point{one, two, one}}}},
+		{TimestampMs: proto.Int64(1), Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{}}},
+	}}
+	input := &writepb.Request{Series: []*writepb.Series{vehicle, scans}}
+	payload, err := proto.Marshal(input)
+	require.NoError(t, err)
+	const path = "/api/geo/v1/write"
+	const msg = "geoprometheus.write.v1.Request"
+	stop := start("500ms")
+	// Send the full batch and disconnect as soon as its first WAL group reaches
+	// disk. A long group wait keeps later groups outstanding.
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(snappy.Encode(nil, payload)))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/x-protobuf; proto="+msg)
+	req.Header.Set("Content-Encoding", "snappy")
+	require.NoError(t, req.Write(conn))
+	require.Eventually(t, func() bool {
+		files, err := os.ReadDir(filepath.Join(data, "wal"))
+		if err != nil || len(files) == 0 {
+			return false
+		}
+		f, err := files[0].Info()
+		return err == nil && f.Size() > 0
+	}, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, conn.Close())
+	stop()
+	count := 0
+	recovered, err := geo.Open(data, geo.DefaultStoreOptions())
+	require.NoError(t, err)
+	view := recovered.Snapshot()
+	names, err := view.Series(t.Context())
+	require.NoError(t, err)
+	for _, name := range names {
+		rows, err := view.Range(t.Context(), name, math.MinInt64, math.MaxInt64)
+		require.NoError(t, err)
+		count += len(rows)
+	}
+	require.NoError(t, recovered.Close())
+	require.Positive(t, count)
+	require.Less(t, count, 12)
+	t.Logf("disconnected batch: %d of 12 complete observations recovered before retry", count)
+
+	stop = start("1ms")
+	code, ack, message := post(t, path, msg, payload)
+	require.Equal(t, 204, code, message)
+	require.Equal(t, "12", ack)
+	writeConfig("LOCAL")
+	resp, err := client.Post(base+"/-/reload", "text/plain", nil)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, 200, resp.StatusCode)
+	// Every retry counts all twelve inputs in its HTTP acknowledgement.
+	t.Run("parallel_replay", func(t *testing.T) {
+		for i := range 4 {
+			t.Run(strconv.Itoa(i), func(t *testing.T) {
+				t.Parallel()
+				status, header, body := post(t, path, msg, payload)
+				require.Equal(t, 204, status, body)
+				require.Equal(t, "12", header)
+			})
+		}
+	})
+	fresh := proto.CloneOf(vehicle.Observations[0])
+	fresh.TimestampMs = proto.Int64(10)
+	submit := func(o *writepb.Observation) (int, string, string) {
+		p, err := proto.Marshal(&writepb.Request{Series: []*writepb.Series{{Labels: vehicle.Labels, Observations: []*writepb.Observation{o}}}})
+		require.NoError(t, err)
+		return post(t, path, msg, p)
+	}
+	code, ack, message = submit(fresh)
+	require.Equal(t, 204, code, message)
+	require.Equal(t, "1", ack)
+	changed := proto.CloneOf(fresh)
+	changed.GetPoint().X = proto.Float64(99)
+	code, ack, _ = submit(changed)
+	require.Equal(t, 400, code)
+	require.Empty(t, ack)
+	code, ack, _ = post(t, "/api/v1/write", msg, payload)
+	require.NotEqual(t, "12", ack)
+	t.Logf("Geo payload on standard receiver: HTTP %d, Geo acknowledgement %q", code, ack)
+	now := time.Now().UnixMilli()
+	v1, err := (&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{Labels: []prompb.Label{{Name: "__name__", Value: "native_v1"}}, Samples: []prompb.Sample{{Value: 1, Timestamp: now}}}}}).Marshal()
+	require.NoError(t, err)
+	code, _, _ = post(t, path, "prometheus.WriteRequest", v1)
+	require.Equal(t, 415, code)
+	code, _, message = post(t, "/api/v1/write", "prometheus.WriteRequest", v1)
+	require.Equal(t, 204, code, message)
+	v2, err := (&writev2.Request{Symbols: []string{"", "__name__", "native_v2"}, Timeseries: []writev2.TimeSeries{{LabelsRefs: []uint32{1, 2}, Samples: []writev2.Sample{{Value: 2, Timestamp: now}}}}}).Marshal()
+	require.NoError(t, err)
+	code, _, message = post(t, "/api/v1/write", "io.prometheus.write.v2.Request", v2)
+	require.Equal(t, 204, code, message)
+	for i, metric := range []string{"native_v1", "native_v2"} {
+		resp, err := client.Get(base + "/api/v1/query?query=" + metric)
+		require.NoError(t, err)
+		var result struct {
+			Data struct{ Result []struct{ Value []any } }
+		}
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		resp.Body.Close()
+		require.NoError(t, err)
+		require.Len(t, result.Data.Result, 1, metric)
+		require.Equal(t, strconv.Itoa(i+1), result.Data.Result[0].Value[1])
+	}
+	stop()
+	recovered, err = geo.Open(data, geo.DefaultStoreOptions())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, recovered.Close()) })
+	view = recovered.Snapshot()
+	names, err = view.Series(t.Context())
+	require.NoError(t, err)
+	require.Len(t, names, 2)
+	var vehicleID uint64
+	for _, series := range input.Series {
+		labels, err := json.Marshal(series.Labels)
+		require.NoError(t, err)
+		rows, err := view.Range(t.Context(), string(labels), math.MinInt64, math.MaxInt64)
+		require.NoError(t, err)
+		want := series.Observations
+		if series == vehicle {
+			want = append(want, fresh)
+		}
+		require.Len(t, rows, len(want))
+		id := rows[0].SeriesID
+		require.NotZero(t, id)
+		if series == vehicle {
+			vehicleID = id
+		} else {
+			require.NotEqual(t, vehicleID, id)
+		}
+
+		for i, r := range rows {
+			require.Equal(t, id, r.SeriesID)
+			o := new(writepb.Observation)
+			require.NoError(t, proto.Unmarshal(r.Body, o))
+			require.True(t, proto.Equal(want[i], o), "observation %d of %s", i, labels)
+			require.Equal(t, want[i].GetTimestampMs(), r.Time)
+			expectedCRS := want[i].GetAttrs()["crs"].GetText()
+			if series == vehicle {
+				expectedCRS = "OGC:CRS84"
+				if i == 10 {
+					expectedCRS = "LOCAL"
+				}
+			}
+			require.Equal(t, expectedCRS, r.CRS)
+		}
+	}
+	t.Log("final ledger: 2 series, 11 vehicle positions, 1 ordered three-member scan including a duplicate, 1 empty scan; both native write protocols read back")
+}

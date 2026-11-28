@@ -713,6 +713,47 @@ func TestCheckRulesWithFeatureFlag(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestCheckGeoRules(t *testing.T) {
+	t.Parallel()
+	const latest = `geo_latest(fire_hotspots{region="forest_17",source="satellite_a"}, 10m)`
+	for _, tc := range []struct {
+		name    string
+		expr    string
+		enabled bool
+		wantErr string
+	}{
+		{"native without Geo", "up > 0", false, ""},
+		{"count without Geo", "geo_count(" + latest + ")", false, "unknown function"},
+		{"count with Geo", "geo_count(" + latest + ")", true, ""},
+		{"geometry", latest, true, "byte"},
+		{"map join", `geo_join(` + latest + `, up, "region", "source")`, true, "byte"},
+		{"count subquery", "geo_count(" + latest + ")[5m:]", true, "scalar or instant vector"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			rules := filepath.Join(dir, "rules.yml")
+			config := filepath.Join(dir, "prometheus.yml")
+			require.NoError(t, os.WriteFile(rules, []byte("groups:\n- name: forest\n  rules:\n  - record: fire_total\n    expr: "+tc.expr+"\n"), 0o600))
+			require.NoError(t, os.WriteFile(config, []byte("rule_files: [rules.yml]\n"), 0o600))
+			for _, check := range []struct{ name, file string }{{"rules", rules}, {"config", config}} {
+				args := []string{"-test.main"}
+				if tc.enabled {
+					args = append(args, "--enable-feature=geo")
+				}
+				cmd := exec.CommandContext(t.Context(), promtoolPath, append(args, "check", check.name, check.file)...)
+				output, err := cmd.CombinedOutput()
+				if tc.wantErr == "" {
+					require.NoError(t, err, "%s", output)
+				} else {
+					require.Error(t, err)
+					require.Contains(t, string(output), tc.wantErr)
+					require.Contains(t, string(output), "fire_total")
+				}
+			}
+		})
+	}
+}
+
 func TestCheckRulesWithRuleFiles(t *testing.T) {
 	t.Run("rules-good", func(t *testing.T) {
 		t.Parallel()

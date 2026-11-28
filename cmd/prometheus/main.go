@@ -62,6 +62,7 @@ import (
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/discovery"
+	"github.com/prometheus/prometheus/geo"
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
@@ -88,6 +89,7 @@ import (
 	"github.com/prometheus/prometheus/util/notifications"
 	prom_runtime "github.com/prometheus/prometheus/util/runtime"
 	"github.com/prometheus/prometheus/web"
+	"github.com/prometheus/prometheus/web/api/geoapi"
 )
 
 // klogv1OutputCallDepth is the stack depth where we can find the origin of this call.
@@ -187,6 +189,9 @@ type flagConfig struct {
 
 	agentStoragePath            string
 	serverStoragePath           string
+	geoStoragePath              string
+	geoEnabled                  bool
+	geoStoreOpts                geo.StoreOptions
 	notifier                    notifier.Options
 	forGracePeriod              model.Duration
 	outageTolerance             model.Duration
@@ -506,6 +511,20 @@ func main() {
 	serverOnlyFlag(a, "storage.tsdb.path", "Base path for metrics storage.").
 		Default("data/").StringVar(&cfg.serverStoragePath)
 
+	serverOnlyFlag(a, "web.enable-geo-receiver", "Enable Geo write and query endpoints and spatial PromQL functions.").
+		Default("false").BoolVar(&cfg.geoEnabled)
+	serverOnlyFlag(a, "storage.geo.path", "Independent data directory for the Geo receiver.").
+		Default("geo-data/").StringVar(&cfg.geoStoragePath)
+	geoDefaults := geo.DefaultStoreOptions()
+	serverOnlyFlag(a, "storage.geo.queue-bytes", "Byte capacity of the Geo write queue.").
+		Default(strconv.Itoa(geoDefaults.QueueBytes)).IntVar(&cfg.geoStoreOpts.QueueBytes)
+	serverOnlyFlag(a, "storage.geo.head-bytes", "Byte budget for the GeoStore in-memory head.").
+		Default(strconv.Itoa(geoDefaults.HeadBytes)).IntVar(&cfg.geoStoreOpts.HeadBytes)
+	serverOnlyFlag(a, "storage.geo.group-bytes", "Target byte size of a Geo WAL group commit.").
+		Default(strconv.Itoa(geoDefaults.GroupBytes)).IntVar(&cfg.geoStoreOpts.GroupBytes)
+	serverOnlyFlag(a, "storage.geo.group-wait", "Maximum time to wait for additional Geo writes in a group commit.").
+		Default(geoDefaults.GroupWait.String()).DurationVar(&cfg.geoStoreOpts.GroupWait)
+
 	serverOnlyFlag(a, "storage.tsdb.min-block-duration", "Minimum duration of a data block before being persisted. For use in testing.").
 		Hidden().Default("2h").SetValue(&cfg.tsdb.MinBlockDuration)
 
@@ -713,6 +732,7 @@ func main() {
 		os.Exit(1)
 	}
 
+	cfg.parserOpts.EnableGeoFunctions = cfg.geoEnabled
 	promqlParser := parser.NewParser(cfg.parserOpts)
 
 	if agentMode && len(serverOnlyFlags) > 0 {
@@ -1021,6 +1041,18 @@ func main() {
 		ruleManager *rules.Manager
 	)
 
+	var geoSvc *geoService
+	if cfg.geoEnabled {
+		cfg.geoStoreOpts.Registerer = prometheus.DefaultRegisterer
+		geoSvc, err = openGeoService(ctxWeb, cfg.geoStoragePath, localStoragePath, cfg.geoStoreOpts, cfgFile.GeoReceiverOptions())
+		if err != nil {
+			logger.Error("Error starting Geo receiver", "err", err)
+			os.Exit(1)
+		}
+		cfg.web.GeoWriteHandler = geoSvc.withLifetime(geoSvc.receiver)
+		logger.Info("GeoStore recovered", "dir", cfg.geoStoragePath)
+	}
+
 	if !agentMode {
 		activeQueryTracker, err := promql.NewActiveQueryTracker(localStoragePath, cfg.queryConcurrency, logger.With("component", "activeQueryTracker"))
 		if err != nil {
@@ -1049,7 +1081,13 @@ func main() {
 			Parser:                   promqlParser,
 		}
 
+		if geoSvc != nil {
+			opts.GeoQuery = geoSvc.numericQuery
+		}
 		queryEngine = promql.NewEngine(opts)
+		if geoSvc != nil {
+			cfg.web.GeoQueryHandler = geoSvc.withLifetime(geoapi.NewQueryHandler(promqlParser, geoSvc.query, time.Duration(cfg.queryTimeout), cfg.queryConcurrency, queryEngine, fanoutStorage))
+		}
 
 		ruleManager = rules.NewManager(&rules.ManagerOptions{
 			NameValidationScheme:   cfgFile.GlobalConfig.MetricNameValidationScheme,
@@ -1252,6 +1290,15 @@ func main() {
 		},
 	}
 
+	if geoSvc != nil {
+		reloaders = append(reloaders, reloader{
+			name:                     "geo_receiver",
+			afterSuccessfulReloaders: true,
+			reloader: func(conf *config.Config) error {
+				return geoSvc.receiver.ApplyOptions(conf.GeoReceiverOptions())
+			},
+		})
+	}
 	prometheus.MustRegister(configSuccess)
 	prometheus.MustRegister(configSuccessTime)
 
@@ -1674,7 +1721,11 @@ func main() {
 		)
 	}
 	func() { // This function exists so the top of the stack is named 'main.main.funcxxx' and not 'oklog'.
-		if err := g.Run(); err != nil {
+		err := g.Run()
+		if geoSvc != nil {
+			err = errors.Join(err, geoSvc.close())
+		}
+		if err != nil {
 			logger.Error("Fatal error", "err", err)
 			os.Exit(1)
 		}
@@ -1734,8 +1785,9 @@ func (i *safePromQLNoStepSubqueryInterval) Get(int64) int64 {
 }
 
 type reloader struct {
-	name     string
-	reloader func(*config.Config) error
+	name                     string
+	reloader                 func(*config.Config) error
+	afterSuccessfulReloaders bool
 }
 
 func reloadConfig(filename string, enableExemplarStorage bool, logger *slog.Logger, noStepSubqueryInterval *safePromQLNoStepSubqueryInterval, logLevel *promslog.Level, callback func(bool), rls ...reloader) (err error) {
@@ -1767,6 +1819,9 @@ func reloadConfig(filename string, enableExemplarStorage bool, logger *slog.Logg
 
 	failed := false
 	for _, rl := range rls {
+		if failed && rl.afterSuccessfulReloaders {
+			continue
+		}
 		rstart := time.Now()
 		if err := rl.reloader(conf); err != nil {
 			logger.Error("Failed to apply configuration", "err", err)

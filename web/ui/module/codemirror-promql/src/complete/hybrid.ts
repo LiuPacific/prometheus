@@ -78,6 +78,7 @@ import {
   durationExprTerms,
   durationExprOperatorTerms,
   functionIdentifierTerms,
+  geoFunctionTerms,
   matchOpTerms,
   numberTerms,
   snippets,
@@ -730,7 +731,8 @@ export class HybridComplete implements CompleteStrategy {
         case ContextKind.Function:
           completeSnippet = true;
           asyncResult = asyncResult.then((result) => {
-            return result.concat(autocompleteNodes.functionIdentifier);
+            const functions = result.concat(autocompleteNodes.functionIdentifier);
+            return state.languageDataAt<boolean>('promqlGeoFunctions', pos).includes(true) ? functions.concat(geoFunctionTerms) : functions;
           });
           break;
         case ContextKind.BinOpModifier:

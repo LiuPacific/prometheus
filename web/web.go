@@ -280,6 +280,8 @@ type Options struct {
 	Storage               storage.Storage
 	ExemplarStorage       storage.ExemplarQueryable
 	QueryEngine           *promql.Engine
+	GeoWriteHandler       http.Handler
+	GeoQueryHandler       http.Handler
 	LookbackDelta         time.Duration
 	QueryTimeout          time.Duration
 	ScrapeManager         *scrape.Manager
@@ -486,6 +488,12 @@ func New(logger *slog.Logger, o *Options) *Handler {
 	}
 
 	readyf := h.testReady
+	if o.GeoWriteHandler != nil && !o.IsAgent {
+		router.Post("/api/geo/v1/write", readyf(o.GeoWriteHandler.ServeHTTP))
+	}
+	if o.GeoQueryHandler != nil && !o.IsAgent {
+		router.Post("/api/geo/v1/query", readyf(o.GeoQueryHandler.ServeHTTP))
+	}
 
 	router.Get("/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, path.Join(o.ExternalURL.Path, homePage), http.StatusFound)

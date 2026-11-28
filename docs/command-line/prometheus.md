@@ -36,6 +36,12 @@ The Prometheus monitoring server
 | <code class="text-nowrap">--web.page-title</code> | Document title of Prometheus instance. | `Prometheus Time Series Collection and Processing Server` |
 | <code class="text-nowrap">--web.cors.origin</code> | Regex for CORS origin. It is fully anchored. Example: 'https?://(domain1\|domain2)\.com' | `.*` |
 | <code class="text-nowrap">--storage.tsdb.path</code> | Base path for metrics storage. Use with server mode only. | `data/` |
+| <code class="text-nowrap">--web.enable-geo-receiver</code> | Enable Geo write and query endpoints and spatial PromQL functions. Use with server mode only. | `false` |
+| <code class="text-nowrap">--storage.geo.path</code> | Independent data directory for the Geo receiver. Use with server mode only. | `geo-data/` |
+| <code class="text-nowrap">--storage.geo.queue-bytes</code> | Byte capacity of the Geo write queue. Use with server mode only. | `67108864` |
+| <code class="text-nowrap">--storage.geo.head-bytes</code> | Byte budget for the GeoStore in-memory head. Use with server mode only. | `134217728` |
+| <code class="text-nowrap">--storage.geo.group-bytes</code> | Target byte size of a Geo WAL group commit. Use with server mode only. | `262144` |
+| <code class="text-nowrap">--storage.geo.group-wait</code> | Maximum time to wait for additional Geo writes in a group commit. Use with server mode only. | `1ms` |
 | <code class="text-nowrap">--storage.tsdb.retention.time</code> | [DEPRECATED] How long to retain samples in storage. If neither this flag nor "storage.tsdb.retention.size" is set, the retention time defaults to 15d. Units Supported: y, w, d, h, m, s, ms. This flag has been deprecated, use the storage.tsdb.retention.time field in the config file instead. Use with server mode only. |  |
 | <code class="text-nowrap">--storage.tsdb.retention.size</code> | [DEPRECATED] Maximum number of bytes that can be stored for blocks. A unit is required, supported units: B, KB, MB, GB, TB, PB, EB. Ex: "512MB". Based on powers-of-2, so 1KB is 1024B. This flag has been deprecated, use the storage.tsdb.retention.size field in the config file instead. Use with server mode only. |  |
 | <code class="text-nowrap">--storage.tsdb.no-lockfile</code> | Do not create lockfile in data directory. Use with server mode only. | `false` |

@@ -38,6 +38,7 @@ import (
 	"go.yaml.in/yaml/v2"
 
 	"github.com/prometheus/prometheus/discovery"
+	"github.com/prometheus/prometheus/geo"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/storage/remote/azuread"
@@ -140,6 +141,9 @@ func LoadFile(filename string, agentMode bool, logger *slog.Logger) (*Config, er
 	}
 
 	if agentMode {
+		if cfg.GeoConfig != nil {
+			return nil, errors.New("field geo is not allowed in agent mode")
+		}
 		if len(cfg.AlertingConfig.AlertmanagerConfigs) > 0 || len(cfg.AlertingConfig.AlertRelabelConfigs) > 0 {
 			return nil, errors.New("field alerting is not allowed in agent mode")
 		}
@@ -299,6 +303,7 @@ type Config struct {
 	ScrapeConfigFiles []string        `yaml:"scrape_config_files,omitempty"`
 	ScrapeConfigs     []*ScrapeConfig `yaml:"scrape_configs,omitempty"`
 	StorageConfig     StorageConfig   `yaml:"storage,omitempty"`
+	GeoConfig         *GeoConfig      `yaml:"geo,omitempty"`
 	TracingConfig     TracingConfig   `yaml:"tracing,omitempty"`
 
 	RemoteWriteConfigs []*RemoteWriteConfig `yaml:"remote_write,omitempty"`
@@ -306,6 +311,30 @@ type Config struct {
 	OTLPConfig         OTLPConfig           `yaml:"otlp,omitempty"`
 
 	loaded bool // Certain methods require configuration to use Load validation.
+}
+
+// GeoConfig describes metric schemas and admission limits for the Geo receiver.
+type GeoConfig geo.ReceiverOptions
+
+// UnmarshalYAML validates explicitly configured values after applying the defaults.
+func (c *GeoConfig) UnmarshalYAML(unmarshal func(any) error) error {
+	opts := geo.DefaultReceiverOptions()
+	if err := unmarshal(&opts); err != nil {
+		return err
+	}
+	if err := opts.Validate(); err != nil {
+		return fmt.Errorf("invalid geo configuration: %w", err)
+	}
+	*c = GeoConfig(opts)
+	return nil
+}
+
+// GeoReceiverOptions returns the receiver settings for this configuration.
+func (c *Config) GeoReceiverOptions() geo.ReceiverOptions {
+	if c.GeoConfig == nil {
+		return geo.DefaultReceiverOptions()
+	}
+	return geo.ReceiverOptions(*c.GeoConfig)
 }
 
 // SetDirectory joins any relative file paths with dir.
