@@ -287,8 +287,7 @@ func (b *blockFiles) observationHeader(idx uint64) ([rowSize]byte, Record, error
 }
 
 // queryRead accounts for a block observation before allocating member data.
-// A pure count uses just the checksummed observation directory.
-func (b *blockFiles) queryRead(ctx context.Context, idx uint64, q *Query, summary bool) (Record, int, error) {
+func (b *blockFiles) queryRead(ctx context.Context, idx uint64, q *Query) (Record, int, error) {
 	if err := ctx.Err(); err != nil {
 		return Record{}, 0, err
 	}
@@ -303,9 +302,6 @@ func (b *blockFiles) queryRead(ctx context.Context, idx uint64, q *Query, summar
 	if err = spend(&q.left.MaxBytes, rowSize, "bytes"); err != nil {
 		return Record{}, 0, err
 	}
-	if summary {
-		return Record{}, int(members), nil
-	}
 	if err = spend(&q.left.MaxMembers, members, "members"); err != nil {
 		return Record{}, 0, err
 	}
@@ -313,6 +309,21 @@ func (b *blockFiles) queryRead(ctx context.Context, idx uint64, q *Query, summar
 		if err = spend(&q.left.MaxBytes, size, "bytes"); err != nil {
 			return Record{}, 0, err
 		}
+	}
+	// Column buffers, primitive values and the reconstructed record coexist until decode completes.
+	for _, size := range []uint64{little.Uint64(row[8:]), members * 16, little.Uint64(row[40:])} {
+		if size > math.MaxInt/4 {
+			return Record{}, 0, ErrQueryLimit
+		}
+		if err = q.reserveRead(4 * size); err != nil {
+			return Record{}, 0, err
+		}
+	}
+	if members > math.MaxInt/96 {
+		return Record{}, 0, ErrQueryLimit
+	}
+	if err = q.reserveRead(96 * members); err != nil {
+		return Record{}, 0, err
 	}
 	r, err := b.readContext(ctx, idx)
 	return r, int(members), err

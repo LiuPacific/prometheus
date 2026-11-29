@@ -1,199 +1,311 @@
 // Copyright The Prometheus Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package expr
+package expr_test
 
 import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/prometheus/prometheus/geo/plan"
+	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/expr"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/promql/parser/posrange"
 	"github.com/prometheus/prometheus/util/features"
 )
 
 func TestGeoParserIsolation(t *testing.T) {
 	off := parser.NewParser(parser.Options{})
-	on := NewParser(parser.Options{})
-	for enabled, parserInstance := range map[bool]parser.Parser{false: off, true: on} {
-		registry := features.NewRegistry()
-		parserInstance.RegisterFeatures(registry)
-		for name := range geoFunctions {
-			value, present := registry.Get()[features.PromQLFunctions][name]
+	on := expr.NewParser(parser.Options{})
+	for enabled, p := range map[bool]parser.Parser{false: off, true: on} {
+		reg := features.NewRegistry()
+		p.RegisterFeatures(reg)
+		for _, name := range []string{"geo", "geo_contain", "geo_count", "geo_point_value", "geo_select_by"} {
+			value, present := reg.Get()[features.PromQLFunctions][name]
 			require.Equal(t, enabled, present, name)
 			require.Equal(t, enabled, value, name)
 		}
 	}
-	for _, p := range []parser.Parser{off, on} {
-		_, err := p.ParseExpr("sum(up)")
-		require.NoError(t, err)
-	}
-	const input = "geo_count(geo_latest(vehicle_position, 2m)) > 0"
-	_, err := on.ParseExpr(input)
-	require.NoError(t, err)
-	_, err = off.ParseExpr(input)
-	require.ErrorContains(t, err, `unknown function with name "geo_latest"`)
-	require.NotContains(t, parser.Functions, "geo_count")
-
 	subset := map[string]*parser.Function{"abs": parser.Functions["abs"]}
-	restricted := NewParser(parser.Options{Functions: subset})
-	_, err = restricted.ParseExpr("abs(geo_count(geo_latest(v, 1m)))")
+	restricted := expr.NewParser(parser.Options{Functions: subset})
+	_, err := restricted.ParseExpr("abs(geo_count(geo(v)))")
 	require.NoError(t, err)
+	require.Len(t, subset, 1)
 	_, err = restricted.ParseExpr("rate(up[5m])")
 	require.ErrorContains(t, err, "unknown function")
-	require.Len(t, subset, 1)
-	custom := parser.NewParser(parser.Options{Functions: map[string]*parser.Function{
-		"geo_count": {Name: "geo_count", ArgTypes: []parser.ValueType{parser.ValueTypeScalar}, ReturnType: parser.ValueTypeVector},
-	}})
-	expr, err := custom.ParseExpr("geo_count(1)")
-	require.NoError(t, err)
-	require.False(t, IsGeoProjection(expr.(*parser.Call)))
-	_, err = off.ParseExpr("geo_join(up, up)")
+	_, err = off.ParseExpr("geo(m)")
 	require.ErrorContains(t, err, "unknown function")
+	for _, q := range []string{"geo_join(geo(x),up,\"id\")", "geo_raw(x[5m])", "geo_bbox(geo(x),0,0,1,1,\"c\")", "geo_count_over_time(geo(m))"} {
+		_, err = on.ParseExpr(q)
+		require.ErrorContains(t, err, "unknown function", q)
+	}
+	for _, q := range []string{"geo_temperature_celsius", "up{source=\"geo_count\"}", "\"geo_latest\"", "sum by (geo)(up)"} {
+		_, plan, err := expr.Prepare(on, q, false)
+		require.NoError(t, err)
+		require.Nil(t, plan, q)
+	}
 }
 
 func TestGeoCompile(t *testing.T) {
-	p := NewParser(parser.Options{})
-	q, err := p.ParseExpr(`geo_count_over_time(geo_attr_eq(geo_attr_ge(geo_bbox(
-		geo_raw(fire_hotspots{region=~"forest.*"}[5m] @ 3 offset -1m),
-		-10, 1, 3.5, 4, "OGC:CRS84"), "confidence", .9), "kind", ""))`)
+	p := expr.NewParser(parser.Options{})
+	const q = "sum by (region)(geo_count(geo_attr_ge(geo_latest(fire{region=~\"forest.*\"}, 10m), \"confidence\", scalar(avg(rate(threshold[5m] offset 1m)))))) + on(region) temp"
+	ast, err := p.ParseExpr(q)
 	require.NoError(t, err)
-	require.Equal(t, parser.ValueTypeVector, q.Type())
-	compiled, err := CompileGeoPlan(q)
+	r, err := expr.Compile(q, ast, false)
 	require.NoError(t, err)
-	require.True(t, compiled.History)
-	require.EqualValues(t, 300000, compiled.Window)
-	require.EqualValues(t, -60000, compiled.Offset)
-	require.EqualValues(t, 3000, *compiled.Timestamp)
-	require.Len(t, compiled.Matchers, 2)
-	require.Equal(t, labels.MatchRegexp, compiled.Matchers[0].Type)
-	require.Equal(t, []plan.Filter{
-		{Op: "geo_bbox", Bounds: [4]float64{-10, 1, 3.5, 4}, CRS: "OGC:CRS84"},
-		{Op: "geo_attr_ge", Field: "confidence", Number: .9},
-		{Op: "geo_attr_eq", Field: "kind", Text: ""},
-	}, compiled.Filters)
+	require.Equal(t, "native", r.Op)
+	require.Len(t, r.Inputs, 1)
+	require.Len(t, r.Sources, 1)
+	count := r.Inputs[0]
+	require.Same(t, count, r.Sources[0].Input)
+	pos := r.Sources[0].AST.PositionRange()
+	require.Equal(t, "geo_count(geo_attr_ge(geo_latest(fire{region=~\"forest.*\"}, 10m), \"confidence\", scalar(avg(rate(threshold[5m] offset 1m)))))", q[pos.Start:pos.End])
+	require.Equal(t, "geo_count", count.Op)
+	filter := count.Inputs[0]
+	require.Equal(t, "geo_attr_ge", filter.Op)
+	require.Equal(t, "confidence", filter.Field)
+	read := filter.Inputs[0]
+	require.Len(t, read.Matchers, 2)
+	require.EqualValues(t, 600000, *read.MaxAgeMS)
+	limit := filter.Inputs[1]
+	require.Equal(t, "native", limit.Op)
+	pos = limit.AST.PositionRange()
+	require.Equal(t, "scalar(avg(rate(threshold[5m] offset 1m)))", q[pos.Start:pos.End])
+	require.Empty(t, limit.Inputs)
 
-	q, err = p.ParseExpr(`(geo_latest((v @ end() offset 1s), (1.5)))`)
-	require.NoError(t, err)
-	require.Equal(t, ValueTypeGeometry, q.Type())
-	compiled, err = CompileGeoPlan(&parser.StepInvariantExpr{Expr: q})
-	require.NoError(t, err)
-	require.False(t, compiled.History)
-	require.True(t, compiled.AtEnd)
-	require.EqualValues(t, 1500, compiled.Window)
-	require.EqualValues(t, 1000, compiled.Offset)
+	_, err = expr.Compile(q, ast, true)
+	require.ErrorContains(t, err, "mixed range queries")
+}
 
-	for query, window := range map[string]int64{
-		"geo_latest(v, 0.0019)": 1,
-		"geo_latest(v, 1.001)":  1001,
-		"geo_raw(v[0.0015])":    2,
+func TestGeometrySharing(t *testing.T) {
+	const g = "geo_attr_eq(geo_contain(geo(car_location), -1,-1,1,-1,1,1,-1,1,-1,-1), \"gear\", \"D\")"
+	q := fmt.Sprintf("geo_select_by(%s, topk(5,geo_point_value(%s,\"speed\")),\"car_id\")", g, g)
+	p := expr.NewParser(parser.Options{})
+	ast, err := p.ParseExpr(q)
+	require.NoError(t, err)
+	r, err := expr.Compile(q, ast, false)
+	require.NoError(t, err)
+	require.Equal(t, "geo_select_by", r.Op)
+	require.Equal(t, []string{"car_id"}, r.Keys)
+	rank := r.Inputs[1]
+	require.Equal(t, "native", rank.Op)
+	speed := rank.Inputs[0]
+	require.Equal(t, "geo_point_value", speed.Op)
+	require.Same(t, r.Inputs[0], speed.Inputs[0])
+	require.Equal(t, []float64{-1, -1, 1, -1, 1, 1, -1, 1, -1, -1}, r.Inputs[0].Inputs[0].Coordinates)
+
+	q = "geo_count(geo(a)) + geo_count(geo(a))"
+	ast, err = p.ParseExpr(q)
+	require.NoError(t, err)
+	r, err = expr.Compile(q, ast, false)
+	require.NoError(t, err)
+	require.Len(t, r.Inputs, 1)
+	require.Len(t, r.Sources, 2)
+	require.Same(t, r.Sources[0].Input, r.Sources[1].Input)
+	require.NotEqual(t, r.Sources[0].AST.PositionRange(), r.Sources[1].AST.PositionRange())
+}
+
+func TestGeoValidation(t *testing.T) {
+	p := expr.NewParser(parser.Options{EnableExperimentalFunctions: true})
+	for _, tc := range []struct{ q, msg string }{
+		{"geo(sum(x))", "direct instant selector"},
+		{"geo(x @ end())", "time modifiers"},
+		{"geo_latest(x offset 1m, 0)", "time modifiers"},
+		{"geo_latest(x,-1)", "finite nonnegative duration"},
+		{"geo_latest(x, time())", "duration literal"},
+		{"sum_over_time(geo_count(geo(x))[5m:1m])", "unsupported mixed"},
+		{"info(geo_count(geo(x)))", "unsupported mixed"},
+		{"sum(geo(x))", "expected type instant vector"},
+		{"geo_contain(x, 0,0,1,0,2,0,0,0)", "use geo(x)"},
+		{"geo_contain(geo(x),0,0,0)", "coordinate pairs"},
+		{"geo_contain(geo(x),0,0,1,0,0,1,1,1)", "closed polygon"},
+		{"geo_contain(geo(x),NaN,0,1,0,0,1,0,0)", "finite numeric literals"},
+		{"geo_select_by(geo(x),up)", "at least 3"},
+		{"geo_select_by(geo(x),up,\"__name__\")", "invalid business label"},
+		{"geo_select_by(geo(x),up,\"id\",\"id\")", "duplicate business label"},
+		{"geo_attr_ge(geo(x),\"f\",+Inf)", "threshold must be finite"},
+		{"geo_point_value(geo(x),\"\")", "nonempty string"},
 	} {
-		expr, err := p.ParseExpr(query)
+		t.Run(tc.q, func(t *testing.T) {
+			_, err := p.ParseExpr(tc.q)
+			require.ErrorContains(t, err, tc.msg)
+			var errs parser.ParseErrors
+			require.ErrorAs(t, err, &errs)
+			require.Equal(t, tc.q, errs[0].Query)
+		})
+	}
+	rule := expr.NewRuleParser(parser.Options{})
+	for _, q := range []string{"up[5m]", "geo_count(geo(x)) > 3", "scalar(geo_count(geo(x)))"} {
+		_, err := rule.ParseExpr(q)
 		require.NoError(t, err)
-		q, err := CompileGeoPlan(expr)
+	}
+	_, err := rule.ParseExpr("geo(x)")
+	require.ErrorContains(t, err, "spatial rule must return")
+}
+
+func TestBindChecksDeclarationsOncePerSource(t *testing.T) {
+	p := expr.NewParser(parser.Options{})
+	const q = "geo_count(geo(x)) + geo_point_value(geo(x),\"speed\")"
+	ast, err := p.ParseExpr(q)
+	require.NoError(t, err)
+	r, err := expr.Compile(q, ast, false)
+	require.NoError(t, err)
+	reads := 0
+	s := geo.MetricSchema{Geometry: "point", PointAttributes: map[string]string{"speed": "float64"}}
+	bind := func(_ []*labels.Matcher, _ *int64) (map[string]geo.MetricSchema, error) {
+		reads++
+		return map[string]geo.MetricSchema{"x": s}, nil
+	}
+	require.NoError(t, expr.Bind(r, bind))
+	require.Equal(t, 1, reads)
+	s.Geometry = "multipoint"
+	require.ErrorContains(t, expr.Bind(r, bind), "requires Point")
+	s.Geometry = "point"
+	s.PointAttributes = map[string]string{"speed": "string"}
+	require.ErrorContains(t, expr.Bind(r, bind), "float64 point attribute")
+}
+
+type countingParser struct {
+	parser.Parser
+	calls int
+}
+
+func (p *countingParser) ParseExpr(text string) (parser.Expr, error) {
+	p.calls++
+	return p.Parser.ParseExpr(text)
+}
+
+func TestPrepareCallsTheSuppliedParser(t *testing.T) {
+	p := &countingParser{Parser: expr.NewParser(parser.Options{})}
+	for _, tc := range []struct {
+		q           string
+		ranged, geo bool
+	}{
+		{"avg(rate(up[1m]))", true, false},
+		{"geo_count(geo(car))", false, true},
+	} {
+		before := p.calls
+		ast, root, err := expr.Prepare(p, tc.q, tc.ranged)
 		require.NoError(t, err)
-		require.Equal(t, window, q.Window, query)
+		require.Equal(t, before+1, p.calls)
+		require.NotNil(t, ast)
+		require.Equal(t, tc.geo, root != nil)
 	}
 
-	for _, valid := range []string{
-		"sum by (region) (geo_count(geo_latest(v,10m)))",
-		"avg_over_time(geo_count(geo_latest(v,10m))[30m:5m])",
-		"geo_count(geo_latest(v,0)) and on (vehicle_id) temp",
-		"geo_raw(v[(5m / 2)])",
+	q := `geo_count(a{label="几何"}) + geo_count(b)`
+	_, _, err := expr.Prepare(p, q, false)
+	var errs parser.ParseErrors
+	require.ErrorAs(t, err, &errs)
+	require.Len(t, errs, 2)
+	for i, arg := range []string{`a{label="几何"}`, "b"} {
+		pos := errs[i].PositionRange
+		require.Equal(t, arg, q[pos.Start:pos.End])
+		require.Equal(t, 1, strings.Count(errs[i].Error(), "use geo("))
+		require.Contains(t, errs[i].Error(), "geo("+arg+")")
+	}
+	_, _, err = expr.Prepare(p, "geo_count(sum(a))", false)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "use geo(")
+}
+
+func TestGeoStageIdentityUsesMatcherSemantics(t *testing.T) {
+	p := expr.NewParser(parser.Options{})
+	q := `geo_count(geo(car{fleet="west", tag=~"a|b"})) + geo_count(geo({tag=~"a|b", __name__="car", fleet="west"}))`
+	_, r, err := expr.Prepare(p, q, false)
+	require.NoError(t, err)
+	require.Len(t, r.Sources, 2)
+	require.Len(t, r.Inputs, 1)
+	// The second source location must survive when the producing node is shared.
+	require.NotEqual(t, r.Sources[0].AST.PositionRange(), r.Sources[1].AST.PositionRange())
+	require.Same(t, r.Sources[0].Input, r.Sources[1].Input)
+
+	for _, distinct := range []string{
+		`geo_count(geo(car{tag="x,y"})) + geo_count(geo(car{tag="x",y="y"}))`,
+		`geo_count(geo(car)) + geo_count(geo_latest(car,0))`,
+		`geo_count(geo_attr_ge(geo(car),"confidence",1)) + geo_count(geo_attr_ge(geo(car),"confidence",1.001))`,
 	} {
-		_, err := p.ParseExpr(valid)
-		require.NoError(t, err, valid)
+		_, r, err = expr.Prepare(p, distinct, false)
+		require.NoError(t, err)
+		require.Len(t, r.Inputs, 2)
+		require.NotSame(t, r.Inputs[0], r.Inputs[1])
 	}
 }
 
-func TestGeoTypeErrors(t *testing.T) {
-	p := NewParser(parser.Options{})
-	for _, tc := range []struct{ expr, problem string }{
-		{"geo_latest(sum(v), 1m)", "direct instant selector"},
-		{"geo_raw(v[3m:1m])", "direct range selector"},
-		{"geo_count(geo_raw(v[1m]))", "requires instant geometry"},
-		{`geo_count(geo_attr_eq(geo_raw(v[1m]), "x", "y"))`, "requires instant geometry"},
-		{"geo_count_over_time(geo_latest(v,1m))", "requires a raw observation window"},
-		{"sum(geo_raw(v[3m]))", "expected type instant vector"},
-		{"geo_latest(v,1m) + 1", "only scalar and instant vector types"},
-		{"geo_latest(v,-1)", "nonnegative"},
-		{"geo_latest(v,1e200)", "duration"},
-		{"geo_latest(v @ 1e16,1m)", "timestamp out of bounds"},
-		{"geo_raw(v[1m] @ -1e16)", "timestamp out of bounds"},
-		{"geo_latest(v,time())", "finite numeric literal"},
-		{`geo_bbox(geo_latest(v,1m),0,0,NaN,1,"crs")`, "finite numeric literal"},
-		{`geo_bbox(geo_latest(v,1m),0,2,1,1,"crs")`, "minY"},
-		{`geo_attr_eq(geo_latest(v,1m),"","value")`, "name must not be empty"},
-		{`geo_attr_ge(v,"x",3)`, "expected type geometry"},
-	} {
-		t.Run(tc.expr, func(t *testing.T) {
-			_, err := p.ParseExpr(tc.expr)
-			require.ErrorContains(t, err, tc.problem)
-			var errs parser.ParseErrors
-			require.ErrorAs(t, err, &errs)
-			require.Equal(t, tc.expr, errs[0].Query)
-			require.Positive(t, errs[0].PositionRange.End-errs[0].PositionRange.Start)
+// Benchmark the planner on A8-style shared geometry inside a single native
+// stage. Parsing happens outside the timed section.
+func BenchmarkCompileSharedGeoBoundaries(b *testing.B) {
+	const project = `geo_point_value(geo_attr_eq(geo(car_location{fleet="west"}),"gear","D"),"speed")`
+	for _, count := range []int{8, 64, 256} {
+		q := strings.Repeat(project+" + ", count-1) + project
+		ast, err := expr.NewParser(parser.Options{}).ParseExpr(q)
+		require.NoError(b, err)
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				n, err := expr.Compile(q, ast, false)
+				if err != nil || len(n.Inputs) != 1 || len(n.Sources) != count {
+					b.Fatalf("unexpected plan for %d boundaries: %v", count, err)
+				}
+			}
 		})
 	}
 }
 
-func TestGeoJoinAndFormatting(t *testing.T) {
-	p := NewParser(parser.Options{})
-	const query = `(geo_join(geo_attr_ge(geo_latest(positions @ end(),2m),"score",0), max by(fleet,vehicle) (temp) > 90, "vehicle","fleet"))`
-	expr, err := p.ParseExpr(query)
-	require.NoError(t, err)
-	require.Equal(t, ValueTypeGeoJoin, expr.Type())
-	require.ErrorContains(t, ValidateNumericRoot(expr), "requires the Geo query endpoint")
-	for _, input := range []string{query, expr.Pretty(0), expr.String()} {
-		e, err := p.ParseExpr(input)
-		require.NoError(t, err)
-		j, err := CompileGeoJoin(e)
-		require.NoError(t, err)
-		require.Equal(t, []string{"vehicle", "fleet"}, j.Keys)
-		geometry, err := CompileGeoPlan(j.GeometryExpr)
-		require.NoError(t, err)
-		require.True(t, geometry.AtEnd)
-		require.False(t, geometry.History)
-		require.Len(t, geometry.Filters, 1)
-		require.Equal(t, parser.ValueTypeVector, j.Metric.Type())
-		require.NoError(t, ValidateNumericRoot(j.Metric))
-		region := j.Metric.PositionRange()
-		_, err = parser.NewParser(parser.Options{}).ParseExpr(input[region.Start:region.End])
-		require.NoError(t, err)
-	}
-	for _, tc := range []struct{ query, msg string }{
-		{`geo_join(geo_latest(x, 1), up)`, "at least 3"},
-		{`geo_join(geo_latest(x, 1), up, "")`, "invalid business label"},
-		{`geo_join(geo_latest(x, 1), up, "__name__")`, "invalid business label"},
-		{`geo_join(geo_latest(x, 1), up, "id","id")`, "duplicate"},
-		{`geo_join(geo_raw(x[1m]), up, "id")`, "requires instant geometry"},
-		{`geo_join(geo_latest(x, 1), 1, "id")`, "expected type instant vector"},
-		{`geo_join(geo_latest(x, 1), "up", "id")`, "expected type instant vector"},
-		{`geo_join(geo_latest(x, 1), up[1m], "id")`, "expected type instant vector"},
-		{`geo_join(geo_latest(x, 1), sum(up + geo_count(geo_latest(x,1))), "id")`, "only native PromQL"},
-		{`geo_count(geo_join(geo_latest(x, 1), up, "id"))`, "expected type geometry"},
-		{`geo_join(geo_latest(x, 1), up, "id") + 2`, "only scalar and instant vector"},
-	} {
-		_, err := p.ParseExpr(tc.query)
-		require.ErrorContains(t, err, tc.msg, tc.query)
-	}
+type partialParser struct {
+	parser.Parser
+	ast parser.Expr
+	err error
 }
 
-func TestRuleParserPreservesNativeValidation(t *testing.T) {
-	p := NewRuleParser(parser.Options{})
-	for _, input := range []string{"up[5m]", "geo_temperature_celsius", "geo_count(geo_latest(fire, 10m)) > 3"} {
-		_, err := p.ParseExpr(input)
-		require.NoError(t, err, input)
+func (p partialParser) ParseExpr(string) (parser.Expr, error) { return p.ast, p.err }
+
+func TestGeometryHintOnPartialTree(t *testing.T) {
+	const q = "geo_count(x)"
+	p := expr.NewParser(parser.Options{})
+	// Retain the registered function pointer from a real Geo signature.
+	valid, err := p.ParseExpr("geo_count(geo(x))")
+	require.NoError(t, err)
+	f := valid.(*parser.Call).Func
+	type unknownExpr struct{ parser.Expr }
+	pos := posrange.PositionRange{Start: 10, End: 11}
+	msg := errors.New("expected type geometry in call to function \"geo_count\", got instant vector")
+	tree := &parser.Call{Args: parser.Expressions{
+		&parser.DurationExpr{},
+		unknownExpr{},
+		nil, (*parser.BinaryExpr)(nil), (*parser.ParenExpr)(nil),
+		&parser.Call{Func: f, Args: parser.Expressions{&parser.BinaryExpr{}}},
+		&parser.Call{Func: f, Args: parser.Expressions{(*parser.VectorSelector)(nil)}},
+		&parser.Call{Func: f, Args: parser.Expressions{&parser.VectorSelector{Name: "x", PosRange: pos}}},
+	}}
+	out := parser.ParseErrors{
+		{Query: q, PositionRange: pos, Err: msg},
+		{Query: q, PositionRange: posrange.PositionRange{Start: 10, End: 100}, Err: msg},
 	}
-	for _, input := range []string{"geo_latest(fire, 10m)", "geo_join(geo_latest(fire, 10m),up,\"region\")", "geo_count(geo_latest(fire, 10m))[5m:]"} {
-		_, err := p.ParseExpr(input)
-		require.Error(t, err, input)
-	}
-	for _, input := range []string{"geo_temperature_celsius", `up{source="geo_count"}`, `"geo_latest"`} {
-		ast, err := p.ParseExpr(input)
+	_, plan, err := expr.Prepare(partialParser{ast: tree, err: out}, q, false)
+	require.Nil(t, plan)
+	require.ErrorContains(t, err, "use geo(x)")
+	require.Equal(t, msg, out[1].Err)
+}
+
+func TestPrepareNativeDurations(t *testing.T) {
+	p := expr.NewParser(parser.Options{EnableExperimentalFunctions: true})
+	for _, tc := range []struct {
+		q      string
+		ranged bool
+	}{
+		{"rate(up[min_of(1m,2m)])", false},
+		{"avg_over_time(up[range():step()] offset -step())", true},
+	} {
+		_, plan, err := expr.Prepare(p, tc.q, tc.ranged)
 		require.NoError(t, err)
-		require.False(t, HasGeo(ast), input)
+		require.Nil(t, plan)
 	}
+	_, _, err := expr.Prepare(p, "sum(rate(up[min_of(1m,2m)])) + geo_count(x)", false)
+	require.ErrorContains(t, err, "use geo(x)")
 }

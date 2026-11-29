@@ -70,28 +70,30 @@ func TestGeoShutdownCancelsRuleAndHTTPQueries(t *testing.T) {
 	}))
 	t.Cleanup(remote.Close)
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "prometheus.yml"), []byte(fmt.Sprintf(`global:
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "prometheus.yml"), fmt.Appendf(nil, `global:
   evaluation_interval: 250ms
 rule_files: [rules.yml]
 remote_read:
   - url: %s
     read_recent: true
     remote_timeout: 5m
-`, remote.URL)), 0o600))
+`, remote.URL), 0o600))
 	mixed := func(native string) string { return native + " + on(region) geo_count(geo_latest(fire_hotspots, 10m))" }
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "rules.yml"), []byte(fmt.Sprintf(`groups:
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "rules.yml"), fmt.Appendf(nil, `groups:
   - name: shutdown
     rules:
       - record: shutdown_spatial_rule
         expr: %s
-`, mixed(ruleMetric))), 0o600))
+`, mixed(ruleMetric)), 0o600))
+	geoConfig := filepath.Join(dir, "geo.yml")
+	require.NoError(t, os.WriteFile(geoConfig, []byte("metrics: {fire_hotspots: {geometry: multipoint}}\n"), 0o600))
 	addr := fmt.Sprintf("127.0.0.1:%d", testutil.RandomUnprivilegedPort(t))
 	base := "http://" + addr
 	// This test uses the current go test executable, including race
 	// instrumentation when enabled, irrespective of release fixture overrides.
 	procCtx, kill := context.WithCancel(t.Context())
 	cmd := exec.CommandContext(procCtx, promPath, "-test.main",
-		"--config.file="+filepath.Join(dir, "prometheus.yml"), "--web.listen-address="+addr,
+		"--config.file="+filepath.Join(dir, "prometheus.yml"), "--geo.config.file="+geoConfig, "--web.listen-address="+addr,
 		"--web.enable-lifecycle", "--web.enable-geo-receiver", "--query.max-concurrency=2", "--query.timeout=5m",
 		"--storage.geo.path="+filepath.Join(dir, "geo"), "--storage.tsdb.path="+filepath.Join(dir, "tsdb"))
 	var logs bytes.Buffer
@@ -147,7 +149,7 @@ remote_read:
 	}
 	shutdown, stopShutdown := context.WithTimeout(t.Context(), 10*time.Second)
 	defer stopShutdown()
-	quit, err := http.NewRequestWithContext(shutdown, http.MethodPost, base+"/-/quit", nil)
+	quit, err := http.NewRequestWithContext(shutdown, http.MethodPost, base+"/-/quit", http.NoBody)
 	require.NoError(t, err)
 	resp, err := http.DefaultClient.Do(quit)
 	require.NoError(t, err)

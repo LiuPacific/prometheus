@@ -8,8 +8,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-
-	"github.com/prometheus/prometheus/geo/plan"
 )
 
 type geometryMetrics struct {
@@ -27,7 +25,6 @@ type storeMetrics struct {
 	rejected                                           *prometheus.CounterVec
 	queries                                            *prometheus.HistogramVec
 	queryObservations, queryMembers                    *prometheus.CounterVec
-	nativeAttempts                                     prometheus.Counter
 }
 
 func newStoreMetrics() *storeMetrics {
@@ -68,10 +65,9 @@ func newStoreMetrics() *storeMetrics {
 		groupObservations: f.NewHistogram(prometheus.HistogramOpts{Name: "wal_group_observations", Help: "New observations per successfully synced WAL group.", Buckets: prometheus.ExponentialBuckets(1, 2, 15)}),
 		checkpoint:        f.NewHistogram(prometheus.HistogramOpts{Name: "checkpoint_duration_seconds", Help: "Time spent building, validating and publishing a checkpoint and reclaiming its WAL.", Buckets: seconds}),
 		rejected:          rejected,
-		nativeAttempts:    f.NewCounter(prometheus.CounterOpts{Name: "join_native_queries_total", Help: "Calls from geo_join to its native instant-vector query reader."}),
-		queries:           f.NewHistogramVec(prometheus.HistogramOpts{Name: "query_duration_seconds", Help: "Execution time per Geo geometry, join or numeric projection evaluation, including each range-query step.", Buckets: seconds}, []string{"kind", "result"}),
+		queries:           f.NewHistogramVec(prometheus.HistogramOpts{Name: "query_duration_seconds", Help: "Time spent reading geometry from a request snapshot.", Buckets: seconds}, []string{"kind", "result"}),
 		queryObservations: f.NewCounterVec(prometheus.CounterOpts{Name: "query_observations_total", Help: "Observation candidates charged to Geo query budgets."}, []string{"kind"}),
-		queryMembers:      f.NewCounterVec(prometheus.CounterOpts{Name: "query_members_total", Help: "Member visits charged to Geo query budgets. Counts using block summaries avoid member visits."}, []string{"kind"}),
+		queryMembers:      f.NewCounterVec(prometheus.CounterOpts{Name: "query_members_total", Help: "Member visits charged to Geo query budgets."}, []string{"kind"}),
 	}
 }
 
@@ -95,20 +91,6 @@ func countInputMembers(points []byte) float64 {
 		return nil
 	})
 	return float64(n)
-}
-
-func queryKind(p *plan.Expr, numeric bool) string {
-	history := p != nil && p.History
-	switch {
-	case history && numeric:
-		return "count_over_time"
-	case history:
-		return "raw"
-	case numeric:
-		return "count"
-	default:
-		return "latest"
-	}
 }
 
 func (m *storeMetrics) observeQuery(kind string, start time.Time, before, after QueryLimits, err error) {

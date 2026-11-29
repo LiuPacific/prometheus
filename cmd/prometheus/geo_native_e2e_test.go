@@ -12,12 +12,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang/snappy"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/prompb"
@@ -26,7 +26,7 @@ import (
 // Compare public query results for a remote-only series and a local series
 // which switches type inside the window, generating native annotations.
 func TestGeoNativeHTTPParity(t *testing.T) {
-	at := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	at := geoFixtureTime()
 	const metric = "geo_temperature_celsius"
 	var reads atomic.Int64
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,8 +64,8 @@ func TestGeoNativeHTTPParity(t *testing.T) {
 	defer remote.Close()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "prometheus.yml")
-	require.NoError(t, os.WriteFile(cfg, []byte(fmt.Sprintf("remote_read:\n  - url: %s\n    read_recent: true\n", remote.URL)), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "geo.yml"), []byte("{}\n"), 0o600))
+	require.NoError(t, os.WriteFile(cfg, fmt.Appendf(nil, "remote_read:\n  - url: %s\n    read_recent: true\n", remote.URL), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "geo.yml"), []byte("metrics: {vehicle_position: {geometry: point}}\n"), 0o600))
 	api := openGeoTestAPI(t, cfg, dir)
 
 	const local = "local_mixed"
@@ -84,11 +84,16 @@ func TestGeoNativeHTTPParity(t *testing.T) {
 		ranged      bool
 		code        int
 	}{
-		{metric, "remote", false, 200}, {metric, "remote", true, 200},
-		{local, "histogram", false, 200}, {local, "histograms", true, 200},
-		{"1 / 0", "+Inf", false, 200}, {"0 / 0", "NaN", false, 200},
-		{`"geo_count"`, "string", false, 200}, {"absent_metric", "result", false, 200},
-		{metric + "[5m]", "matrix", false, 200}, {"sum by (job) (up)", "vector", false, 200},
+		{metric, "remote", false, 200},
+		{metric, "remote", true, 200},
+		{local, "histogram", false, 200},
+		{local, "histograms", true, 200},
+		{"1 / 0", "+Inf", false, 200},
+		{"0 / 0", "NaN", false, 200},
+		{`"geo_count"`, "string", false, 200},
+		{"absent_metric", "result", false, 200},
+		{metric + "[5m]", "matrix", false, 200},
+		{"sum by (job) (up)", "vector", false, 200},
 		{"avg_over_time(" + local + "[5m])", "warnings", false, 200},
 		{"min_over_time(" + local + "[5m])", "infos", false, 200},
 		{"sum(", "bad_data", false, 400},

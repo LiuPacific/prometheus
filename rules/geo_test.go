@@ -38,7 +38,7 @@ import (
 // Drive the same file loader, evaluator, disk stores, and for-state recovery as a
 // running server, with explicit rule evaluation times instead of wall clock sleeps.
 func TestGeoRuleGroup(t *testing.T) {
-	const count = `geo_count(geo_attr_ge(geo_latest(fire_hotspots{region="forest_17",source="satellite_a"}, 10m), "confidence", 0.9))`
+	const count = `sum by (region,source) (geo_count(geo_attr_ge(geo_latest(fire_hotspots{region="forest_17",source="satellite_a"}, 10m), "confidence", scalar(avg(confidence_threshold)))))`
 	dir := t.TempDir()
 	file := filepath.Join(dir, "rules.yml")
 	body := fmt.Sprintf(`groups:
@@ -96,7 +96,7 @@ func TestGeoRuleGroup(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, engine.Close()) })
 		svc := queryservice.NewService(expr.NewParser(parser.Options{}), engine, db, func() *geo.Query {
 			return geo.NewQuery(store.Snapshot(), schemas, geo.DefaultQueryLimits())
-		})
+		}, func() queryservice.Limits { return queryservice.Limits{Timeout: time.Minute, MaxSamples: 10000} })
 		query = svc.RuleQuery(EngineQueryFunc(engine, db), func(ctx context.Context) (context.Context, func()) { return ctx, func() {} })
 		manager := NewManager(&ManagerOptions{
 			Parser: expr.NewRuleParser(parser.Options{}), QueryFunc: query, Queryable: db, AppendableV2: db, Context: ctx,
@@ -158,10 +158,20 @@ func TestGeoRuleGroup(t *testing.T) {
 	open()
 	// An alert template can call query with an expression assembled at
 	// evaluation time, independently of the rule file's validated expr.
-	for _, templateQuery := range []string{"geo_latest(fire_hotspots, 10m)", "(" + count + ")[2m:1m]"} {
+	for templateQuery, message := range map[string]string{
+		"geo_latest(fire_hotspots, 10m)": "rule result is not a vector or scalar",
+		"(" + count + ")[2m:1m]":         "unsupported mixed expression",
+	} {
 		_, err := query(ctx, templateQuery, base)
-		require.ErrorContains(t, err, "rule result is not a vector or scalar")
+		require.ErrorContains(t, err, message)
 	}
+	// The rule uses a native threshold subtree, a Geo subtree, and a native sum.
+	app := db.Appender(ctx)
+	for _, minute := range []int{-1, 3, 7, 11, 15} {
+		_, err := app.Append(0, labels.FromStrings("__name__", "confidence_threshold"), at(minute).UnixMilli(), .9)
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
 	writeScan(base, 0.90, 0.94, 0.96, 0.98, 0.81)
 	group.RestoreForState(at(-1))
 	for i := range 6 {
@@ -188,21 +198,16 @@ func TestGeoRuleGroup(t *testing.T) {
 	checkRecord("region_fire_hotspots_high_confidence", at(8), 4)
 
 	group.Eval(ctx, at(11))
-	currentRules := group.Rules()
-	for _, rule := range currentRules[:2] { // Recording rule and direct Geo alert.
-		require.Equal(t, HealthBad, rule.Health())
-		require.ErrorContains(t, rule.LastError(), "stale")
+	// An expired observation yields an empty vector. The recording rule marks
+	// its former output stale and both alerts resolve on this evaluation.
+	for _, r := range group.Rules() {
+		require.NoError(t, r.LastError())
+		require.Equal(t, HealthGood, r.Health())
 	}
-	direct := currentRules[1].(*AlertingRule)
-	require.Equal(t, StateFiring, direct.State())
-	require.Equal(t, base, direct.ActiveAlerts()[0].ActiveAt)
-	// The downstream alert can still read the last recorded 4 within its lookback.
-	require.Equal(t, HealthGood, currentRules[2].Health())
-	require.Equal(t, StateFiring, currentRules[2].(*AlertingRule).State())
-	v, err := query(ctx, "timestamp(region_fire_hotspots_high_confidence)", at(11))
+	checkState(StateInactive)
+	v, err := query(ctx, "region_fire_hotspots_high_confidence", at(11))
 	require.NoError(t, err)
-	require.Len(t, v, 1)
-	require.Equal(t, float64(at(8).Unix()), v[0].F)
+	require.Empty(t, v)
 
 	writeScan(at(12))
 	group.Eval(ctx, at(12))

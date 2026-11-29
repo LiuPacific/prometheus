@@ -37,7 +37,7 @@ latency{device="42"} {{schema:0 sum:5 count:4 buckets:[1 2 1]}}x1
 	service := queryservice.NewService(expr.NewParser(parser.Options{}), engine, store, func() *geo.Query {
 		t.Fatal("ordinary query opened GeoStore")
 		return nil
-	})
+	}, func() queryservice.Limits { return queryservice.Limits{Timeout: time.Minute, MaxSamples: 10000} })
 	handler := NewQueryHandler(service, 1)
 	start := time.Unix(0, 0).UTC()
 	end := start.Add(time.Minute)
@@ -112,7 +112,7 @@ func TestNumericEngineErrorsAndAnnotations(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q := &nativeQueryProbe{r: &promql.Result{Value: promql.Vector{}, Err: tc.run, Warnings: notes}}
-			s := queryservice.NewService(expr.NewParser(parser.Options{}), &nativeEngineProbe{result: q, newErr: tc.build}, nil, nil)
+			s := queryservice.NewService(expr.NewParser(parser.Options{}), &nativeEngineProbe{result: q, newErr: tc.build}, nil, nil, (&nativeEngineProbe{}).limits)
 			r := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(`{"query":"up","time":"1970-01-01T00:00:00Z"}`))
 			r.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()

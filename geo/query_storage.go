@@ -4,10 +4,8 @@
 package geo
 
 import (
-	"cmp"
 	"context"
 	"math"
-	"slices"
 )
 
 // visitSeries streams visible labels and avoids allocating an unbounded list
@@ -53,114 +51,78 @@ func (d *disk) visitSeries(ctx context.Context, through uint64, visit func(strin
 	})
 }
 
-// queryKeys reads only time and LSN from the index. A latest query finds the
-// rightmost eligible observation in each block without replaying its history.
-func (d *disk) queryKeys(ctx context.Context, series string, mint, maxt int64, through uint64, latest bool, visit func(blockKey) error) error {
+// latestKey visits the newest observation visible in each sealed index at maxt.
+func (d *disk) latestKey(ctx context.Context, series string, maxt int64, through uint64, inspect func() error, visit func(blockKey)) error {
 	return d.walkKeyIndexes(ctx, through, func(index *keyIndex) error {
-		if latest {
-			i, err := index.lowerBound(ctx, blockKey{series: series, time: maxt})
+		i, err := index.lowerBound(ctx, blockKey{series: series, time: maxt})
+		if err != nil {
+			return err
+		}
+		if i < index.count {
+			if err := inspect(); err != nil {
+				return err
+			}
+			key, err := index.at(i)
 			if err != nil {
 				return err
 			}
-			if i < index.count {
-				key, err := index.at(i)
-				if err != nil {
-					return err
-				}
-				if key.series == series && key.time == maxt {
-					i++
-				}
+			if key.series == series && key.time == maxt {
+				i++
 			}
-			for i > 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				i--
-				key, err := index.at(i)
-				if err != nil {
-					return err
-				}
-				if key.series != series || key.time < mint {
-					break
-				}
-				if key.lsn <= through {
-					return visit(key)
-				}
+		}
+		for i > 0 {
+			if err := inspect(); err != nil {
+				return err
 			}
-			return nil
-		}
-		i, err := index.lowerBound(ctx, blockKey{series: series, time: mint})
-		if err != nil {
-			return err
-		}
-		var visitErr error
-		err = index.scan(ctx, i, func(key blockKey) bool {
-			if key.series != series || key.time > maxt {
-				return false
+			i--
+			key, err := index.at(i)
+			if err != nil {
+				return err
+			}
+			if key.series != series {
+				break
 			}
 			if key.lsn <= through {
-				visitErr = visit(key)
+				visit(key)
+				return nil
 			}
-			return visitErr == nil
-		})
-		if err != nil {
-			return err
 		}
-		return visitErr
+		return nil
 	})
 }
 
-func (q *Query) keys(ctx context.Context, series string, mint, maxt int64, latest bool) ([]blockKey, error) {
-	var keys []blockKey
-	visit := func(k blockKey) error {
-		if latest && len(keys) > 0 {
-			if k.time > keys[0].time {
-				keys[0] = k
-			}
-			return nil
+func (q *Query) latest(ctx context.Context, series string, maxt int64) (blockKey, bool, error) {
+	var best blockKey
+	visit := func(k blockKey) {
+		if best.lsn == 0 || k.time > best.time {
+			best = k
 		}
-		if err := spend(&q.left.MaxObservations, 1, "observations"); err != nil {
+	}
+	inspect := func() error {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		keys = append(keys, k)
-		return nil
+		return spend(&q.left.MaxObservations, 1, "observation candidates")
 	}
 	s := q.view.s
 	s.indexMu.RLock()
 	cut := min(s.sealed, q.view.lsn)
 	if idx := s.series[series]; idx != nil {
 		for t, n := range idx.times {
-			if err := ctx.Err(); err != nil {
+			if err := inspect(); err != nil {
 				s.indexMu.RUnlock()
-				return nil, err
+				return blockKey{}, false, err
 			}
-			if n <= q.view.lsn && t >= mint && t <= maxt {
-				if err := visit(blockKey{time: t, lsn: n}); err != nil {
-					s.indexMu.RUnlock()
-					return nil, err
-				}
+			if n <= q.view.lsn && t <= maxt {
+				visit(blockKey{time: t, lsn: n})
 			}
 		}
 	}
 	s.indexMu.RUnlock()
 	if cut > 0 {
-		if err := s.log.queryKeys(ctx, series, mint, maxt, cut, latest, visit); err != nil {
-			return nil, err
+		if err := s.log.latestKey(ctx, series, maxt, cut, inspect, visit); err != nil {
+			return blockKey{}, false, err
 		}
 	}
-	slices.SortFunc(keys, func(a, b blockKey) int { return cmp.Compare(a.time, b.time) })
-	return keys, nil
-}
-
-// The left endpoint of a raw window is excluded unless it lies outside the
-// representable Unix millisecond domain.
-func windowStart(t, window int64, history bool) int64 {
-	if t < math.MinInt64+window {
-		return math.MinInt64
-	}
-	start := t - window
-	if history && start < math.MaxInt64 {
-		return start + 1
-	}
-	return start
+	return best, best.lsn != 0, nil
 }

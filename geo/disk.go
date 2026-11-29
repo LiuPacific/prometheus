@@ -341,6 +341,9 @@ func readFrame(f *os.File, off, limit int64, lsn uint64, q *Query) (Record, int6
 		if err := spend(&q.left.MaxBytes, size, "bytes"); err != nil {
 			return Record{}, 0, err
 		}
+		if err := q.reserveRead(size); err != nil {
+			return Record{}, 0, err
+		}
 	}
 	p := make([]byte, int(size))
 	if _, err := f.ReadAt(p, off+frameHeader); err != nil {
@@ -427,11 +430,11 @@ func (d *disk) appendFrames(first uint64, records []Record) error {
 }
 
 func (d *disk) readRecord(lsn uint64) (Record, error) {
-	r, _, err := d.readQueryRecord(context.Background(), lsn, nil, false)
+	r, _, err := d.readQueryRecord(context.Background(), lsn, nil)
 	return r, err
 }
 
-func (d *disk) readQueryRecord(ctx context.Context, lsn uint64, q *Query, summary bool) (Record, int, error) {
+func (d *disk) readQueryRecord(ctx context.Context, lsn uint64, q *Query) (Record, int, error) {
 	d.mu.RLock()
 	if lsn == 0 || lsn > d.last {
 		d.mu.RUnlock()
@@ -452,7 +455,7 @@ func (d *disk) readQueryRecord(ctx context.Context, lsn uint64, q *Query, summar
 		var r Record
 		var count int
 		if q != nil {
-			r, count, err = block.queryRead(ctx, lsn-first, q, summary)
+			r, count, err = block.queryRead(ctx, lsn-first, q)
 		} else {
 			r, err = block.read(lsn - first)
 		}

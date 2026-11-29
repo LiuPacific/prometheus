@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -17,90 +16,420 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/plan"
 	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
-	"github.com/prometheus/prometheus/schema"
 )
 
-// ErrQuery identifies an undefined numeric projection or an incompatible field type.
+// ErrInvalidArgument identifies a type, schema or argument error in the expression.
+var ErrInvalidArgument = errors.New("invalid Geo query argument")
+
+// ErrQuery identifies an execution error involving stored data or ambiguous labels.
 var ErrQuery = errors.New("geo query evaluation failed")
 
 // ErrQueryLimit identifies an exhausted request-wide query budget.
 var ErrQueryLimit = errors.New("geo query budget exhausted")
 
-// QueryLimits bounds the cumulative work and results of one query, including
-// all evaluations of its projections across range and subquery steps.
+// QueryLimits bounds cumulative reads and work, and the live intermediate memory of a query.
 type QueryLimits struct {
 	MaxSeries, MaxObservations, MaxMembers, MaxResults, MaxBytes int
 }
 
-// DefaultQueryLimits returns the initial Geo query budgets.
+// DefaultQueryLimits supplies bounded defaults for Geo queries.
 func DefaultQueryLimits() QueryLimits {
 	return QueryLimits{MaxSeries: 50000, MaxObservations: 100000, MaxMembers: 1000000, MaxResults: 1000000, MaxBytes: 64 << 20}
 }
 
-// Query evaluates steps against one immutable snapshot and one schema snapshot.
+// Query evaluates sequential stages on one immutable snapshot with shared budgets.
 type Query struct {
-	view       View
-	schemas    map[string]MetricSchema
-	mu         sync.Mutex
-	left       QueryLimits
-	selections map[*plan.Expr]*querySelection
+	view        View
+	schemas     map[string]MetricSchema
+	left        QueryLimits
+	memoryMu    sync.Mutex
+	memoryLeft  int
+	readBuffers int
 }
 
 // NewQuery constructs a request-scoped execution context. Schemas are read-only.
 func NewQuery(v View, schemas map[string]MetricSchema, limits QueryLimits) *Query {
-	return &Query{view: v, schemas: schemas, left: limits, selections: map[*plan.Expr]*querySelection{}}
+	return &Query{view: v, schemas: schemas, left: limits, memoryLeft: limits.MaxBytes}
 }
 
-// Count is a numeric projection carrying the stable business labels.
-type Count struct {
+// ReserveBytes accounts live intermediate memory before allocation.
+func (q *Query) ReserveBytes(n int) error {
+	q.memoryMu.Lock()
+	defer q.memoryMu.Unlock()
+	return spend(&q.memoryLeft, uint64(n), "live bytes")
+}
+
+// ReleaseBytes returns a previous reservation to the request.
+func (q *Query) ReleaseBytes(n int) {
+	q.memoryMu.Lock()
+	q.memoryLeft += n
+	q.memoryMu.Unlock()
+}
+
+// Reserve transient WAL/block buffers against the same live budget as materialized stages.
+func (q *Query) reserveRead(n uint64) error {
+	if n > math.MaxInt {
+		return fmt.Errorf("%w: read buffer", ErrQueryLimit)
+	}
+	if err := q.ReserveBytes(int(n)); err != nil {
+		return err
+	}
+	q.readBuffers += int(n)
+	return nil
+}
+
+func (q *Query) releaseRead() {
+	q.ReleaseBytes(q.readBuffers)
+	q.readBuffers = 0
+}
+
+// Label content may be stored in a symbol table. Count expanded bytes when
+// reserving memory for keys that outlive their source label representation.
+func labelContentBytes(ls labels.Labels) int {
+	size := 0
+	ls.Range(func(l labels.Label) { size += len(l.Name) + len(l.Value) + 2 })
+	return size
+}
+
+// Sample is a floating-point projection with business labels.
+type Sample struct {
 	Labels labels.Labels
 	Value  float64
 }
 
-// QueryPoint is a selected original member of a spatial observation.
+// Attributes retains the typed wire values until the HTTP boundary.
+type Attributes map[string]*writepb.Attribute
+
+// MarshalJSON preserves numbers, strings, missing fields and nonfinite numbers.
+func (a Attributes) MarshalJSON() ([]byte, error) {
+	out := make(map[string]any, len(a))
+	for k, attr := range a {
+		switch v := attr.GetValue().(type) {
+		case *writepb.Attribute_Text:
+			out[k] = v.Text
+		case *writepb.Attribute_Number:
+			if math.IsNaN(v.Number) || math.IsInf(v.Number, 0) {
+				out[k] = map[string]string{"number": strconv.FormatFloat(v.Number, 'g', -1, 64)}
+			} else {
+				out[k] = v.Number
+			}
+		default:
+			return nil, fmt.Errorf("%w: invalid stored attribute %s", ErrQuery, k)
+		}
+	}
+	return json.Marshal(out)
+}
+
+// QueryPoint is an original member including its optional attributes.
 type QueryPoint struct {
-	X     float64        `json:"x"`
-	Y     float64        `json:"y"`
-	Attrs map[string]any `json:"attrs,omitempty"`
+	X     float64    `json:"x"`
+	Y     float64    `json:"y"`
+	Attrs Attributes `json:"attrs,omitempty"`
 }
 
-// Observation preserves the original timestamp, geometry type, CRS, observation
-// attributes, and the ordered subset of matching members.
+// Observation retains the original timestamp and ordered selection of members.
 type Observation struct {
-	Labels labels.Labels  `json:"labels"`
-	Time   int64          `json:"observation_ms"`
-	Type   string         `json:"geometry"`
-	CRS    string         `json:"crs"`
-	Attrs  map[string]any `json:"attrs,omitempty"`
-	Points []QueryPoint   `json:"points"`
+	Labels labels.Labels `json:"labels"`
+	Time   int64         `json:"observation_ms"`
+	Type   string        `json:"geometry"`
+	CRS    string        `json:"crs"`
+	Attrs  Attributes    `json:"attrs,omitempty"`
+	Points []QueryPoint  `json:"points"`
 }
 
-// Diagnostic gives the reason an otherwise eligible observation is unknown.
+// Diagnostic describes a matching sequence lacking a recent observation.
 type Diagnostic struct {
 	Labels          labels.Labels `json:"labels"`
 	Code            string        `json:"code"`
 	ObservationTime *int64        `json:"observation_ms,omitempty"`
 }
 
-// GeometryResult includes successfully evaluated observations and per-key diagnostics.
+// GeometryResult contains immutable rows and the schema binding for empty results.
+// A consumer must release its reference after the last use.
 type GeometryResult struct {
 	Observations []Observation `json:"observations"`
 	Diagnostics  []Diagnostic  `json:"diagnostics"`
+	schemas      map[string]MetricSchema
+	zeroPoints   []labels.Labels
+	query        *Query
+	parent       *GeometryResult
+	held, refs   int
+	released     bool
 }
 
-// Count projects the plan to numeric values at the given selector reference time.
-func (q *Query) Count(ctx context.Context, p *plan.Expr, referenceMS int64) ([]Count, error) {
-	_, counts, err := q.evaluate(ctx, p, referenceMS, true)
-	return counts, err
+func (q *Query) geometry(schemas map[string]MetricSchema, parent *GeometryResult) *GeometryResult {
+	g := &GeometryResult{query: q, schemas: schemas, parent: parent, refs: 1, Observations: []Observation{}, Diagnostics: []Diagnostic{}}
+	if parent != nil {
+		parent.refs++
+	}
+	return g
 }
 
-// Geometry preserves original observations even when their selected member list is empty.
-func (q *Query) Geometry(ctx context.Context, p *plan.Expr, referenceMS int64) (GeometryResult, error) {
-	res, _, err := q.evaluate(ctx, p, referenceMS, false)
-	return res, err
+func (g *GeometryResult) reserve(n int) error {
+	if err := g.query.ReserveBytes(n); err != nil {
+		return err
+	}
+	g.held += n
+	return nil
+}
+
+// Release drops the caller's reference, preserving storage still used by child results.
+func (g *GeometryResult) Release() {
+	if g != nil && !g.released {
+		g.released = true
+		g.drop()
+	}
+}
+
+func (g *GeometryResult) drop() {
+	for g != nil {
+		g.refs--
+		if g.refs > 0 {
+			return
+		}
+		g.query.ReleaseBytes(g.held)
+		p := g.parent
+		g.Observations = nil
+		g.Diagnostics = nil
+		g.zeroPoints = nil
+		g.schemas = nil
+		g.parent = nil
+		g = p
+	}
+}
+
+// Bind resolves the declared metric set for a selector, even when storage is empty.
+// Returned schemas belong to the immutable request snapshot.
+func (q *Query) Bind(matchers []*labels.Matcher, maxAgeMS *int64) (map[string]MetricSchema, error) {
+	if maxAgeMS != nil && *maxAgeMS < 0 {
+		return nil, fmt.Errorf("%w: negative freshness", ErrInvalidArgument)
+	}
+	for _, m := range matchers {
+		if m.Name == labels.MetricName && m.Type == labels.MatchEqual {
+			if _, ok := q.schemas[m.Value]; !ok {
+				return nil, fmt.Errorf("%w: undeclared Geo metric %q", ErrInvalidArgument, m.Value)
+			}
+		}
+	}
+	chosen := map[string]MetricSchema{}
+	for name, s := range q.schemas {
+		matches := true
+		for _, m := range matchers {
+			if m.Name == labels.MetricName && !m.Matches(name) {
+				matches = false
+				break
+			}
+		}
+		if !matches {
+			continue
+		}
+		if maxAgeMS == nil && s.MaxAge == nil {
+			return nil, fmt.Errorf("%w: metric %q needs max_age or geo_latest(selector, age)", ErrInvalidArgument, name)
+		}
+		chosen[name] = s
+	}
+	return chosen, nil
+}
+
+// ReadFiltered selects the latest complete observation at or before atMS, using the
+// metric freshness when maxAgeMS is nil. Predicates run in order during decoding.
+// Only surviving members and the business keys of valid zero-hit observations remain live.
+func (q *Query) ReadFiltered(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, predicates []Predicate) (_ *GeometryResult, retErr error) {
+	chosen, err := q.Bind(matchers, maxAgeMS)
+	if err != nil {
+		return nil, err
+	}
+	plan, err := q.prepareFilters(ctx, chosen, predicates)
+	if err != nil {
+		return nil, err
+	}
+	defer q.ReleaseBytes(plan.held)
+	result := q.geometry(chosen, nil)
+	defer func() {
+		if retErr != nil {
+			result.Release()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(chosen) == 0 {
+		return result, nil
+	}
+	s := q.view.s
+	if s == nil {
+		return nil, fmt.Errorf("%w: GeoStore is unavailable", ErrQuery)
+	}
+	if s.metrics != nil {
+		before, start := q.left, time.Now()
+		defer func() { s.metrics.observeQuery("latest", start, before, q.left, retErr) }()
+	}
+	s.filesMu.RLock()
+	defer s.filesMu.RUnlock()
+	if s.closed {
+		return nil, errClosed
+	}
+	selected := map[string]labels.Labels{}
+	indexBytes := 0
+	defer func() { q.ReleaseBytes(indexBytes) }()
+	err = q.visitVisibleSeries(ctx, func(name string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, ok := selected[name]; ok {
+			return nil
+		}
+		if err := spend(&q.left.MaxBytes, uint64(len(name)), "series index bytes"); err != nil {
+			return err
+		}
+		temporary := 96 + len(name)*2
+		if err := q.ReserveBytes(temporary); err != nil {
+			return err
+		}
+		defer q.ReleaseBytes(temporary)
+		var ls labels.Labels
+		if err := json.Unmarshal([]byte(name), &ls); err != nil {
+			return err
+		}
+		if _, ok := chosen[ls.Get(labels.MetricName)]; !ok || !matchesSeries(ls, matchers) {
+			return nil
+		}
+		if err := spend(&q.left.MaxSeries, 1, "series"); err != nil {
+			return err
+		}
+		if err := q.ReserveBytes(96 + len(name)); err != nil {
+			return err
+		}
+		indexBytes += 96 + len(name)
+		if err := result.reserve(32 + labelContentBytes(ls)); err != nil {
+			return err
+		}
+		selected[name] = ls
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for name, ls := range selected {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		schema := chosen[ls.Get(labels.MetricName)]
+		var age int64
+		if maxAgeMS != nil {
+			age = *maxAgeMS
+		} else {
+			age = time.Duration(*schema.MaxAge).Milliseconds()
+		}
+		key, ok, err := q.latest(ctx, name, atMS)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || (atMS >= math.MinInt64+age && key.time < atMS-age) {
+			d := Diagnostic{Labels: ls, Code: "missing"}
+			if ok {
+				d.Code = "stale"
+				d.ObservationTime = &key.time
+			}
+			if err := result.reserve(80); err != nil {
+				return nil, err
+			}
+			result.Diagnostics = append(result.Diagnostics, d)
+			continue
+		}
+		if err := q.readObservation(ctx, key, name, ls, schema, result, plan); err != nil {
+			return nil, err
+		}
+	}
+	if len(selected) == 0 {
+		if ls, ok := expectedKey(chosen, matchers); ok {
+			if err := result.reserve(96 + labelContentBytes(ls)); err != nil {
+				return nil, err
+			}
+			result.Diagnostics = append(result.Diagnostics, Diagnostic{Labels: ls, Code: "missing"})
+		}
+	}
+	slices.SortFunc(result.Observations, func(a, b Observation) int { return labels.Compare(a.Labels, b.Labels) })
+	slices.SortFunc(result.Diagnostics, func(a, b Diagnostic) int { return labels.Compare(a.Labels, b.Labels) })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (q *Query) readObservation(ctx context.Context, key blockKey, name string, ls labels.Labels, schema MetricSchema, result *GeometryResult, plan filterPlan) error {
+	defer q.releaseRead()
+	record, n, err := q.view.s.log.readQueryRecord(ctx, key.lsn, q)
+	if err != nil {
+		return err
+	}
+	if record.Series != name || record.Time != key.time {
+		return fmt.Errorf("%w: index mismatch for %s", ErrQuery, ls)
+	}
+	if err := q.reserveRead(uint64(4*len(record.Body) + 96*n)); err != nil {
+		return err
+	}
+	var obs writepb.Observation
+	if err := proto.Unmarshal(record.Body, &obs); err != nil {
+		return fmt.Errorf("%w: %s at %d: %w", ErrQuery, ls, key.time, err)
+	}
+	if err := validateAttributes(obs.Attrs, schema.ObservationAttributes, true); err != nil {
+		return fmt.Errorf("%w: %s at %d: %w", ErrQuery, ls, key.time, err)
+	}
+	row := Observation{Labels: ls, Time: record.Time, CRS: record.CRS, Attrs: obs.Attrs, Points: []QueryPoint{}}
+	var points []*writepb.Point
+	switch {
+	case schema.Geometry == "point" && obs.GetPoint() != nil:
+		row.Type = "Point"
+		points = []*writepb.Point{obs.GetPoint()}
+	case schema.Geometry == "multipoint" && obs.GetMultipoint() != nil:
+		row.Type = "MultiPoint"
+		points = obs.GetMultipoint().Points
+	default:
+		return fmt.Errorf("%w: %s at %d: observation shape conflicts with declared %s", ErrQuery, ls, key.time, schema.Geometry)
+	}
+	if err := plan.checkScan(&row); err != nil {
+		return err
+	}
+	for _, p := range points {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := validatePoint(p, schema.PointAttributes); err != nil {
+			return fmt.Errorf("%w: %s at %d: %w", ErrQuery, ls, key.time, err)
+		}
+		point := QueryPoint{X: p.GetX(), Y: p.GetY(), Attrs: p.Attrs}
+		if err := result.keepMember(ctx, plan, &row, point, true); err != nil {
+			return err
+		}
+	}
+	return result.finishRow(row, true)
+}
+
+// A fully specified declared identity can diagnose a source which has never reported.
+func expectedKey(chosen map[string]MetricSchema, matchers []*labels.Matcher) (labels.Labels, bool) {
+	equal := make(map[string]string, len(matchers))
+	for _, m := range matchers {
+		if m.Type != labels.MatchEqual || m.Value == "" {
+			return labels.EmptyLabels(), false
+		}
+		if v, ok := equal[m.Name]; ok && v != m.Value {
+			return labels.EmptyLabels(), false
+		}
+		equal[m.Name] = m.Value
+	}
+	s := chosen[equal[labels.MetricName]]
+	if len(s.IdentityLabels) == 0 {
+		return labels.EmptyLabels(), false
+	}
+	for _, k := range s.IdentityLabels {
+		if equal[k] == "" {
+			return labels.EmptyLabels(), false
+		}
+	}
+	return labels.FromMap(equal), true
 }
 
 func spend(left *int, n uint64, what string) error {
@@ -109,74 +438,6 @@ func spend(left *int, n uint64, what string) error {
 	}
 	*left -= int(n)
 	return nil
-}
-
-type querySelection struct {
-	labels   map[string]labels.Labels
-	names    []string
-	expected labels.Labels
-	fixed    bool
-}
-
-// Only matching label sets occupy the candidate budget. The labels of other
-// visible series of the same metric help infer its identity dimensions.
-func (q *Query) selectSeries(ctx context.Context, p *plan.Expr) (*querySelection, error) {
-	if sel := q.selections[p]; sel != nil {
-		return sel, nil
-	}
-	catalog := map[string]labels.Labels{}
-	equals := map[string]string{}
-	coversVisible := true
-	var metric string
-	for _, m := range p.Matchers {
-		if m.Type == labels.MatchEqual {
-			equals[m.Name] = m.Value
-			if m.Name == labels.MetricName {
-				metric = m.Value
-			}
-		}
-	}
-	if metric != "" {
-		if err := q.checkFields(metric, p.Filters); err != nil {
-			return nil, err
-		}
-	}
-	visit := func(name string) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if _, ok := catalog[name]; ok {
-			return nil
-		}
-		var ls labels.Labels
-		if err := json.Unmarshal([]byte(name), &ls); err != nil {
-			return fmt.Errorf("decode stored series labels: %w", err)
-		}
-		if coversVisible && metric != "" && ls.Get(labels.MetricName) == metric && len(q.schemas[metric].IdentityLabels) == 0 {
-			ls.Range(func(l labels.Label) {
-				if !schema.IsMetadataLabel(l.Name) && equals[l.Name] == "" {
-					coversVisible = false
-				}
-			})
-		}
-		if matchesSeries(ls, p.Matchers) {
-			if err := spend(&q.left.MaxBytes, uint64(len(name)), "candidate bytes"); err != nil {
-				return err
-			}
-			if err := spend(&q.left.MaxSeries, 1, "candidate series"); err != nil {
-				return err
-			}
-			catalog[name] = ls
-		}
-		return nil
-	}
-	if err := q.visitVisibleSeries(ctx, visit); err != nil {
-		return nil, err
-	}
-	sel := &querySelection{labels: catalog, names: slices.Sorted(maps.Keys(catalog))}
-	sel.expected, sel.fixed = q.expected(p.Matchers, coversVisible)
-	q.selections[p] = sel
-	return sel, nil
 }
 
 // visitVisibleSeries visits the union of the snapshot's active and sealed
@@ -202,38 +463,6 @@ func (q *Query) visitVisibleSeries(ctx context.Context, visit func(string) error
 	return ctx.Err()
 }
 
-func (q *Query) expected(matchers []*labels.Matcher, coversVisible bool) (labels.Labels, bool) {
-	equalities := map[string]string{}
-	business := false
-	for _, m := range matchers {
-		if m.Type != labels.MatchEqual || m.Value == "" {
-			return labels.EmptyLabels(), false
-		}
-		if v, ok := equalities[m.Name]; ok && v != m.Value {
-			return labels.EmptyLabels(), false
-		}
-		equalities[m.Name] = m.Value
-		if !schema.IsMetadataLabel(m.Name) {
-			business = true
-		}
-	}
-	metric := equalities[labels.MetricName]
-	if !business || metric == "" {
-		return labels.EmptyLabels(), false
-	}
-	if keys := q.schemas[metric].IdentityLabels; len(keys) > 0 {
-		for _, k := range keys {
-			if equalities[k] == "" {
-				return labels.EmptyLabels(), false
-			}
-		}
-	} else if !coversVisible {
-		return labels.EmptyLabels(), false
-	}
-
-	return labels.FromMap(equalities), true
-}
-
 func matchesSeries(ls labels.Labels, matchers []*labels.Matcher) bool {
 	for _, m := range matchers {
 		if !m.Matches(ls.Get(m.Name)) {
@@ -241,177 +470,6 @@ func matchesSeries(ls labels.Labels, matchers []*labels.Matcher) bool {
 		}
 	}
 	return true
-}
-
-func (q *Query) checkFields(metric string, filters []plan.Filter) error {
-	fields := q.schemas[metric].PointAttributes
-	for _, f := range filters {
-		kind := fields[f.Field]
-		if kind != "" && ((f.Op == "geo_attr_ge" && kind != "float64") || (f.Op == "geo_attr_eq" && kind != "string")) {
-			return fmt.Errorf("%w: %s.%s is declared as %s", ErrQuery, metric, f.Field, kind)
-		}
-	}
-	return nil
-}
-
-func (q *Query) evaluate(ctx context.Context, p *plan.Expr, t int64, numeric bool) (_ GeometryResult, _ []Count, retErr error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	s := q.view.s
-	if s.metrics != nil {
-		before, start := q.left, time.Now()
-		defer func() { s.metrics.observeQuery(queryKind(p, numeric), start, before, q.left, retErr) }()
-	}
-	s.filesMu.RLock()
-	defer s.filesMu.RUnlock()
-	if err := ctx.Err(); err != nil {
-		return GeometryResult{}, nil, err
-	}
-	if s.closed {
-		return GeometryResult{}, nil, errClosed
-	}
-	if p == nil || p.Window < 0 || (p.History && p.Window == 0) {
-		return GeometryResult{}, nil, fmt.Errorf("%w: invalid observation window", ErrQuery)
-	}
-	selection, err := q.selectSeries(ctx, p)
-	if err != nil {
-		return GeometryResult{}, nil, err
-	}
-	expected, fixed := selection.expected, selection.fixed
-	result := GeometryResult{Observations: []Observation{}, Diagnostics: []Diagnostic{}}
-	var counts []Count
-	seen := map[string]struct{}{}
-	for _, name := range selection.names {
-		if err := ctx.Err(); err != nil {
-			return GeometryResult{}, nil, err
-		}
-		ls := selection.labels[name]
-		if err := q.checkFields(ls.Get(labels.MetricName), p.Filters); err != nil {
-			return GeometryResult{}, nil, err
-		}
-		count, known, err := q.evaluateSeries(ctx, p, t, numeric, fixed, name, ls, &result)
-		if err != nil {
-			return GeometryResult{}, nil, err
-		}
-		if numeric && known {
-			if err := spend(&q.left.MaxResults, 1, "results"); err != nil {
-				return GeometryResult{}, nil, err
-			}
-			business := ls.DropReserved(schema.IsMetadataLabel)
-			key := string(business.Bytes(nil))
-			if err := spend(&q.left.MaxBytes, uint64(len(key))+16, "result bytes"); err != nil {
-				return GeometryResult{}, nil, err
-			}
-			if _, exists := seen[key]; exists {
-				return GeometryResult{}, nil, fmt.Errorf("%w: duplicate projected labels %s", ErrQuery, business)
-			}
-			seen[key] = struct{}{}
-			counts = append(counts, Count{Labels: business, Value: float64(count)})
-		}
-	}
-	if len(selection.names) == 0 && fixed {
-		if err := q.checkFields(expected.Get(labels.MetricName), p.Filters); err != nil {
-			return GeometryResult{}, nil, err
-		}
-		if err := q.diagnose(&result, numeric, fixed, expected, "missing", nil); err != nil {
-			return GeometryResult{}, nil, err
-		}
-	}
-	return result, counts, nil
-}
-
-func (q *Query) diagnose(result *GeometryResult, numeric, fixed bool, ls labels.Labels, code string, at *int64) error {
-	if numeric {
-		if fixed {
-			return fmt.Errorf("%w: %s %s", ErrQuery, code, ls)
-		}
-		return nil
-	}
-	if err := spend(&q.left.MaxResults, 1, "results"); err != nil {
-		return err
-	}
-	d := Diagnostic{Labels: ls, Code: code, ObservationTime: at}
-	if err := q.chargeJSON(d); err != nil {
-		return err
-	}
-	result.Diagnostics = append(result.Diagnostics, d)
-	return nil
-}
-
-func (q *Query) chargeJSON(item any) error {
-	data, err := json.Marshal(item)
-	if err != nil {
-		return err
-	}
-	return spend(&q.left.MaxBytes, uint64(len(data)), "result bytes")
-}
-
-func (q *Query) evaluateSeries(ctx context.Context, p *plan.Expr, t int64, numeric, fixed bool, name string, ls labels.Labels, result *GeometryResult) (int, bool, error) {
-	start := windowStart(t, p.Window, p.History)
-	mint := int64(math.MinInt64)
-	if p.History {
-		mint = start
-	}
-	keys, err := q.keys(ctx, name, mint, t, !p.History)
-	if err != nil {
-		return 0, false, err
-	}
-	if len(keys) == 0 {
-		return 0, false, q.diagnose(result, numeric, fixed, ls, "missing", nil)
-	}
-	if !p.History && keys[0].time < start {
-		return 0, false, q.diagnose(result, numeric, fixed, ls, "stale", &keys[0].time)
-	}
-	total := 0
-	known := true
-	summary := numeric && len(p.Filters) == 0
-	for _, key := range keys {
-		if err := ctx.Err(); err != nil {
-			return 0, false, err
-		}
-		r, n, err := q.view.s.log.readQueryRecord(ctx, key.lsn, q, summary)
-		if err != nil {
-			return 0, false, err
-		}
-		if summary {
-			total += n
-			continue
-		}
-		if r.Series != name || r.Time != key.time {
-			return 0, false, errors.New("geo key does not match stored observation")
-		}
-		if incompatibleCRS(p.Filters, r.CRS) {
-			known = false
-			if err := q.diagnose(result, numeric, fixed, ls, "incompatible_crs", &r.Time); err != nil {
-				return 0, false, err
-			}
-			continue
-		}
-		row, hits, err := q.selectMembers(ctx, ls, r, p.Filters, numeric)
-		if err != nil {
-			return 0, false, err
-		}
-		total += hits
-		if !numeric {
-			if err := spend(&q.left.MaxResults, 1, "results"); err != nil {
-				return 0, false, err
-			}
-			if err := q.chargeJSON(row); err != nil {
-				return 0, false, err
-			}
-			result.Observations = append(result.Observations, row)
-		}
-	}
-	return total, known, nil
-}
-
-func incompatibleCRS(filters []plan.Filter, crs string) bool {
-	for _, f := range filters {
-		if f.Op == "geo_bbox" && (crs == "" || crs != f.CRS) {
-			return true
-		}
-	}
-	return false
 }
 
 func (q *Query) wireMemberCount(ctx context.Context, raw []byte) (int, error) {
@@ -431,108 +489,4 @@ func (q *Query) wireMemberCount(ctx context.Context, raw []byte) (int, error) {
 	}
 	err := visitMessages(raw, 4, func(mp []byte) error { return visitMessages(mp, 1, member) })
 	return count, err
-}
-
-func (q *Query) selectMembers(ctx context.Context, ls labels.Labels, r Record, filters []plan.Filter, numeric bool) (Observation, int, error) {
-	var obs writepb.Observation
-	if err := proto.Unmarshal(r.Body, &obs); err != nil {
-		return Observation{}, 0, err
-	}
-	var members []*writepb.Point
-	var geom string
-	switch g := obs.Geometry.(type) {
-	case *writepb.Observation_Point:
-		members = []*writepb.Point{g.Point}
-		geom = "Point"
-	case *writepb.Observation_Multipoint:
-		members = g.Multipoint.Points
-		geom = "MultiPoint"
-	default:
-		return Observation{}, 0, errors.New("geo observation has unknown geometry")
-	}
-	var row Observation
-	if !numeric {
-		row = Observation{Labels: ls, Time: r.Time, Type: geom, CRS: r.CRS, Attrs: attributeValues(obs.Attrs), Points: []QueryPoint{}}
-	}
-	hits := 0
-	for _, point := range members {
-		if err := ctx.Err(); err != nil {
-			return Observation{}, 0, err
-		}
-		matched, err := pointMatches(point, filters)
-		if err != nil {
-			return Observation{}, 0, err
-		}
-		if !matched {
-			continue
-		}
-		hits++
-		if !numeric {
-			if err := spend(&q.left.MaxResults, 1, "results"); err != nil {
-				return Observation{}, 0, err
-			}
-			row.Points = append(row.Points, QueryPoint{X: point.GetX(), Y: point.GetY(), Attrs: attributeValues(point.Attrs)})
-		}
-	}
-	return row, hits, nil
-}
-
-func pointMatches(p *writepb.Point, filters []plan.Filter) (bool, error) {
-	for _, f := range filters {
-		switch f.Op {
-		case "geo_bbox":
-			b := f.Bounds
-			if p.GetX() < b[0] || p.GetX() > b[2] || p.GetY() < b[1] || p.GetY() > b[3] {
-				return false, nil
-			}
-		case "geo_attr_ge", "geo_attr_eq":
-			a := p.Attrs[f.Field]
-			if a == nil {
-				return false, nil
-			}
-			switch v := a.Value.(type) {
-			case *writepb.Attribute_Number:
-				if f.Op != "geo_attr_ge" {
-					return false, fmt.Errorf("%w: %s has numeric value", ErrQuery, f.Field)
-				}
-				if !(v.Number >= f.Number) {
-					return false, nil
-				}
-			case *writepb.Attribute_Text:
-				if f.Op != "geo_attr_eq" {
-					return false, fmt.Errorf("%w: %s has string value", ErrQuery, f.Field)
-				}
-				if v.Text != f.Text {
-					return false, nil
-				}
-			default:
-				return false, errors.New("geo attribute has no value")
-			}
-		default:
-			return false, fmt.Errorf("%w: unknown member filter %q", ErrQuery, f.Op)
-		}
-	}
-	return true, nil
-}
-
-// Nonfinite doubles use a tagged representation to remain distinguishable
-// from ordinary string attributes in a JSON response.
-func attributeValues(attrs map[string]*writepb.Attribute) map[string]any {
-	if len(attrs) == 0 {
-		return nil
-	}
-	values := make(map[string]any, len(attrs))
-	for field, a := range attrs {
-		switch v := a.Value.(type) {
-		case *writepb.Attribute_Text:
-			values[field] = v.Text
-		case *writepb.Attribute_Number:
-			if math.IsNaN(v.Number) || math.IsInf(v.Number, 0) {
-				values[field] = map[string]string{"number": strconv.FormatFloat(v.Number, 'g', -1, 64)}
-			} else {
-				values[field] = v.Number
-			}
-		}
-	}
-	return values
 }

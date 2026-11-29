@@ -9,20 +9,20 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
+	"time"
 
+	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/plan"
 	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-const (
-	minuteMS     int64 = 60000
-	forestLabels       = `{"__name__":"fire","region":"17","source":"sat"}`
-)
+func metricMatchers(metric string) []*labels.Matcher {
+	return []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, metric)}
+}
 
 func attributeNumber(v float64) *writepb.Attribute {
 	return &writepb.Attribute{Value: &writepb.Attribute_Number{Number: v}}
@@ -32,348 +32,401 @@ func attributeText(v string) *writepb.Attribute {
 	return &writepb.Attribute{Value: &writepb.Attribute_Text{Text: v}}
 }
 
-func detection(x, y float64, attrs map[string]*writepb.Attribute) *writepb.Point {
-	return &writepb.Point{X: &x, Y: &y, Attrs: attrs}
-}
-
-func queryFixtures(t *testing.T) (MetricSchema, []Record) {
-	t.Helper()
-	schema := MetricSchema{Geometry: "multipoint", DefaultCRS: "A", PointAttributes: map[string]string{"confidence": "float64", "class": "string"}}
-	scan := func(minutes int64, crs string, points ...*writepb.Point) Record {
-		ms := minutes * minuteMS
-		obs := &writepb.Observation{TimestampMs: &ms, Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: points}}}
-		r, err := observationRecord(forestLabels, schema, obs)
-		require.NoError(t, err)
-		r.CRS = crs
-		return r
-	}
-	high := detection(2, 3, map[string]*writepb.Attribute{"confidence": attributeNumber(.96), "class": attributeText("")})
-	low := detection(2, 3, map[string]*writepb.Attribute{"confidence": attributeNumber(.81)})
-	return schema, []Record{scan(100, "A", high, low), scan(105, "A"), scan(120, "", high), scan(125, "B", high), scan(130, "A", detection(5, 0, nil))}
-}
-
-func fixedMatchers(metric, region, source string) []*labels.Matcher {
-	out := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, metric)}
-	if region != "" {
-		out = append(out, labels.MustNewMatcher(labels.MatchEqual, "region", region))
-	}
-	if source != "" {
-		out = append(out, labels.MustNewMatcher(labels.MatchEqual, "source", source))
-	}
-	return out
-}
-
-func TestGeoQueryObservationSemantics(t *testing.T) {
-	schema, records := queryFixtures(t)
-	for _, sealed := range []bool{false, true} {
-		name := "WAL"
-		if sealed {
-			name = "block"
-		}
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			s, err := Open(dir, DefaultStoreOptions())
+func TestPointGeometryPlan(t *testing.T) {
+	for _, mode := range []string{"wal", "block"} {
+		t.Run(mode, func(t *testing.T) {
+			d := t.TempDir()
+			s, err := Open(d, DefaultStoreOptions())
 			require.NoError(t, err)
-			require.NoError(t, s.Write(t.Context(), records))
-			if sealed {
+			age := model.Duration(10 * time.Minute)
+			schema := MetricSchema{Geometry: "point", DefaultCRS: "local", MaxAge: &age, PointAttributes: map[string]string{"speed": "float64", "gear": "string"}, ObservationAttributes: map[string]string{"quality": "string"}}
+			write := func(id string, ms int64, x, y float64, gear string, speed *float64) {
+				attrs := map[string]*writepb.Attribute{"gear": attributeText(gear)}
+				if speed != nil {
+					attrs["speed"] = attributeNumber(*speed)
+				}
+				o := &writepb.Observation{TimestampMs: &ms, Attrs: map[string]*writepb.Attribute{"quality": attributeText("")}, Geometry: &writepb.Observation_Point{Point: &writepb.Point{X: &x, Y: &y, Attrs: attrs}}}
+				r, err := observationRecord(`{"__name__":"car","car_id":"`+id+`"}`, schema, o)
+				require.NoError(t, err)
+				require.NoError(t, s.Write(t.Context(), []Record{r}))
+			}
+			write("A", 3, 0, 0, "D", proto.Float64(30))
+			write("B", 4, 1, 0, "D", proto.Float64(0))
+			write("C", 5, 0.2, 0.2, "D", nil)
+			write("D", 6, 0.3, 0.8, "N", proto.Float64(90))
+			write("E", 7, 1.75, 1.5, "D", proto.Float64(90))
+			write("A", 101, 20, 20, "R", proto.Float64(0))
+			if mode == "block" {
 				require.NoError(t, s.Close())
-				s, err = Open(dir, DefaultStoreOptions())
+				s, err = Open(d, DefaultStoreOptions())
 				require.NoError(t, err)
 			}
 			t.Cleanup(func() { require.NoError(t, s.Close()) })
-			q := NewQuery(s.Snapshot(), map[string]MetricSchema{"fire": schema}, DefaultQueryLimits())
-			base := plan.Expr{Matchers: fixedMatchers("fire", "17", "sat"), Window: 10 * minuteMS}
-			bbox := plan.Filter{Op: "geo_bbox", Bounds: [4]float64{0, 0, 2, 3}, CRS: "A"}
-			high := plan.Filter{Op: "geo_attr_ge", Field: "confidence", Number: .9}
-			empty := plan.Filter{Op: "geo_attr_eq", Field: "class", Text: ""}
-			check := func(p plan.Expr, at int64, want float64) {
-				t.Helper()
-				got, err := q.Count(t.Context(), &p, at*minuteMS)
-				require.NoError(t, err)
-				require.Len(t, got, 1)
-				require.Equal(t, labels.FromStrings("region", "17", "source", "sat"), got[0].Labels)
-				require.Equal(t, want, got[0].Value)
-			}
-			check(base, 102, 2)
-			check(base, 105, 0)
-			check(base, 115, 0)
-			p := base
-			p.Filters = []plan.Filter{bbox, high, empty}
-			check(p, 102, 1)
-			m, err := q.Geometry(t.Context(), &p, 102*minuteMS)
+			q := NewQuery(s.Snapshot(), map[string]MetricSchema{"car": schema}, DefaultQueryLimits())
+			g, err := q.ReadFiltered(t.Context(), metricMatchers("car"), 100, nil, nil)
 			require.NoError(t, err)
-			require.Empty(t, m.Diagnostics)
-			require.Len(t, m.Observations, 1)
-			row := m.Observations[0]
-			require.Equal(t, 100*minuteMS, row.Time)
-			require.Equal(t, "A", row.CRS)
-			require.Equal(t, "MultiPoint", row.Type)
-			require.Equal(t, []QueryPoint{{X: 2, Y: 3, Attrs: map[string]any{"confidence": .96, "class": ""}}}, row.Points)
-			p = base
-			p.History = true
-			check(p, 105, 2)
-			raw, err := q.Geometry(t.Context(), &p, 105*minuteMS)
+			require.Len(t, g.Observations, 5)
+			// E lies inside the envelope but outside this concave polygon.
+			ring := []float64{0, 0, 2, 0, 2, 1, 1, 1, 1, 2, 0, 2, 0, 0}
+			inside, err := q.Filter(t.Context(), g, []Predicate{{Op: "geo_contain", Coordinates: ring}})
 			require.NoError(t, err)
-			require.Len(t, raw.Observations, 2)
-			require.Len(t, raw.Observations[0].Points, 2)
-			require.Equal(t, []QueryPoint{}, raw.Observations[1].Points)
-			check(p, 110, 0)
-			p = base
-			p.Filters = []plan.Filter{bbox}
-			check(p, 130, 0)
-			for _, tc := range []struct {
-				at       int64
-				p        plan.Expr
-				code     string
-				observed int64
-			}{{116, base, "stale", 105}, {80, base, "missing", 0}, {120, p, "incompatible_crs", 120}, {125, p, "incompatible_crs", 125}} {
-				result, err := q.Geometry(t.Context(), &tc.p, tc.at*minuteMS)
-				require.NoError(t, err)
-				require.Empty(t, result.Observations)
-				require.Len(t, result.Diagnostics, 1)
-				d := result.Diagnostics[0]
-				require.Equal(t, tc.code, d.Code)
-				if tc.observed != 0 {
-					require.NotNil(t, d.ObservationTime)
-					require.Equal(t, tc.observed*minuteMS, *d.ObservationTime)
-				}
-				_, err = q.Count(t.Context(), &tc.p, tc.at*minuteMS)
-				require.ErrorIs(t, err, ErrQuery)
-				require.ErrorContains(t, err, tc.code)
-			}
-			check(base, 120, 1)
-			p = base
-			p.Window = 0
-			check(p, 100, 2)
-			_, err = q.Count(t.Context(), &p, 100*minuteMS+1)
-			require.ErrorContains(t, err, "stale")
-			p = base
-			p.History = true
-			p.Window = minuteMS
-			_, err = q.Count(t.Context(), &p, 116*minuteMS)
-			require.ErrorContains(t, err, "missing")
-			p = base
-			p.Filters = []plan.Filter{{Op: "geo_attr_ge", Field: "class", Number: 1}}
-			_, err = q.Count(t.Context(), &p, 105*minuteMS)
+			require.Len(t, inside.Observations, 4)
+			drive, err := q.Filter(t.Context(), inside, []Predicate{{Op: "geo_attr_eq", Field: "gear", Text: "D"}})
+			require.NoError(t, err)
+			require.Len(t, drive.Observations, 3)
+			frozen, err := q.PointValues(t.Context(), drive, "speed", 2)
+			require.NoError(t, err)
+			require.Len(t, frozen, 2)
+			require.True(t, labels.Equal(labels.FromStrings("car_id", "A"), frozen[0].Labels))
+			require.Equal(t, 30., frozen[0].Value)
+			require.True(t, labels.Equal(labels.FromStrings("car_id", "B"), frozen[1].Labels))
+			require.Zero(t, frozen[1].Value)
+			q.ReleaseSamples(frozen)
+			_, err = q.PointValues(t.Context(), drive, "speed", 1)
+			require.ErrorIs(t, err, ErrQueryLimit)
+			write("A", 99, 4, 4, "N", proto.Float64(0))
+			chosen, err := q.SelectBy(t.Context(), drive, []labels.Labels{labels.FromStrings("car_id", "A")}, []string{"car_id"})
+			require.NoError(t, err)
+			require.Len(t, chosen.Observations, 1)
+			require.Equal(t, int64(3), chosen.Observations[0].Time)
+			payload, err := json.Marshal(chosen)
+			require.NoError(t, err)
+			require.Contains(t, string(payload), `"quality":""`)
+			require.Contains(t, string(payload), `"speed":30`)
+			_, err = q.SelectBy(t.Context(), drive, []labels.Labels{labels.EmptyLabels()}, []string{"car_id"})
 			require.ErrorIs(t, err, ErrQuery)
-			p = base
-			p.Filters = []plan.Filter{{Op: "geo_attr_eq", Field: "absent", Text: ""}}
-			check(p, 102, 0)
+			fresh := NewQuery(s.Snapshot(), map[string]MetricSchema{"car": schema}, DefaultQueryLimits())
+			newRows, err := fresh.ReadFiltered(t.Context(), metricMatchers("car"), 100, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, int64(99), newRows.Observations[0].Time)
+			newRows.Release()
+			g.Release()
+			inside.Release()
+			drive.Release()
+			chosen.Release()
+			require.Equal(t, DefaultQueryLimits().MaxBytes, q.memoryLeft)
+			_, err = q.Bind(metricMatchers("unknown"), nil)
+			require.ErrorIs(t, err, ErrInvalidArgument)
+			_, err = q.ReadFiltered(t.Context(), metricMatchers("unknown"), 100, nil, nil)
+			require.ErrorIs(t, err, ErrInvalidArgument)
 		})
 	}
 }
 
-func TestGeoQueryExpectedAndDiscoveredKeys(t *testing.T) {
-	schema, records := queryFixtures(t)
-	dir := t.TempDir()
-	s, err := Open(dir, DefaultStoreOptions())
+func TestFreshnessSchemaAndScan(t *testing.T) {
+	age := model.Duration(time.Minute)
+	schema := MetricSchema{Geometry: "multipoint", MaxAge: &age, PointAttributes: map[string]string{"confidence": "float64"}}
+	at := int64(100)
+	r, err := observationRecord(`{"__name__":"scan"}`, schema, &writepb.Observation{TimestampMs: &at, Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{}}})
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	require.NoError(t, s.Write(t.Context(), records[:1]))
-	for _, declare := range []bool{false, true} {
-		if declare {
-			schema.IdentityLabels = []string{"region", "source"}
-		}
-		q := NewQuery(s.Snapshot(), map[string]MetricSchema{"fire": schema}, DefaultQueryLimits())
-		for _, tc := range []struct {
-			metric, region, source string
-			missing                bool
-		}{{"fire", "unknown", "", false}, {"fire", "unknown", "sat", true}, {"never", "", "", false}, {"never", "unknown", "sat", true}} {
-			p := plan.Expr{Matchers: fixedMatchers(tc.metric, tc.region, tc.source), Window: minuteMS}
-			out, err := q.Geometry(t.Context(), &p, 100*minuteMS)
-			require.NoError(t, err)
-			if tc.missing {
-				require.Len(t, out.Diagnostics, 1)
-				require.Equal(t, "missing", out.Diagnostics[0].Code)
-			} else {
-				require.Empty(t, out.Diagnostics)
-			}
-			_, err = q.Count(t.Context(), &p, 100*minuteMS)
-			if tc.missing {
-				require.ErrorIs(t, err, ErrQuery)
-			} else {
-				require.NoError(t, err)
-			}
-		}
-		p := plan.Expr{Matchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "source", "s.*"), labels.MustNewMatcher(labels.MatchNotEqual, "region", "18"), labels.MustNewMatcher(labels.MatchEqual, "absent", "")}, Window: minuteMS}
-		out, err := q.Count(t.Context(), &p, 100*minuteMS)
-		require.NoError(t, err)
-		require.Len(t, out, 1)
-		out, err = q.Count(t.Context(), &p, 105*minuteMS)
-		require.NoError(t, err)
-		require.Empty(t, out)
-	}
-}
-
-func TestGeoQuerySnapshotAndBudgets(t *testing.T) {
-	schema, records := queryFixtures(t)
 	s, err := Open(t.TempDir(), DefaultStoreOptions())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	unrelated := records[0]
-	unrelated.Series = `{"__name__":"different","padding":"` + strings.Repeat("x", 8192) + `"}`
-	require.NoError(t, s.Write(t.Context(), []Record{records[0], unrelated}))
-	old := s.Snapshot()
-	require.NoError(t, s.Write(t.Context(), records[1:2]))
-	p := plan.Expr{Matchers: fixedMatchers("fire", "17", "sat"), Window: 10 * minuteMS}
-	limits := DefaultQueryLimits()
-	limits.MaxSeries = 1
-	limits.MaxBytes = 2048
-	q := NewQuery(old, map[string]MetricSchema{"fire": schema}, limits)
-	for range 2 {
-		got, err := q.Count(t.Context(), &p, 105*minuteMS)
+	require.NoError(t, s.Write(t.Context(), []Record{r}))
+	q := NewQuery(s.Snapshot(), map[string]MetricSchema{"scan": schema}, DefaultQueryLimits())
+	for _, tc := range []struct {
+		t int64
+		n int
+	}{{99, 0}, {100, 1}, {60100, 1}, {60101, 0}} {
+		g, err := q.ReadFiltered(t.Context(), metricMatchers("scan"), tc.t, nil, nil)
 		require.NoError(t, err)
-		require.Equal(t, 2., got[0].Value)
-	}
-	for _, name := range []string{"candidate", "observations", "members", "results", "bytes"} {
-		l := DefaultQueryLimits()
-		switch name {
-		case "candidate":
-			l.MaxSeries = 0
-		case "observations":
-			l.MaxObservations = 0
-		case "members":
-			l.MaxMembers = 1
-		case "results":
-			l.MaxResults = 1
-		case "bytes":
-			l.MaxBytes = 1
+		require.Len(t, g.Observations, tc.n)
+		v, err := q.CountValues(t.Context(), g, tc.n)
+		require.NoError(t, err)
+		if tc.n == 1 {
+			require.Len(t, v, 1)
+			require.Zero(t, v[0].Value)
+		} else {
+			require.Empty(t, v)
 		}
-		q := NewQuery(old, nil, l)
-		_, err := q.Geometry(t.Context(), &p, 100*minuteMS)
-		require.ErrorIs(t, err, ErrQueryLimit)
-		require.ErrorContains(t, err, name)
+		q.ReleaseSamples(v)
+		_, err = q.PointValues(t.Context(), g, "confidence", 4)
+		require.ErrorIs(t, err, ErrInvalidArgument)
+		_, err = q.Filter(t.Context(), g, []Predicate{{Op: "geo_attr_ge", Field: "confidence", Number: math.NaN()}})
+		require.ErrorIs(t, err, ErrInvalidArgument)
+		g.Release()
 	}
-	limits = DefaultQueryLimits()
-	limits.MaxObservations = 1
-	q = NewQuery(old, nil, limits)
-	_, err = q.Count(t.Context(), &p, 100*minuteMS)
+	wrong := MetricSchema{Geometry: "point", MaxAge: &age}
+	reload := NewQuery(s.Snapshot(), map[string]MetricSchema{"scan": wrong}, DefaultQueryLimits())
+	_, err = reload.ReadFiltered(t.Context(), metricMatchers("scan"), 100, nil, nil)
+	require.ErrorIs(t, err, ErrQuery)
+	undeclared := NewQuery(s.Snapshot(), nil, DefaultQueryLimits())
+	wide, err := undeclared.ReadFiltered(t.Context(), []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, "s.*")}, 100, nil, nil)
 	require.NoError(t, err)
-	_, err = q.Count(t.Context(), &p, 100*minuteMS)
-	require.ErrorIs(t, err, ErrQueryLimit)
+	require.Empty(t, wide.Observations)
+	wide.Release()
+	noDefault := NewQuery(s.Snapshot(), map[string]MetricSchema{"scan": {Geometry: "multipoint"}}, DefaultQueryLimits())
+	_, err = noDefault.ReadFiltered(t.Context(), metricMatchers("scan"), at, nil, nil)
+	require.ErrorIs(t, err, ErrInvalidArgument)
+	zero := int64(0)
+	exact, err := noDefault.ReadFiltered(t.Context(), metricMatchers("scan"), at, &zero, nil)
+	require.NoError(t, err)
+	require.Len(t, exact.Observations, 1)
+	exact.Release()
+	require.Equal(t, DefaultQueryLimits().MaxBytes, q.memoryLeft)
+}
+
+func TestPolygonAndQueryBudgets(t *testing.T) {
+	q := NewQuery(View{}, nil, DefaultQueryLimits())
+	g := q.geometry(nil, nil)
+	for _, coords := range [][]float64{{0, 0, 1, 1}, {0, 0, 1, 0, 2, 0, 0, 0}, {0, 0, 2, 2, 0, 2, 2, 0, 0, 0}, {0, 0, 1, 0, 1, 1, 2, 2}, {0, 0, 1, 0, 1, 1, math.Inf(1), 0}} {
+		_, err := q.Filter(t.Context(), g, []Predicate{{Op: "geo_contain", Coordinates: coords}})
+		require.ErrorIs(t, err, ErrInvalidArgument)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = q.Geometry(ctx, &p, 100*minuteMS)
+	_, err := q.Filter(ctx, g, []Predicate{{Op: "geo_contain", Coordinates: []float64{0, 0, 1, 0, 1, 1, 0, 0}}})
 	require.ErrorIs(t, err, context.Canceled)
+	small := DefaultQueryLimits()
+	small.MaxMembers = 2
+	q = NewQuery(View{}, nil, small)
+	_, err = q.Filter(t.Context(), q.geometry(nil, nil), []Predicate{{Op: "geo_contain", Coordinates: []float64{0, 0, 1, 0, 1, 1, 0, 0}}})
+	require.ErrorIs(t, err, ErrQueryLimit)
+	require.Equal(t, small.MaxBytes, q.memoryLeft)
+	require.ErrorIs(t, q.ReserveBytes(small.MaxBytes+1), ErrQueryLimit)
 }
 
-func TestGeoQueryUnfilteredBlockCountReadsOnlyDirectory(t *testing.T) {
-	_, records := queryFixtures(t)
-	dir := t.TempDir()
-	s, err := Open(dir, DefaultStoreOptions())
-	require.NoError(t, err)
-	require.NoError(t, s.Write(t.Context(), records[:1]))
-	require.NoError(t, s.Close())
-	s, err = Open(dir, DefaultStoreOptions())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	// After opening the tested view, truncate a coordinate column. A projection
-	// that actually needs coordinates must fail and must not leak partial rows.
-	files, err := filepath.Glob(filepath.Join(dir, "blocks", "*", "x"))
-	require.NoError(t, err)
-	require.Len(t, files, 1)
-	require.NoError(t, os.Truncate(files[0], 0))
-	p := plan.Expr{Matchers: fixedMatchers("fire", "17", "sat"), Window: minuteMS}
-	q := NewQuery(s.Snapshot(), nil, DefaultQueryLimits())
-	out, err := q.Count(t.Context(), &p, 100*minuteMS)
-	require.NoError(t, err)
-	require.Equal(t, 2., out[0].Value)
-	rows, err := q.Geometry(t.Context(), &p, 100*minuteMS)
-	require.Error(t, err)
-	require.NotErrorIs(t, err, ErrQuery)
-	require.Empty(t, rows.Observations)
-}
-
-func TestGeoQueryJSONNumbersAndTimeModifiers(t *testing.T) {
-	payload, err := json.Marshal(attributeValues(map[string]*writepb.Attribute{"float": attributeNumber(math.NaN()), "string": attributeText("NaN")}))
-	require.NoError(t, err)
-	require.JSONEq(t, `{"float":{"number":"NaN"},"string":"NaN"}`, string(payload))
-	fixed := int64(7500)
+func TestNumericAttributePresenceAndScope(t *testing.T) {
+	schema := MetricSchema{Geometry: "point", DefaultCRS: "local", PointAttributes: map[string]string{"v": "float64", "name": "string"}, ObservationAttributes: map[string]string{"v": "string"}}
+	staleBits := math.Float64frombits(0x7ff0000000000002)
+	var rows []Record
 	for _, tc := range []struct {
-		p    plan.Expr
-		want int64
-	}{{plan.Expr{Offset: 200}, 9800}, {plan.Expr{Timestamp: &fixed, Offset: -200}, 7700}, {plan.Expr{AtStart: true, Offset: 200}, 800}, {plan.Expr{AtEnd: true, Offset: 200}, 19800}} {
-		out, err := tc.p.ReferenceTime(10000, 1000, 20000)
+		id   string
+		v    *float64
+		name *string
+	}{
+		{"A", nil, nil}, {"B", proto.Float64(0), proto.String("")}, {"C", &staleBits, proto.String("NaN")}, {"D", proto.Float64(math.Inf(1)), nil},
+	} {
+		attrs := Attributes{}
+		if tc.v != nil {
+			attrs["v"] = attributeNumber(*tc.v)
+		}
+		if tc.name != nil {
+			attrs["name"] = attributeText(*tc.name)
+		}
+		raw := &writepb.Observation{TimestampMs: proto.Int64(10), Attrs: map[string]*writepb.Attribute{"v": attributeText("sensor")}, Geometry: &writepb.Observation_Point{Point: &writepb.Point{X: proto.Float64(0), Y: proto.Float64(0), Attrs: attrs}}}
+		r, err := observationRecord(`{"__name__":"p","car_id":"`+tc.id+`"}`, schema, raw)
 		require.NoError(t, err)
-		require.Equal(t, tc.want, out)
+		rows = append(rows, r)
 	}
-	_, err = (&plan.Expr{Offset: 1}).ReferenceTime(math.MinInt64, 0, 0)
-	require.Error(t, err)
-}
-
-func TestGeoQueryMovementAndRepeatedDetections(t *testing.T) {
-	series := `{"__name__":"position","fleet":"east","vehicle_id":"42"}`
-	schema := MetricSchema{Geometry: "point", DefaultCRS: "A", PointAttributes: map[string]string{"speed": "float64"}, ObservationAttributes: map[string]string{"source": "string"}}
 	s, err := Open(t.TempDir(), DefaultStoreOptions())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	for _, fix := range []struct {
-		at int64
-		x  float64
-	}{{100, 1}, {103, 1}, {104, 2}} {
-		point := detection(fix.x, 0, map[string]*writepb.Attribute{"speed": attributeNumber(0)})
-		obs := &writepb.Observation{TimestampMs: &fix.at, Attrs: map[string]*writepb.Attribute{"source": attributeText("gps")}, Geometry: &writepb.Observation_Point{Point: point}}
-		r, err := observationRecord(series, schema, obs)
-		require.NoError(t, err)
-		require.NoError(t, s.Write(t.Context(), []Record{r}))
+	require.NoError(t, s.Write(t.Context(), rows))
+	q := NewQuery(s.Snapshot(), map[string]MetricSchema{"p": schema}, DefaultQueryLimits())
+	exact := int64(0)
+	all, err := q.ReadFiltered(t.Context(), metricMatchers("p"), 10, &exact, nil)
+	require.NoError(t, err)
+	qvalues, err := q.PointValues(t.Context(), all, "v", 3)
+	require.NoError(t, err)
+	require.Len(t, qvalues, 3)
+	require.Zero(t, qvalues[0].Value)
+	require.True(t, math.IsNaN(qvalues[1].Value))
+	require.NotEqual(t, math.Float64bits(staleBits), math.Float64bits(qvalues[1].Value))
+	require.True(t, math.IsInf(qvalues[2].Value, 1))
+	q.ReleaseSamples(qvalues)
+	jsonValue, err := json.Marshal(all)
+	require.NoError(t, err)
+	require.Contains(t, string(jsonValue), `"v":{"number":"NaN"}`)
+	matched, err := q.Filter(t.Context(), all, []Predicate{{Op: "geo_attr_ge", Field: "v", Number: 0}})
+	require.NoError(t, err)
+	require.Len(t, matched.Observations, 2)
+	v, err := q.CountValues(t.Context(), matched, 4)
+	require.NoError(t, err)
+	require.Len(t, v, 4)
+	q.ReleaseSamples(v)
+	emptyName, err := q.Filter(t.Context(), all, []Predicate{{Op: "geo_attr_eq", Field: "name", Text: ""}})
+	require.NoError(t, err)
+	require.Len(t, emptyName.Observations, 1)
+	require.Equal(t, "B", emptyName.Observations[0].Labels.Get("car_id"))
+	absent, err := q.Filter(t.Context(), all, []Predicate{{Op: "geo_attr_eq", Field: "name", Text: "unreported"}})
+	require.NoError(t, err)
+	v, err = q.PointValues(t.Context(), absent, "v", 0)
+	require.NoError(t, err)
+	require.Empty(t, v)
+	q.ReleaseSamples(v)
+	_, err = q.CountValues(t.Context(), matched, 0)
+	require.ErrorIs(t, err, ErrQueryLimit)
+	_, err = q.PointValues(t.Context(), all, "name", 5)
+	require.ErrorIs(t, err, ErrInvalidArgument)
+	for _, g := range []*GeometryResult{all, matched, emptyName, absent} {
+		g.Release()
 	}
-	q := NewQuery(s.Snapshot(), map[string]MetricSchema{"position": schema}, DefaultQueryLimits())
-	p := plan.Expr{Matchers: fixedMatchers("position", "", ""), Window: 10, Filters: []plan.Filter{{Op: "geo_bbox", Bounds: [4]float64{0, 0, 1, 1}, CRS: "A"}}}
-	out, err := q.Geometry(t.Context(), &p, 104)
-	require.NoError(t, err)
-	require.Len(t, out.Observations, 1)
-	require.Equal(t, "Point", out.Observations[0].Type)
-	require.Empty(t, out.Observations[0].Points)
-	require.Equal(t, map[string]any{"source": "gps"}, out.Observations[0].Attrs)
-	p.History = true
-	counts, err := q.Count(t.Context(), &p, 104)
-	require.NoError(t, err)
-	require.Equal(t, 2., counts[0].Value)
-	raw, err := q.Geometry(t.Context(), &p, 104)
-	require.NoError(t, err)
-	require.Len(t, raw.Observations, 3)
-	require.Equal(t, int64(100), raw.Observations[0].Time)
-	require.Equal(t, int64(103), raw.Observations[1].Time)
-	require.Equal(t, raw.Observations[0].Points, raw.Observations[1].Points)
-	require.Equal(t, map[string]any{"speed": 0.}, raw.Observations[0].Points[0].Attrs)
+	require.Equal(t, DefaultQueryLimits().MaxBytes, q.memoryLeft)
 }
 
-func TestGeoQueryLongSeriesAndResponseBytes(t *testing.T) {
-	dir := t.TempDir()
-	schema, rows := queryFixtures(t)
-	series := `{"__name__":"fire","long":"` + strings.Repeat("a", 128) + `","region":"17","source":"sat"}`
-	// The block index has a long contiguous series and a distinct series which
-	// sorts after it. Both must survive the jump to the next dictionary entry.
-	s, err := Open(dir, DefaultStoreOptions())
+func TestQuerySchemaReloadRevokesPersistedMetrics(t *testing.T) {
+	s, err := Open(t.TempDir(), DefaultStoreOptions())
 	require.NoError(t, err)
-	for i := range 40 {
-		ts := int64(i)
-		obs := &writepb.Observation{TimestampMs: &ts, Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{}}}
-		r, err := observationRecord(series, schema, obs)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	config := filepath.Join(t.TempDir(), "geo.yml")
+	load := func(configText string) ReceiverOptions {
+		require.NoError(t, os.WriteFile(config, []byte(configText), 0o600))
+		opts, _, err := LoadReceiverConfig(config)
+		require.NoError(t, err)
+		return opts
+	}
+	opts := load("metrics:\n  car: {geometry: point, max_age: 10m, point_attributes: {speed: float64}}\n  retired: {geometry: point, max_age: 10m}\n")
+	receiver, err := NewReceiver(s, opts)
+	require.NoError(t, err)
+	for _, name := range []string{"car", "retired"} {
+		p := &writepb.Point{X: proto.Float64(2), Y: proto.Float64(3)}
+		if name == "car" {
+			p.Attrs = Attributes{"speed": attributeNumber(30)}
+		}
+		obs := &writepb.Observation{TimestampMs: proto.Int64(10), Geometry: &writepb.Observation_Point{Point: p}}
+		r, err := observationRecord(`{"__name__":"`+name+`","id":"A"}`, opts.Metrics[name], obs)
 		require.NoError(t, err)
 		require.NoError(t, s.Write(t.Context(), []Record{r}))
 	}
-	other := rows[0]
-	other.Series = `{"__name__":"z"}`
-	require.NoError(t, s.Write(t.Context(), []Record{other}))
-	require.NoError(t, s.Close())
-	s, err = Open(dir, DefaultStoreOptions())
+	query := func() *Query { return NewQuery(s.Snapshot(), receiver.QuerySchemas(), DefaultQueryLimits()) }
+	old := query()
+	*opts.Metrics["car"].MaxAge = 0
+	opts = load("metrics:\n  car: {geometry: point, max_age: 0s, point_attributes: {speed: float64}}\n")
+	require.NoError(t, receiver.ApplyOptions(opts))
+	wide := []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, ".+")}
+	oldRows, err := old.ReadFiltered(t.Context(), wide, 11, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, oldRows.Observations, 2)
+	oldRows.Release()
+	fresh := query()
+	surviving, err := fresh.ReadFiltered(t.Context(), wide, 10, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, surviving.Observations, 1)
+	require.Equal(t, "car", surviving.Observations[0].Labels.Get(labels.MetricName))
+	surviving.Release()
+	expired, err := fresh.ReadFiltered(t.Context(), wide, 11, nil, nil)
+	require.NoError(t, err)
+	require.Empty(t, expired.Observations)
+	expired.Release()
+	_, err = fresh.ReadFiltered(t.Context(), metricMatchers("retired"), 10, nil, nil)
+	require.ErrorIs(t, err, ErrInvalidArgument)
+	for _, conf := range []string{
+		"metrics: {car: {geometry: point, max_age: 1m, point_attributes: {speed: string}}}",
+		"metrics: {car: {geometry: multipoint, max_age: 1m, point_attributes: {speed: float64}}}",
+	} {
+		require.NoError(t, receiver.ApplyOptions(load(conf)))
+		changed := query()
+		rows, err := changed.ReadFiltered(t.Context(), wide, 10, nil, nil)
+		require.Nil(t, rows)
+		require.ErrorIs(t, err, ErrQuery)
+		require.ErrorContains(t, err, "car")
+		require.Equal(t, DefaultQueryLimits().MaxBytes, changed.memoryLeft)
+	}
+	// Queries opened before the two incompatible reloads still own their previous declaration.
+	stable, err := fresh.ReadFiltered(t.Context(), wide, 10, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, stable.Observations, 1)
+	stable.Release()
+}
+
+func TestLatestScanWorkAndSharedGeometryLifetime(t *testing.T) {
+	s, err := Open(t.TempDir(), DefaultStoreOptions())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	got, err := s.Snapshot().Series(t.Context())
-	require.NoError(t, err)
-	require.Equal(t, []string{series, other.Series}, got)
-	expr := plan.Expr{Matchers: fixedMatchers("fire", "17", "sat"), Window: 100, History: true}
-	q := NewQuery(s.Snapshot(), nil, DefaultQueryLimits())
-	result, err := q.Geometry(t.Context(), &expr, 40)
-	require.NoError(t, err)
-	require.Len(t, result.Observations, 40)
-	body, err := json.Marshal(result)
-	require.NoError(t, err)
+	age := model.Duration(time.Hour)
+	schema := MetricSchema{Geometry: "point", MaxAge: &age, PointAttributes: map[string]string{"gear": "string"}}
+	for i := range 4 {
+		p := &writepb.Point{X: proto.Float64(0), Y: proto.Float64(0), Attrs: Attributes{"gear": attributeText("D")}}
+		obs := &writepb.Observation{TimestampMs: proto.Int64(int64(i)), Geometry: &writepb.Observation_Point{Point: p}}
+		r, err := observationRecord(`{"__name__":"car","id":"A"}`, schema, obs)
+		require.NoError(t, err)
+		require.NoError(t, s.Write(t.Context(), []Record{r}))
+	}
 	limits := DefaultQueryLimits()
-	limits.MaxBytes = len(body) / 2
-	q = NewQuery(s.Snapshot(), nil, limits)
-	result, err = q.Geometry(t.Context(), &expr, 40)
+	limits.MaxObservations = 3
+	schemas := map[string]MetricSchema{"car": schema}
+	q := NewQuery(s.Snapshot(), schemas, limits)
+	_, err = q.ReadFiltered(t.Context(), metricMatchers("car"), 100, nil, nil)
 	require.ErrorIs(t, err, ErrQueryLimit)
-	require.Empty(t, result.Observations)
+	require.Equal(t, limits.MaxBytes, q.memoryLeft)
+	require.Zero(t, q.readBuffers)
+	q = NewQuery(s.Snapshot(), schemas, DefaultQueryLimits())
+	g, err := q.ReadFiltered(t.Context(), metricMatchers("car"), 100, nil, nil)
+	require.NoError(t, err)
+	a, err := q.Filter(t.Context(), g, []Predicate{{Op: "geo_attr_eq", Field: "gear", Text: "D"}})
+	require.NoError(t, err)
+	b, err := q.Filter(t.Context(), g, []Predicate{{Op: "geo_attr_eq", Field: "gear", Text: "D"}})
+	require.NoError(t, err)
+	g.Release()
+	g.Release()
+	a.Release()
+	require.Len(t, b.Observations, 1)
+	require.Equal(t, "D", b.Observations[0].Points[0].Attrs["gear"].GetText())
+	require.Positive(t, q.memoryLeft)
+	require.Less(t, q.memoryLeft, DefaultQueryLimits().MaxBytes)
+	b.Release()
+	require.Equal(t, DefaultQueryLimits().MaxBytes, q.memoryLeft)
+}
+
+func TestFusedFiltersShareOneMemberTraversal(t *testing.T) {
+	opts := DefaultStoreOptions()
+	s, err := Open(t.TempDir(), opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	age := model.Duration(time.Hour)
+	schema := MetricSchema{Geometry: "multipoint", MaxAge: &age, DefaultCRS: "local", PointAttributes: map[string]string{"gear": "string", "v": "float64"}}
+	point := func(x, v float64, gear string) *writepb.Point {
+		return &writepb.Point{X: proto.Float64(x), Y: proto.Float64(1), Attrs: Attributes{"v": attributeNumber(v), "gear": attributeText(gear)}}
+	}
+	obs := &writepb.Observation{TimestampMs: proto.Int64(6), Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: []*writepb.Point{point(0, 6, "D"), point(1, 4, "D"), point(2, 6, "N")}}}}
+	r, err := observationRecord(`{"__name__":"scan"}`, schema, obs)
+	require.NoError(t, err)
+	require.NoError(t, s.Write(t.Context(), []Record{r}))
+	schemas := map[string]MetricSchema{"scan": schema}
+	matches := metricMatchers("scan")
+	filters := []Predicate{{Op: "geo_attr_eq", Field: "gear", Text: "D"}, {Op: "geo_attr_ge", Field: "v", Number: 5}}
+	query := func() *Query { return NewQuery(s.Snapshot(), schemas, DefaultQueryLimits()) }
+	fused := query()
+	direct, err := fused.ReadFiltered(t.Context(), matches, 7, nil, filters)
+	require.NoError(t, err)
+	require.Nil(t, direct.parent)
+	require.Len(t, direct.Observations, 1)
+	require.Len(t, direct.Observations[0].Points, 1)
+	require.Zero(t, direct.Observations[0].Points[0].X)
+	require.Equal(t, int64(6), direct.Observations[0].Time)
+	// One raw scan visits three members. Three gear checks and two numeric checks follow.
+	require.Equal(t, 8, DefaultQueryLimits().MaxMembers-fused.left.MaxMembers)
+	require.Equal(t, 2, DefaultQueryLimits().MaxResults-fused.left.MaxResults)
+	separate := query()
+	raw, err := separate.ReadFiltered(t.Context(), matches, 7, nil, nil)
+	require.NoError(t, err)
+	both, err := separate.Filter(t.Context(), raw, filters)
+	require.NoError(t, err)
+	require.Equal(t, 11, DefaultQueryLimits().MaxMembers-separate.left.MaxMembers)
+	first, err := separate.Filter(t.Context(), raw, filters[:1])
+	require.NoError(t, err)
+	second, err := separate.Filter(t.Context(), first, filters[1:])
+	require.NoError(t, err)
+	want, err := json.Marshal(direct)
+	require.NoError(t, err)
+	for _, res := range []*GeometryResult{both, second} {
+		data, err := json.Marshal(res)
+		require.NoError(t, err)
+		require.JSONEq(t, string(want), string(data))
+	}
+	for _, res := range []*GeometryResult{direct, raw, first, second, both} {
+		res.Release()
+	}
+	require.Equal(t, DefaultQueryLimits().MaxBytes, fused.memoryLeft)
+	require.Equal(t, DefaultQueryLimits().MaxBytes, separate.memoryLeft)
+	// Even an empty input validates all predicate parameters and records the original position.
+	invalid := append([]Predicate{}, filters...)
+	invalid[1].Number = math.Inf(1)
+	_, err = fused.ReadFiltered(t.Context(), matches, 1, nil, invalid)
+	var predicate *PredicateError
+	require.ErrorAs(t, err, &predicate)
+	require.Equal(t, 1, predicate.Index)
+	require.ErrorIs(t, err, ErrInvalidArgument)
+	obs.TimestampMs = proto.Int64(9)
+	obs.Attrs = Attributes{"crs": attributeText("other")}
+	r, err = observationRecord(r.Series, schema, obs)
+	require.NoError(t, err)
+	require.NoError(t, s.Write(t.Context(), []Record{r}))
+	wrong := query()
+	_, err = wrong.ReadFiltered(t.Context(), matches, 9, nil, []Predicate{filters[0], {Op: "geo_contain", Coordinates: []float64{0, 0, 1, 0, 1, 1, 0, 0}}})
+	require.ErrorAs(t, err, &predicate)
+	require.Equal(t, 1, predicate.Index)
+	require.ErrorIs(t, err, ErrQuery)
+	require.Equal(t, DefaultQueryLimits().MaxBytes, wrong.memoryLeft)
 }

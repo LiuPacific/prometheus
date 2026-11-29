@@ -37,6 +37,7 @@ const (
 type MetricSchema struct {
 	// IdentityLabels declares the dimensions needed for an expected-key query.
 	IdentityLabels        []string          `yaml:"identity_labels,omitempty"`
+	MaxAge                *model.Duration   `yaml:"max_age,omitempty"`
 	Geometry              string            `yaml:"geometry"`
 	DefaultCRS            string            `yaml:"default_crs,omitempty"`
 	ObservationAttributes map[string]string `yaml:"observation_attributes,omitempty"`
@@ -72,6 +73,9 @@ func (o ReceiverOptions) Validate() error {
 	for metric, schema := range o.Metrics {
 		if !model.UTF8Validation.IsValidMetricName(metric) {
 			return errors.New("invalid Geo metric name")
+		}
+		if schema.MaxAge != nil && *schema.MaxAge < 0 {
+			return fmt.Errorf("metric %q requires a nonnegative max_age", metric)
 		}
 		if schema.Geometry != "point" && schema.Geometry != "multipoint" {
 			return fmt.Errorf("metric %q requires geometry point or multipoint", metric)
@@ -129,6 +133,10 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 	}
 	opts.Metrics = maps.Clone(opts.Metrics)
 	for name, schema := range opts.Metrics {
+		if schema.MaxAge != nil {
+			age := *schema.MaxAge
+			schema.MaxAge = &age
+		}
 		schema.IdentityLabels = slices.Clone(schema.IdentityLabels)
 		schema.PointAttributes = maps.Clone(schema.PointAttributes)
 		schema.ObservationAttributes = maps.Clone(schema.ObservationAttributes)

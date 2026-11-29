@@ -64,8 +64,8 @@ func DefaultStoreOptions() StoreOptions {
 
 type logBackend interface {
 	visitSeries(context.Context, uint64, func(string) error) error
-	queryKeys(context.Context, string, int64, int64, uint64, bool, func(blockKey) error) error
-	readQueryRecord(context.Context, uint64, *Query, bool) (Record, int, error)
+	latestKey(context.Context, string, int64, uint64, func() error, func(blockKey)) error
+	readQueryRecord(context.Context, uint64, *Query) (Record, int, error)
 	appendGroup(uint64, []Record) error
 	readRecord(uint64) (Record, error)
 	sealedSeries(context.Context, uint64) ([]string, error)

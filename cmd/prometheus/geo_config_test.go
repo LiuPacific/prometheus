@@ -37,9 +37,11 @@ func TestGeoIndependentConfigReload(t *testing.T) {
 	configure(1)
 	addr := fmt.Sprintf("127.0.0.1:%d", testutil.RandomUnprivilegedPort(t))
 	api := geoTestAPI{base: "http://" + addr, client: &http.Client{Timeout: 5 * time.Second}}
-	args := []string{"--config.file=" + mainPath, "--geo.config.file=" + geoPath, "--web.enable-geo-receiver",
+	args := []string{
+		"--config.file=" + mainPath, "--geo.config.file=" + geoPath, "--web.enable-geo-receiver",
 		"--config.auto-reload", "--config.auto-reload-interval=1s", "--web.enable-lifecycle", "--web.listen-address=" + addr,
-		"--storage.geo.path=" + filepath.Join(dir, "geo"), "--storage.tsdb.path=" + filepath.Join(dir, "tsdb")}
+		"--storage.geo.path=" + filepath.Join(dir, "geo"), "--storage.tsdb.path=" + filepath.Join(dir, "tsdb"),
+	}
 	t.Cleanup(startGeoTestServer(t, os.Getenv("GEOPROMETHEUS_TEST_BINARY"), args, api.base, api.client))
 	payload, err := compatGeoBatch(time.Now().UnixMilli())
 	require.NoError(t, err)

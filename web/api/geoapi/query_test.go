@@ -25,8 +25,8 @@ import (
 
 func TestRejectInvalidMapRequestsBeforeStorage(t *testing.T) {
 	p := expr.NewParser(parser.Options{})
-	handler := NewQueryHandler(queryservice.NewService(p, &nativeEngineProbe{}, nil, func() *geo.Query { t.Fatal("invalid request opened storage"); return nil }), 1)
-	const valid = `{"query":"geo_raw(x[10m])","time":"2026-11-28T10:00:00Z"}`
+	handler := NewQueryHandler(queryservice.NewService(p, &nativeEngineProbe{}, nil, func() *geo.Query { t.Fatal("invalid request opened storage"); return nil }, (&nativeEngineProbe{}).limits), 1)
+	const valid = `{"query":"geo(x)","time":"2026-11-28T10:00:00Z"}`
 	for _, tc := range []struct {
 		name, method, media, body string
 		status                    int
@@ -42,11 +42,11 @@ func TestRejectInvalidMapRequestsBeforeStorage(t *testing.T) {
 		{"incomplete_range", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z"}`, 400},
 		{"range_and_time", "POST", "application/json", strings.Replace(valid, "}", `,"step":"1s"}`, 1), 400},
 		{"null_time", "POST", "application/json", strings.Replace(valid, "}", `,"end":null}`, 1), 400},
-		{"range_geometry", "POST", "application/json", `{"query":"geo_raw(x[10m])","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"5m"}`, 400},
+		{"range_geometry", "POST", "application/json", `{"query":"geo(x)","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"5m"}`, 400},
 		{"range_step_type", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":5}`, 400},
 		{"range_step_zero", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"0s"}`, 400},
 		{"range_too_many_steps", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"1ms"}`, 400},
-		{"invalid_geo_shape", "POST", "application/json", strings.ReplaceAll(valid, "geo_raw(x[10m])", "geo_latest(x[1m],1s)"), 400},
+		{"invalid_geo_shape", "POST", "application/json", strings.ReplaceAll(valid, "geo(x)", "geo_latest(x[1m],1s)"), 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest(tc.method, "/api/geo/v1/query", strings.NewReader(tc.body))
@@ -91,8 +91,12 @@ func TestQueryCancellationAndReadTimeout(t *testing.T) {
 			r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", iotest.ErrReader(os.ErrDeadlineExceeded))
 			r.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
-			NewQueryHandler(queryservice.NewService(p, &nativeEngineProbe{timeout: tc.timeout}, nil, open), 1).ServeHTTP(w, r)
-			require.Equal(t, http.StatusServiceUnavailable, w.Code)
+			NewQueryHandler(queryservice.NewService(p, &nativeEngineProbe{}, nil, open, (&nativeEngineProbe{timeout: tc.timeout}).limits), 1).ServeHTTP(w, r)
+			if tc.canceled {
+				require.Equal(t, 499, w.Code)
+			} else {
+				require.Equal(t, http.StatusServiceUnavailable, w.Code)
+			}
 			var result struct{ ErrorType string }
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
 			require.Equal(t, tc.want, result.ErrorType)
@@ -115,7 +119,7 @@ func TestEntryDeadlineIncludesClassification(t *testing.T) {
 	// syntax error after the budget elapsed. Exercise both service entry points.
 	p := slowParser{expr.NewParser(parser.Options{}), 20 * time.Millisecond}
 	engine := &nativeEngineProbe{timeout: time.Millisecond}
-	s := queryservice.NewService(p, engine, nil, nil)
+	s := queryservice.NewService(p, engine, nil, nil, engine.limits)
 	body := strings.NewReader(`{"query":"(", "time":"1970-01-01T00:00:00Z"}`)
 	r := httptest.NewRequest(http.MethodPost, "/", body)
 	r.Header.Set("Content-Type", "application/json")
@@ -132,7 +136,7 @@ func TestEntryDeadlineFollowsReloadAndCaller(t *testing.T) {
 	p := expr.NewParser(parser.Options{})
 	q := &nativeQueryProbe{r: &promql.Result{Value: promql.Vector{}}}
 	engine := &nativeEngineProbe{result: q}
-	handler := NewQueryHandler(queryservice.NewService(p, engine, nil, nil), 1)
+	handler := NewQueryHandler(queryservice.NewService(p, engine, nil, nil, engine.limits), 1)
 	for _, tc := range []struct{ server, caller time.Duration }{
 		{10 * time.Minute, time.Hour},
 		{2 * time.Hour, 3 * time.Hour},

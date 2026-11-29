@@ -18,7 +18,6 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
-	"github.com/prometheus/prometheus/geo/plan"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -123,28 +122,13 @@ func TestGeoMetricsRejectionsAndQueries(t *testing.T) {
 	}
 	post(http.StatusNoContent)
 	q := NewQuery(s.Snapshot(), limits.Metrics, DefaultQueryLimits())
-	p := &plan.Expr{Matchers: fixedMatchers("fire_hotspots", "", ""), Window: 10}
-	_, err = q.Geometry(t.Context(), p, 0)
+	age := int64(10)
+	values, err := q.ReadFiltered(t.Context(), metricMatchers("fire_hotspots"), 0, &age, nil)
 	require.NoError(t, err)
-	_, err = q.Count(t.Context(), p, 0)
-	require.NoError(t, err)
-	raw := *p
-	raw.History = true
-	_, err = q.Geometry(t.Context(), &raw, 1)
-	require.NoError(t, err)
-	_, err = q.Count(t.Context(), &raw, 1)
-	require.NoError(t, err)
-	_, err = q.Join(t.Context(), p, []string{"region"}, 0, 0, func(func(labels.Labels, float64) error) error { return nil })
-	require.NoError(t, err)
-	_, err = q.Join(t.Context(), p, nil, 0, 0, nil)
-	require.ErrorIs(t, err, ErrQuery)
-	for _, kind := range []string{"latest", "count", "raw", "count_over_time", "join"} {
-		require.Equal(t, uint64(1), geoMetric(t, reg, "query_duration_seconds", "kind", kind, "result", "success").GetHistogram().GetSampleCount())
-	}
-	require.Equal(t, 1., geoMetric(t, reg, "join_native_queries_total").GetCounter().GetValue())
-	require.Equal(t, uint64(1), geoMetric(t, reg, "query_duration_seconds", "kind", "join", "result", "error").GetHistogram().GetSampleCount())
+	values.Release()
+	require.Equal(t, uint64(1), geoMetric(t, reg, "query_duration_seconds", "kind", "latest", "result", "success").GetHistogram().GetSampleCount())
 	require.Equal(t, 2., geoMetric(t, reg, "query_members_total", "kind", "latest").GetCounter().GetValue())
-	require.Equal(t, 2., geoMetric(t, reg, "query_observations_total", "kind", "raw").GetCounter().GetValue())
+	require.Equal(t, 2., geoMetric(t, reg, "query_observations_total", "kind", "latest").GetCounter().GetValue())
 
 	req.Series[0].Observations[0].GetMultipoint().Points = nil
 	post(http.StatusBadRequest)

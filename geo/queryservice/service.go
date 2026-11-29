@@ -1,12 +1,13 @@
 // Copyright The Prometheus Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package queryservice dispatches GeoQuery API and rule expressions in process.
+// Package queryservice plans and executes native and spatial expression subtrees.
 package queryservice
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/prometheus/prometheus/geo"
@@ -17,99 +18,130 @@ import (
 	"github.com/prometheus/prometheus/storage"
 )
 
-// Engine is the shared native engine with request-scoped projection support.
-type Engine interface {
-	promql.QueryEngine
-	EffectiveQueryTimeout() time.Duration
-	NewInstantQueryWithProjections(context.Context, storage.Queryable, promql.QueryOpts, string, time.Time, parser.Expr, promql.ProjectionProvider) (promql.Query, error)
-	NewRangeQueryWithProjections(context.Context, storage.Queryable, promql.QueryOpts, string, time.Time, time.Time, time.Duration, parser.Expr, promql.ProjectionProvider) (promql.Query, error)
+// ErrBadData identifies a query that cannot be planned or constructed.
+var ErrBadData = errors.New("invalid query")
+
+// Limits is the operator configuration in force when a query enters the service.
+type Limits struct {
+	Timeout                   time.Duration
+	MaxSamples                int
+	MaxSeries, MaxSamplesRead uint64
 }
 
-// Service uses the same engine and data source as the standard API.
+// Notes carries native warnings and infos in the public query protocol.
+type Notes struct {
+	Warnings []string `json:"warnings,omitempty"`
+	Infos    []string `json:"infos,omitempty"`
+}
+
+// Result owns a successful native or spatial result until Close.
+type Result struct {
+	Value    parser.Value
+	Geometry *geo.GeometryResult
+	Notes
+	close func()
+}
+
+// Close releases the query and the retained geometry after the caller consumes it.
+func (r *Result) Close() {
+	if r.close != nil {
+		r.close()
+		r.close = nil
+	}
+}
+
+// Service shares the independently configured native engine and normal data source.
 type Service struct {
 	parser parser.Parser
-	engine Engine
+	engine promql.QueryEngine
 	data   storage.Queryable
 	open   func() *geo.Query
+	limits func() Limits
 }
 
-// NewService shares the server's fully configured native engine and fanout.
-func NewService(p parser.Parser, engine Engine, data storage.Queryable, open func() *geo.Query) *Service {
-	return &Service{parser: p, engine: engine, data: data, open: open}
+// NewService binds query execution to the server's native storage and Geo snapshot provider.
+func NewService(p parser.Parser, engine promql.QueryEngine, data storage.Queryable, open func() *geo.Query, limits func() Limits) *Service {
+	return &Service{parser: p, engine: engine, data: data, open: open, limits: limits}
 }
 
-// WithTimeout starts the current server-wide query budget at the request or
-// rule entry point. Reconfiguration takes effect on the following query.
-func (s *Service) WithTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, s.engine.EffectiveQueryTimeout())
+// Begin pins budgets before either the HTTP admission queue or the rule parser.
+func (s *Service) Begin(ctx context.Context) (context.Context, context.CancelFunc, Limits) {
+	limits := s.limits()
+	ctx, cancel := context.WithTimeout(ctx, limits.Timeout)
+	return ctx, cancel, limits
 }
 
-// Parse validates an expression with the private Geo function signatures.
-// The resulting AST belongs to this request and is consumed by one query.
-func (s *Service) Parse(ctx context.Context, text string) (parser.Expr, error) {
+func (s *Service) prepare(ctx context.Context, text string, ranged bool) (parser.Expr, *expr.Node, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	ast, parseErr := s.parser.ParseExpr(text)
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	ast, root, err := expr.Prepare(s.parser, text, ranged)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, nil, canceled
 	}
-	return ast, parseErr
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrBadData, err)
+	}
+	return ast, root, nil
 }
 
-// NewNumericQuery builds an instant query when step is zero, otherwise a range
-// query. The caller owns the query until its result has been consumed.
-func (s *Service) NewNumericQuery(ctx context.Context, text string, ast parser.Expr, start, end time.Time, step time.Duration) (promql.Query, error) {
-	if expr.HasGeo(ast) {
-		provider := expr.NewProjectionProvider(s.open)
+// Evaluate executes an instant query, or a range query when step is positive.
+// The caller must close a successful result after consuming it.
+func (s *Service) Evaluate(ctx context.Context, text string, start, end time.Time, step time.Duration, limits Limits) (Result, error) {
+	ast, root, err := s.prepare(ctx, text, step != 0)
+	if err != nil {
+		return Result{}, err
+	}
+	if root == nil {
+		var q promql.Query
 		if step == 0 {
-			return s.engine.NewInstantQueryWithProjections(ctx, s.data, nil, text, start, ast, provider)
+			q, err = s.engine.NewInstantQuery(ctx, s.data, nil, text, start)
+		} else {
+			q, err = s.engine.NewRangeQuery(ctx, s.data, nil, text, start, end, step)
 		}
-		return s.engine.NewRangeQueryWithProjections(ctx, s.data, nil, text, start, end, step, ast, provider)
+		if err != nil {
+			return Result{}, fmt.Errorf("%w: %w", ErrBadData, err)
+		}
+		result := q.Exec(ctx)
+		warnings, infos := result.Warnings.AsStrings(text, 10, 10)
+		out := Result{Notes: Notes{warnings, infos}}
+		if result.Err != nil {
+			q.Close()
+			return out, result.Err
+		}
+		if err := ctx.Err(); err != nil {
+			q.Close()
+			return out, err
+		}
+		out.Value, out.close = result.Value, q.Close
+		return out, nil
 	}
-	if step == 0 {
-		return s.engine.NewInstantQuery(ctx, s.data, nil, text, start)
-	}
-	return s.engine.NewRangeQuery(ctx, s.data, nil, text, start, end, step)
+	return s.mixed(ctx, text, ast, root, start, limits)
 }
 
-// RuleQuery lets ordinary rules use the native query function. A spatial rule
-// acquires one service lifetime guard for its complete expression. The rule
-// manager already applied the rule group's query offset to at.
+// RuleQuery delegates pure PromQL rules and evaluates mixed rules with one store lifetime guard.
 func (s *Service) RuleQuery(native func(context.Context, string, time.Time) (promql.Vector, error), acquire func(context.Context) (context.Context, func())) func(context.Context, string, time.Time) (promql.Vector, error) {
 	return func(ctx context.Context, text string, at time.Time) (promql.Vector, error) {
-		ctx, cancel := s.WithTimeout(ctx)
+		ctx, cancel, limits := s.Begin(ctx)
 		defer cancel()
-		ast, err := s.Parse(ctx, text)
+		ast, root, err := s.prepare(ctx, text, false)
 		if err != nil {
 			return nil, err
 		}
-		if !expr.HasGeo(ast) {
+		if root == nil {
 			return native(ctx, text, at)
 		}
-		// Alert annotation templates also invoke QueryFunc. Their query may be
-		// constructed at runtime, outside rule-file expression validation.
-		if typ := ast.Type(); typ != parser.ValueTypeVector && typ != parser.ValueTypeScalar {
+		if ast.Type() != parser.ValueTypeVector && ast.Type() != parser.ValueTypeScalar {
 			return nil, errors.New("rule result is not a vector or scalar")
 		}
 		ctx, release := acquire(ctx)
 		defer release()
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		q, err := s.NewNumericQuery(ctx, text, ast, at, at, 0)
+		out, err := s.mixed(ctx, text, ast, root, at, limits)
 		if err != nil {
 			return nil, err
 		}
-		defer q.Close()
-		result := q.Exec(ctx)
-		if result.Err != nil {
-			return nil, result.Err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		switch v := result.Value.(type) {
+		defer out.Close()
+		switch v := out.Value.(type) {
 		case promql.Vector:
 			return v, nil
 		case promql.Scalar:

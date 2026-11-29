@@ -1102,7 +1102,7 @@ func main() {
 		queryEngine = promql.NewEngine(opts)
 		ruleQuery := rules.EngineQueryFunc(queryEngine, fanoutStorage)
 		if geoSvc != nil {
-			service := queryservice.NewService(expr.NewParser(cfg.parserOpts), queryEngine, fanoutStorage, geoSvc.query)
+			service := queryservice.NewService(expr.NewParser(cfg.parserOpts), queryEngine, fanoutStorage, geoSvc.query, geoSvc.limits(&cfg))
 			cfg.web.GeoQueryHandler = geoSvc.withLifetime(geoapi.NewQueryHandler(service, cfg.queryConcurrency))
 			ruleQuery = service.RuleQuery(ruleQuery, geoSvc.ruleContext)
 		}
@@ -1227,6 +1227,9 @@ func main() {
 				// Apply the reloadable query-cost limits only when the
 				// query-cost feature is enabled.
 				if enableQueryCost {
+					if geoSvc != nil {
+						geoSvc.queryCost.Store(&cfg.GlobalConfig)
+					}
 					queryEngine.SetQueryLimits(
 						cfg.GlobalConfig.QueryMaxSeries,
 						cfg.GlobalConfig.QueryMaxSamplesRead,

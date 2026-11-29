@@ -95,12 +95,6 @@ func TestGeoRulesNotifyHTTP(t *testing.T) {
 	// A short live interval exercises the notifier; the rule-group test uses exact minute ticks.
 	rules := fmt.Sprintf("groups:\n  - name: forest-fire\n    interval: 1s\n    rules:\n      - record: %s\n        expr: %s\n      - alert: RegionFireHotspotsHigh\n        expr: %s > 3\n        for: 2s\n      - alert: RegionFireHotspotsHighDirect\n        expr: %s > 3\n        for: 2s\n", recorded, count, recorded, count)
 	interval, hold := time.Second, 2*time.Second
-	if fixture := os.Getenv("GEOPROMETHEUS_TEST_RULES"); fixture != "" {
-		original, err := os.ReadFile(fixture)
-		require.NoError(t, err)
-		rules = string(original)
-		interval, hold = time.Minute, 5*time.Minute
-	}
 	rulePath := filepath.Join(dir, "fire.yml")
 	setRules := func(s string) { require.NoError(t, os.WriteFile(rulePath, []byte(s), 0o600)) }
 	cfg := filepath.Join(dir, "prometheus.yml")
@@ -216,7 +210,8 @@ func TestGeoRulesNotifyHTTP(t *testing.T) {
 	api.request(t, http.MethodPost, "/-/reload", nil, nil, 200)
 	require.Eventually(t, func() bool {
 		r := states()[high+"Direct"]
-		return r.Health == "err" && strings.Contains(r.LastError, "stale")
+		return r.Health == "ok" && r.State == "inactive"
 	}, interval+5*time.Second, 250*time.Millisecond)
-	t.Logf("rule preflight and bad reload rejected geometry; pending -> firing -> inactive; %s=4 then 0; direct stale evaluation failed; notification for %s/%s at %s recovered all four points after resolution", recorded, resolved.Labels["region"], resolved.Labels["source"], resolved.StartsAt.UTC().Format(time.RFC3339Nano))
+	require.Empty(t, api.projectInstant(t, strings.ReplaceAll(count, "10m", "1ms"), time.Now()))
+	t.Logf("rule preflight and bad reload rejected geometry; pending -> firing -> inactive; %s=4 then 0; notification for %s/%s at %s recovered all four points", recorded, resolved.Labels["region"], resolved.Labels["source"], resolved.StartsAt.UTC().Format(time.RFC3339Nano))
 }

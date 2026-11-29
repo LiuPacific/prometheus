@@ -23,16 +23,21 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/atomic"
+
+	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/queryservice"
 )
 
 // geoService owns the receiver and waits for in-flight requests before releasing the store.
 type geoService struct {
-	ctx      context.Context
-	stop     context.CancelFunc
-	inFlight sync.RWMutex
-	store    *geo.Store
-	receiver *geo.Receiver
+	ctx       context.Context
+	stop      context.CancelFunc
+	inFlight  sync.RWMutex
+	store     *geo.Store
+	receiver  *geo.Receiver
+	queryCost atomic.Pointer[config.GlobalConfig]
 }
 
 func openGeoService(ctx context.Context, dir, tsdbDir string, storeOpts geo.StoreOptions, receiverOpts geo.ReceiverOptions) (*geoService, error) {
@@ -104,7 +109,21 @@ func (s *geoService) query() *geo.Query {
 	return geo.NewQuery(s.store.Snapshot(), s.receiver.QuerySchemas(), geo.DefaultQueryLimits())
 }
 
-// ruleContext protects the store for one whole rule evaluation, including all projections.
+// limits returns the same current ceilings used by the shared engine.
+func (s *geoService) limits(cfg *flagConfig) func() queryservice.Limits {
+	return func() queryservice.Limits {
+		l := queryservice.Limits{Timeout: time.Duration(cfg.queryTimeout), MaxSamples: cfg.queryMaxSamples}
+		if c := s.queryCost.Load(); c != nil {
+			l.MaxSeries, l.MaxSamplesRead = c.QueryMaxSeries, c.QueryMaxSamplesRead
+			if c.QueryMaxDuration > 0 {
+				l.Timeout = time.Duration(c.QueryMaxDuration)
+			}
+		}
+		return l
+	}
+}
+
+// ruleContext protects the store for one whole rule evaluation, including all stages.
 func (s *geoService) ruleContext(parent context.Context) (context.Context, func()) {
 	s.inFlight.RLock()
 	ctx, cancel := context.WithCancel(parent)

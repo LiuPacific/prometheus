@@ -758,9 +758,10 @@ func TestCheckGeoRules(t *testing.T) {
 		{"native without Geo", "up > 0", false, ""},
 		{"count without Geo", "geo_count(" + latest + ")", false, "unknown function"},
 		{"count with Geo", "geo_count(" + latest + ")", true, ""},
-		{"geometry", latest, true, "byte"},
-		{"map join", `geo_join(` + latest + `, up, "region", "source")`, true, "byte"},
-		{"count subquery", "geo_count(" + latest + ")[5m:]", true, "scalar or instant vector"},
+		{"geometry", latest, true, "got geometry"},
+		{"selected geometry", `geo_select_by(` + latest + `, up, "region", "source")`, true, "got geometry"},
+		{"dynamic scalar", `sum(geo_count(geo_attr_ge(` + latest + `, "confidence",scalar(avg(up)))))`, true, ""},
+		{"count subquery", "geo_count(" + latest + ")[5m:]", true, "unsupported mixed expression"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

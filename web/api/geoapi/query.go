@@ -18,7 +18,6 @@ import (
 	"github.com/prometheus/common/model"
 
 	"github.com/prometheus/prometheus/geo"
-	"github.com/prometheus/prometheus/geo/expr"
 	"github.com/prometheus/prometheus/geo/queryservice"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/tsdb"
@@ -43,7 +42,7 @@ func NewQueryHandler(s *queryservice.Service, concurrency int) http.Handler {
 			writeError(w, http.StatusUnsupportedMediaType, "bad_data", "expected application/json")
 			return
 		}
-		ctx, cancel := s.WithTimeout(r.Context())
+		ctx, cancel, limits := s.Begin(r.Context())
 		defer cancel()
 		select {
 		case slots <- struct{}{}:
@@ -92,72 +91,40 @@ func NewQueryHandler(s *queryservice.Service, concurrency int) http.Handler {
 			return
 		}
 		ctx = httputil.ContextFromRequest(ctx, r)
-		ast, err := s.Parse(ctx, body.Query)
+		result, err := s.Evaluate(ctx, body.Query, start, end, step, limits)
 		if err != nil {
-			if ctx.Err() != nil {
-				queryError(w, ctx.Err())
-				return
-			}
-			writeError(w, http.StatusBadRequest, "bad_data", err.Error())
+			numericError(w, err, result.Notes)
 			return
 		}
+		defer result.Close()
 		var out []byte
-		switch ast.Type() {
-		case expr.ValueTypeGeometry, expr.ValueTypeGeoJoin:
-			if step != 0 {
-				writeError(w, http.StatusBadRequest, "bad_data", "geometry and geo_join require an instant query")
-				return
-			}
-			data, notes, err := s.EvaluateMap(ctx, body.Query, ast, start)
-			if err != nil {
-				queryErrorWithNotes(w, err, notes)
-				return
-			}
+		if result.Geometry != nil {
+			data := struct {
+				*geo.GeometryResult
+				EvaluationMS int64 `json:"evaluation_ms"`
+			}{result.Geometry, start.UnixMilli()}
 			out, err = json.Marshal(struct {
 				Status string `json:"status"`
 				Data   any    `json:"data"`
 				queryservice.Notes
-			}{"success", data, notes})
-			if err != nil {
-				queryError(w, err)
-				return
-			}
+			}{"success", data, result.Notes})
 			if len(out) > geo.DefaultQueryLimits().MaxBytes {
 				queryError(w, geo.ErrQueryLimit)
 				return
 			}
-			if err := ctx.Err(); err != nil {
-				queryErrorWithNotes(w, err, notes)
-				return
-			}
-		default:
-			q, err := s.NewNumericQuery(ctx, body.Query, ast, start, end, step)
-			if err != nil {
-				numericError(w, err, true, queryservice.Notes{})
-				return
-			}
-			defer q.Close()
-			result := q.Exec(ctx)
-			warnings, infos := result.Warnings.AsStrings(body.Query, 10, 10)
-			notes := queryservice.Notes{Warnings: warnings, Infos: infos}
-			if result.Err != nil {
-				numericError(w, result.Err, false, notes)
-				return
-			}
+		} else {
 			out, err = (v1.JSONCodec{}).Encode(&v1.Response{
-				Status:   "success",
-				Data:     &v1.QueryData{ResultType: result.Value.Type(), Result: result.Value},
-				Warnings: warnings,
-				Infos:    infos,
+				Status: "success", Data: &v1.QueryData{ResultType: result.Value.Type(), Result: result.Value},
+				Warnings: result.Warnings, Infos: result.Infos,
 			})
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "internal", err.Error())
-				return
-			}
-			if err := ctx.Err(); err != nil {
-				numericError(w, err, false, notes)
-				return
-			}
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+		if err = ctx.Err(); err != nil {
+			numericError(w, err, result.Notes)
+			return
 		}
 		_ = controller.SetWriteDeadline(deadline)
 		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
@@ -230,9 +197,8 @@ func parseTime(value timeField) (time.Time, error) {
 	return t, nil
 }
 
-// Keep the standard query API's error categories for numeric expressions. The
-// geometry and join contracts predate this endpoint's numeric query support.
-func numericError(w http.ResponseWriter, err error, building bool, notes queryservice.Notes) {
+// Map errors from either engine to the query API categories.
+func numericError(w http.ResponseWriter, err error, notes queryservice.Notes) {
 	var canceled promql.ErrQueryCanceled
 	var timeout promql.ErrQueryTimeout
 	var seriesLimit promql.ErrTooManySeries
@@ -248,7 +214,7 @@ func numericError(w http.ResponseWriter, err error, building bool, notes queryse
 		// default 500; the shared readiness middleware normally returns 503
 		// before either HTTP handler starts.
 		writeErrorWithNotes(w, http.StatusInternalServerError, "unavailable", err.Error(), notes)
-	case building:
+	case errors.Is(err, queryservice.ErrBadData), errors.Is(err, geo.ErrInvalidArgument):
 		writeErrorWithNotes(w, http.StatusBadRequest, "bad_data", err.Error(), notes)
 	case errors.As(err, &seriesLimit), errors.As(err, &readsLimit):
 		writeErrorWithNotes(w, http.StatusUnprocessableEntity, "cost_limit", err.Error(), notes)
@@ -259,21 +225,8 @@ func numericError(w http.ResponseWriter, err error, building bool, notes queryse
 	}
 }
 
-func queryError(w http.ResponseWriter, err error) { queryErrorWithNotes(w, err, queryservice.Notes{}) }
-
-func queryErrorWithNotes(w http.ResponseWriter, err error, notes queryservice.Notes) {
-	status, typ := http.StatusInternalServerError, "internal"
-	switch {
-	case errors.Is(err, queryservice.ErrMapExpression):
-		status, typ = http.StatusBadRequest, "bad_data"
-	case errors.Is(err, context.Canceled):
-		status, typ = http.StatusServiceUnavailable, "canceled"
-	case errors.Is(err, context.DeadlineExceeded):
-		status, typ = http.StatusServiceUnavailable, "timeout"
-	case errors.Is(err, geo.ErrQuery), errors.Is(err, geo.ErrQueryLimit):
-		status, typ = http.StatusUnprocessableEntity, "execution"
-	}
-	writeErrorWithNotes(w, status, typ, err.Error(), notes)
+func queryError(w http.ResponseWriter, err error) {
+	numericError(w, err, queryservice.Notes{})
 }
 
 func writeError(w http.ResponseWriter, status int, typ, message string) {
