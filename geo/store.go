@@ -91,6 +91,11 @@ type seriesIndex struct {
 	times map[int64]uint64
 }
 
+type seriesSummary struct {
+	id      uint64
+	maxTime int64
+}
+
 // Store serializes durable commits and publishes their sequence numbers to readers.
 type Store struct {
 	opts    StoreOptions
@@ -111,6 +116,9 @@ type Store struct {
 	last    uint64
 	sealed  uint64 // Highest LSN whose keys have moved to the immutable block indexes.
 
+	// Rebuilt during recovery, then owned by the writer. Entries survive Head rotation.
+	summaries map[string]seriesSummary
+
 	// Only the writer updates the active and frozen Head accounting.
 	activeBytes, frozenBytes int
 	frozenEnd                uint64
@@ -127,12 +135,19 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 	if opts.GroupBytes < 1 || opts.QueueBytes < opts.GroupBytes || opts.HeadBytes < opts.GroupBytes || opts.GroupWait < 0 {
 		return nil, errors.New("geo group bytes must be positive and fit queue and Head budgets, and group wait must be nonnegative")
 	}
-	s := &Store{opts: opts, series: make(map[string]*seriesIndex), wake: make(chan struct{}, 1), done: make(chan struct{})}
+	s := &Store{
+		opts: opts, series: make(map[string]*seriesIndex), summaries: make(map[string]seriesSummary),
+		wake: make(chan struct{}, 1), done: make(chan struct{}),
+	}
 	if opts.Registerer != nil {
 		s.metrics = newStoreMetrics()
 	}
 	start := time.Now()
-	d, err := openDisk(dir, func(n uint64, _ Record) error {
+	d, err := openDisk(dir, func(n uint64, r Record) error {
+		if prev := s.summaries[r.Series]; prev.id != 0 && prev.id != r.SeriesID {
+			return fmt.Errorf("inconsistent Geo series ID at LSN %d: got %d, want %d", n, r.SeriesID, prev.id)
+		}
+		s.updateSummary(r)
 		s.last = n
 		return nil
 	})
@@ -164,7 +179,14 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 	return s, nil
 }
 
+func (s *Store) updateSummary(r Record) {
+	if prev, ok := s.summaries[r.Series]; !ok || r.Time > prev.maxTime {
+		s.summaries[r.Series] = seriesSummary{id: r.SeriesID, maxTime: r.Time}
+	}
+}
+
 func (s *Store) publish(n uint64, r Record) {
+	s.updateSummary(r)
 	idx := s.series[r.Series]
 	if idx == nil {
 		idx = &seriesIndex{first: r.SeriesID}
@@ -435,13 +457,14 @@ func (s *Store) commit(group []*item, results []error) error {
 		t      int64
 	}
 	staged := make(map[key]Record, len(group))
-	ids := make(map[string]uint64)
+	newIDs := make(map[string]uint64)
 	var fresh []Record
 	var size int
 	for n, i := range group {
 		r := i.record
 		k := key{r.Series, r.Time}
 		old, found := staged[k]
+		summary, known := s.summaries[r.Series]
 		if !found {
 			s.indexMu.RLock()
 			var lsn uint64
@@ -449,7 +472,7 @@ func (s *Store) commit(group []*item, results []error) error {
 				lsn = idx.times[k.t]
 			}
 			s.indexMu.RUnlock()
-			if lsn == 0 && s.sealed > 0 {
+			if lsn == 0 && s.sealed > 0 && known && r.Time <= summary.maxTime {
 				matches, err := s.log.sealedRange(context.Background(), k.series, k.t, k.t, s.sealed)
 				if err != nil {
 					return err
@@ -474,26 +497,14 @@ func (s *Store) commit(group []*item, results []error) error {
 			}
 			continue
 		}
-		id := ids[r.Series]
-		if id == 0 {
-			s.indexMu.RLock()
-			if series := s.series[r.Series]; series != nil {
-				id = series.first
+		r.SeriesID = summary.id
+		if !known {
+			r.SeriesID = newIDs[r.Series]
+			if r.SeriesID == 0 {
+				r.SeriesID = s.last + uint64(len(fresh)) + 1
+				newIDs[r.Series] = r.SeriesID
 			}
-			s.indexMu.RUnlock()
-			if id == 0 && s.sealed > 0 {
-				var err error
-				id, err = s.log.sealedSeriesID(r.Series, s.sealed)
-				if err != nil {
-					return err
-				}
-			}
-			if id == 0 {
-				id = s.last + uint64(len(fresh)) + 1
-			}
-			ids[r.Series] = id
 		}
-		r.SeriesID = id
 		i.fresh = true
 		staged[k] = r
 		fresh = append(fresh, r)

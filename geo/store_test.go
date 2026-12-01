@@ -6,12 +6,53 @@ package geo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/prometheus/prometheus/geo/writepb"
 )
+
+func BenchmarkStoreOrderedWriteAfterSeal(b *testing.B) {
+	const series = 32
+	dir := b.TempDir()
+	opts := DefaultStoreOptions()
+	opts.GroupWait = 0
+	rows := make([]Record, series)
+	for i := range rows {
+		rows[i].Series = fmt.Sprintf(`{"__name__":"vehicle_position","vehicle":"%d"}`, i)
+	}
+	write := func(s *Store, ts int64) {
+		obs := &writepb.Observation{TimestampMs: &ts, Geometry: &writepb.Observation_Point{
+			Point: &writepb.Point{X: proto.Float64(1), Y: proto.Float64(2)},
+		}}
+		body, err := proto.Marshal(obs)
+		require.NoError(b, err)
+		for i := range rows {
+			rows[i].Time, rows[i].Body = ts, body
+		}
+		require.NoError(b, s.Write(b.Context(), rows))
+	}
+	// Reopening checkpoints the pending WAL and leaves all seed records in two blocks.
+	for ts := range int64(2) {
+		s, err := Open(dir, opts)
+		require.NoError(b, err)
+		write(s, ts)
+		require.NoError(b, s.Close())
+	}
+	s, err := Open(dir, opts)
+	require.NoError(b, err)
+	b.Cleanup(func() { require.NoError(b, s.Close()) })
+	ts := int64(2)
+	for b.Loop() {
+		write(s, ts)
+		ts++
+	}
+}
 
 type interceptAppend struct {
 	logBackend
