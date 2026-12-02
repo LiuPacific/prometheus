@@ -244,7 +244,7 @@ func blockSeriesID(dir string, first, last uint64, series string) (_ uint64, ret
 		return 0, err
 	}
 	defer func() { retErr = errors.Join(retErr, block.close()) }()
-	_, rec, err := block.observationHeader(key.lsn - first)
+	rec, err := block.legacyIdentity(key.lsn - first)
 	if err != nil {
 		return 0, err
 	}
@@ -288,6 +288,9 @@ func (d *disk) sealedSeries(ctx context.Context, through uint64) ([]string, erro
 }
 
 func (d *disk) walkKeyIndexes(ctx context.Context, through uint64, visit func(*keyIndex) error) error {
+	if d.v3 != nil {
+		return d.v3.walkIndexes(ctx, through, visit)
+	}
 	d.mu.RLock()
 	cuts := d.cuts // A new manifest publishes a new slice; existing cuts are immutable.
 	d.mu.RUnlock()
@@ -326,7 +329,7 @@ func verifyBlockKeys(dir string, block *blockFiles, first, last uint64) (retErr 
 		if (i > 0 && previous.compare(key) >= 0) || key.lsn < first || key.lsn > last {
 			return errors.New("invalid Geo block key order or LSN")
 		}
-		_, r, err := block.observationHeader(key.lsn - first)
+		r, err := block.legacyIdentity(key.lsn - first)
 		if err != nil {
 			return err
 		}

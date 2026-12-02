@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -65,31 +64,28 @@ func TestOrderedWriteSkipsHistory(t *testing.T) {
 		t.Run(fmt.Sprintf("%d_blocks", blocks), func(t *testing.T) {
 			cfg, _ := receiverFixture()
 			seed := vehicleSeries(-10, 7)
-			row, err := observationRecord(vehicleLabels, cfg.Metrics["vehicle_position"], seed.Observations[0])
+			// Upgrade a 009 directory with this series present only in immutable blocks.
+			dir := t.TempDir()
+			d, err := openDisk(dir, func(uint64, Record) error { return nil })
 			require.NoError(t, err)
-			opts := DefaultStoreOptions()
-			opts.HeadBytes, opts.GroupBytes = 2*row.size(), 64 // Seal each negative-timestamp seed independently.
-			s, err := Open(t.TempDir(), opts)
+			for i := range blocks {
+				point := vehicleSeries(int64(i-10), 7)
+				row, err := observationRecord(vehicleLabels, cfg.Metrics["vehicle_position"], point.Observations[0])
+				require.NoError(t, err)
+				row.SeriesID = 1
+				require.NoError(t, d.appendGroup(uint64(i+1), []Record{row}))
+				require.NoError(t, d.seal(uint64(i+1)))
+			}
+			cuts := len(d.cuts)
+			require.Equal(t, blocks, cuts)
+			require.NoError(t, d.close())
+			s, err := Open(dir, DefaultStoreOptions())
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, s.Close()) })
-			d := s.log.(*disk)
-			probes := &writeHistoryProbes{logBackend: d}
+			probes := &writeHistoryProbes{logBackend: s.log}
 			s.log = probes
 			h, err := NewReceiver(s, cfg)
 			require.NoError(t, err)
-			for i := range blocks {
-				postStoreObservations(t, h, vehicleSeries(int64(i-10), 7), http.StatusNoContent)
-				require.Eventually(t, func() bool {
-					s.indexMu.RLock()
-					defer s.indexMu.RUnlock()
-					return s.sealed == uint64(i+1) && len(s.series) == 0
-				}, 5*time.Second, time.Millisecond)
-			}
-			d.mu.RLock()
-			cuts := len(d.cuts)
-			d.mu.RUnlock()
-			require.Equal(t, blocks, cuts)
-			probes.ranges, probes.ids = 0, 0
 			for ts := range int64(2) {
 				postStoreObservations(t, h, vehicleSeries(ts, 7), http.StatusNoContent)
 			}

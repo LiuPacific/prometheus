@@ -104,25 +104,58 @@ func (q *Query) latest(ctx context.Context, series string, maxt int64) (blockKey
 		}
 		return spend(&q.left.MaxObservations, 1, "observation candidates")
 	}
-	s := q.view.s
+	err := q.view.visitHead(ctx, series, math.MinInt64, math.MaxInt64, func(ts int64, n uint64) error {
+		if err := inspect(); err != nil {
+			return err
+		}
+		if ts <= maxt {
+			visit(blockKey{time: ts, lsn: n})
+		}
+		return nil
+	})
+	if err != nil {
+		return blockKey{}, false, err
+	}
+	if best.lsn != 0 && best.time == maxt {
+		return best, true, nil
+	}
+	// Sealed windows may already own keys above the WAL recycling frontier.
+	if best.lsn == 0 {
+		err = q.view.s.log.latestKey(ctx, series, maxt, q.view.lsn, inspect, visit)
+	} else {
+		err = q.view.s.storage.latestKeyAfter(ctx, series, best.time, maxt, q.view.lsn, inspect, visit)
+	}
+	return best, best.lsn != 0, err
+}
+
+// The first durable LSN of a series remains its identity across all windows.
+// The summary table covers every visible series, including fully archived ones.
+func (v View) visitSeries(ctx context.Context, visit func(string) error) error {
+	s := v.s
 	s.indexMu.RLock()
-	cut := min(s.sealed, q.view.lsn)
-	if idx := s.series[series]; idx != nil {
-		for t, n := range idx.times {
-			if err := inspect(); err != nil {
-				s.indexMu.RUnlock()
-				return blockKey{}, false, err
-			}
-			if n <= q.view.lsn && t <= maxt {
-				visit(blockKey{time: t, lsn: n})
+	defer s.indexMu.RUnlock()
+	for name, summary := range s.summaries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if summary.id <= v.lsn {
+			if err := visit(name); err != nil {
+				return err
 			}
 		}
 	}
-	s.indexMu.RUnlock()
-	if cut > 0 {
-		if err := s.log.latestKey(ctx, series, maxt, cut, inspect, visit); err != nil {
-			return blockKey{}, false, err
+	return ctx.Err()
+}
+
+// Visit committed rows under the lock that protects chunk append and removal.
+func (v View) visitHead(ctx context.Context, series string, mint, maxt int64, visit func(int64, uint64) error) error {
+	s := v.s
+	s.indexMu.RLock()
+	defer s.indexMu.RUnlock()
+	return s.visitHeadRows(series, mint, maxt, v.lsn, func(ts int64, lsn uint64) error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-	}
-	return best, best.lsn != 0, nil
+		return visit(ts, lsn)
+	})
 }

@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -150,6 +153,93 @@ func TestStoreGroupCommitAndConflicts(t *testing.T) {
 	require.Equal(t, []Record{old}, got)
 }
 
+func TestHTTPRequestsShareDurableGroup(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sync_failure=%t", fail), func(t *testing.T) {
+			cfg, _ := receiverFixture()
+			a, b := vehicleSeries(1, 10), vehicleSeries(2, 20)
+			first, err := observationRecord(vehicleLabels, cfg.Metrics["vehicle_position"], a.Observations[0])
+			require.NoError(t, err)
+			second, err := observationRecord(vehicleLabels, cfg.Metrics["vehicle_position"], b.Observations[0])
+			require.NoError(t, err)
+
+			opts := DefaultStoreOptions()
+			// The target fits exactly two observations but only one full label definition.
+			// A long wait prevents the first request from opening a WAL group alone.
+			opts.GroupBytes = walRecordSize(first, true) + walRecordSize(second, false)
+			opts.GroupWait = 5 * time.Second
+			s, err := Open(t.TempDir(), opts)
+			require.NoError(t, err)
+			h, err := NewReceiver(s, cfg)
+			require.NoError(t, err)
+			entered, release := make(chan int, 2), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			disk := s.log
+			syncErr := errors.New("injected WAL sync failure")
+			s.log = interceptAppend{disk, func(lsn uint64, rows []Record) error {
+				entered <- len(rows)
+				<-release
+				if fail {
+					return syncErr
+				}
+				return disk.appendGroup(lsn, rows)
+			}}
+			t.Cleanup(func() {
+				unblock()
+				if fail {
+					require.ErrorIs(t, s.Close(), syncErr)
+				} else {
+					require.NoError(t, s.Close())
+				}
+			})
+
+			done := make(chan *httptest.ResponseRecorder, 2)
+			for _, series := range []*writepb.Series{a, b} {
+				req := receiverPost(t, &writepb.Request{Series: []*writepb.Series{series}})
+				go func() {
+					w := httptest.NewRecorder()
+					h.ServeHTTP(w, req)
+					done <- w
+				}()
+			}
+			select {
+			case count := <-entered:
+				require.Equal(t, 2, count)
+			case <-time.After(2 * time.Second):
+				t.Fatal("ready HTTP requests did not fill the compact WAL group")
+			}
+			require.Empty(t, namesIn(t, s.Snapshot()))
+			select {
+			case <-done:
+				t.Fatal("received HTTP response before shared WAL synchronization")
+			default:
+			}
+			unblock()
+			for range 2 {
+				w := <-done
+				if fail {
+					require.Equal(t, http.StatusInternalServerError, w.Code)
+					require.Empty(t, w.Header().Get(AcknowledgedHeader))
+				} else {
+					require.Equal(t, http.StatusNoContent, w.Code)
+					require.Equal(t, "1", w.Header().Get(AcknowledgedHeader))
+				}
+			}
+			if fail {
+				require.Empty(t, namesIn(t, s.Snapshot()))
+				return
+			}
+			got, err := s.Snapshot().Range(t.Context(), vehicleLabels, 1, 2)
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+			require.Equal(t, got[0].SeriesID, got[1].SeriesID)
+			for i, r := range []Record{first, second} {
+				require.Equal(t, r.Body, got[i].Body)
+			}
+		})
+	}
+}
+
 func TestStoreSyncErrorStopsPublication(t *testing.T) {
 	s, err := Open(t.TempDir(), DefaultStoreOptions())
 	require.NoError(t, err)
@@ -165,8 +255,14 @@ func TestStoreSyncErrorStopsPublication(t *testing.T) {
 func TestStoreSnapshotAcrossCheckpoints(t *testing.T) {
 	rows := storageRecords(t)
 	opts := DefaultStoreOptions()
-	opts.GroupBytes = 64
-	opts.HeadBytes = 2 * rows[1].size()
+	// The third series advances observation time and closes the first window.
+	var future writepb.Observation
+	require.NoError(t, proto.Unmarshal(rows[2].Body, &future))
+	rows[2].Time += int64(2 * time.Hour / time.Millisecond)
+	future.TimestampMs = proto.Int64(rows[2].Time)
+	var err error
+	rows[2].Body, err = proto.MarshalOptions{Deterministic: true}.Marshal(&future)
+	require.NoError(t, err)
 	s, err := Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
@@ -176,7 +272,7 @@ func TestStoreSnapshotAcrossCheckpoints(t *testing.T) {
 	require.Eventually(t, func() bool {
 		s.indexMu.RLock()
 		defer s.indexMu.RUnlock()
-		return s.sealed >= 2 && s.series[rows[0].Series] == nil
+		return s.summaries[rows[0].Series].head == nil && s.summaries[rows[1].Series].head == nil
 	}, 5*time.Second, time.Millisecond)
 	require.Equal(t, []string{rows[0].Series}, namesIn(t, view))
 	for i, r := range rows {
@@ -197,11 +293,11 @@ func TestStoreAdmissionAcrossSizes(t *testing.T) {
 	// capacity even if it exceeds the large class's normal byte allocation.
 	s := &Store{opts: StoreOptions{GroupBytes: 512, QueueBytes: 1024}, wake: make(chan struct{}, 1)}
 	makeRecord := func(size int) Record { return Record{Body: make([]byte, size-64)} }
-	_, err := s.enqueue([]Record{makeRecord(100)})
+	_, _, err := s.enqueue([]Record{makeRecord(100)})
 	require.NoError(t, err)
-	_, err = s.enqueue([]Record{makeRecord(800)})
+	_, _, err = s.enqueue([]Record{makeRecord(800)})
 	require.NoError(t, err)
-	_, err = s.enqueue([]Record{makeRecord(200)})
+	_, _, err = s.enqueue([]Record{makeRecord(200)})
 	require.ErrorIs(t, err, ErrBusy)
 }
 

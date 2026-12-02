@@ -17,7 +17,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -77,7 +79,7 @@ func TestGeoMetricsMixedCommitAndRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, float64(actual.Size()), geoMetric(t, reg, "wal_group_bytes").GetHistogram().GetSampleSum())
 	require.Equal(t, float64(actual.Size()), geoMetric(t, reg, "wal_uncheckpointed_bytes").GetGauge().GetValue())
-	require.Equal(t, float64(rows[0].size()+rows[1].size()+rows[2].size()), geoMetric(t, reg, "head_bytes", "state", "active").GetGauge().GetValue())
+	require.Equal(t, float64(3*headGrowth(0)), geoMetric(t, reg, "head_bytes", "state", "active").GetGauge().GetValue())
 	require.Zero(t, geoMetric(t, reg, "write_queue_bytes", "geometry", "multipoint").GetGauge().GetValue())
 	require.Equal(t, uint64(3), geoMetric(t, reg, "write_visibility_duration_seconds", "geometry", "multipoint").GetHistogram().GetSampleCount())
 
@@ -172,30 +174,45 @@ func TestGeoMetricsDuringCheckpoint(t *testing.T) {
 	rows := storageRecords(t)
 	opts := DefaultStoreOptions()
 	opts.Registerer = prometheus.NewPedanticRegistry()
-	opts.HeadBytes = 2 * rows[1].size()
-	opts.GroupBytes = 64
+	// One legal large MultiPoint fills its own small chunk.
+	var scan writepb.Observation
+	require.NoError(t, proto.Unmarshal(rows[1].Body, &scan))
+	for proto.Size(&scan) < headChunkPayload {
+		p := scan.GetMultipoint()
+		p.Points = append(p.Points, p.Points...)
+	}
+	var err error
+	rows[1].Body, err = proto.MarshalOptions{Deterministic: true}.Marshal(&scan)
+	require.NoError(t, err)
+	opts.HeadBytes = 1 << 20
 	s, err := Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	entered, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(func() { resume(); require.NoError(t, s.Close()) })
-	s.log.(*disk).afterSealStep = func(step string) {
+	s.storage.afterSealStep = func(step string) {
 		if step == "block-synced" {
 			close(entered)
 			<-release
 		}
 	}
 	require.NoError(t, s.Write(t.Context(), rows[1:2]))
-	<-entered
-	require.Equal(t, float64(rows[1].size()), testutil.ToFloat64(s.metrics.frozen))
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("small chunk did not reach publication")
+	}
+	require.Equal(t, float64(headGrowth(0)), testutil.ToFloat64(s.metrics.frozen))
 	require.Zero(t, testutil.ToFloat64(s.metrics.active))
 	pending := testutil.ToFloat64(s.metrics.walBytes)
 	require.Positive(t, pending)
 	require.NoError(t, s.Write(t.Context(), rows[:1]))
-	require.Equal(t, float64(rows[0].size()), testutil.ToFloat64(s.metrics.active))
+	require.Equal(t, float64(headGrowth(0)), testutil.ToFloat64(s.metrics.active))
 	all := testutil.ToFloat64(s.metrics.walBytes)
 	require.Greater(t, all, pending)
 	resume()
 	require.Eventually(t, func() bool { return testutil.ToFloat64(s.metrics.frozen) == 0 }, 5*time.Second, time.Millisecond)
-	require.Equal(t, all-pending, testutil.ToFloat64(s.metrics.walBytes))
+	// Publishing a chunk can release Head memory while its WAL segment is still open.
+	require.Equal(t, 1., testutil.ToFloat64(s.metrics.flushed))
+	require.GreaterOrEqual(t, testutil.ToFloat64(s.metrics.walBytes), all-pending)
 }

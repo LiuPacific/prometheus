@@ -17,14 +17,16 @@ type geometryMetrics struct {
 }
 
 type storeMetrics struct {
-	registry                                           *prometheus.Registry
-	point, scan                                        geometryMetrics
-	newMembers, duplicateMembers                       prometheus.Counter
-	active, frozen, walBytes, recovery                 prometheus.Gauge
-	walSync, groupBytes, groupObservations, checkpoint prometheus.Histogram
-	rejected                                           *prometheus.CounterVec
-	queries                                            *prometheus.HistogramVec
-	queryObservations, queryMembers                    *prometheus.CounterVec
+	registry                                               *prometheus.Registry
+	point, scan                                            geometryMetrics
+	newMembers, duplicateMembers                           prometheus.Counter
+	work, highWater, summaryBytes, pending, windowsPending prometheus.Gauge
+	flushed, compacted                                     prometheus.Counter
+	active, frozen, walBytes, recovery                     prometheus.Gauge
+	walSync, groupBytes, groupObservations, checkpoint     prometheus.Histogram
+	rejected                                               *prometheus.CounterVec
+	queries                                                *prometheus.HistogramVec
+	queryObservations, queryMembers                        *prometheus.CounterVec
 }
 
 func newStoreMetrics() *storeMetrics {
@@ -58,6 +60,13 @@ func newStoreMetrics() *storeMetrics {
 		duplicateMembers:  members.WithLabelValues("duplicate"),
 		active:            head.WithLabelValues("active"),
 		frozen:            head.WithLabelValues("frozen"),
+		work:              head.WithLabelValues("work"),
+		highWater:         f.NewGauge(prometheus.GaugeOpts{Name: "head_high_water_bytes", Help: "Peak accounted Head bytes including background work reservations."}),
+		summaryBytes:      f.NewGauge(prometheus.GaugeOpts{Name: "series_summary_bytes", Help: "Estimated persistent series summary and label bytes, outside the Head."}),
+		pending:           f.NewGauge(prometheus.GaugeOpts{Name: "head_chunks_pending", Help: "Frozen per-series chunks waiting for or undergoing publication."}),
+		windowsPending:    f.NewGauge(prometheus.GaugeOpts{Name: "windows_pending", Help: "Published old windows awaiting compaction."}),
+		flushed:           f.NewCounter(prometheus.CounterOpts{Name: "head_chunks_flushed_total", Help: "Per-series chunks durably published."}),
+		compacted:         f.NewCounter(prometheus.CounterOpts{Name: "window_compactions_total", Help: "Completed old-window compaction publications."}),
 		walBytes:          f.NewGauge(prometheus.GaugeOpts{Name: "wal_uncheckpointed_bytes", Help: "Durable WAL frame bytes not yet covered by a published checkpoint."}),
 		recovery:          f.NewGauge(prometheus.GaugeOpts{Name: "recovery_duration_seconds", Help: "Seconds spent opening and recovering GeoStore, including checkpointing the recovered WAL prefix."}),
 		walSync:           f.NewHistogram(prometheus.HistogramOpts{Name: "wal_sync_duration_seconds", Help: "Time spent in the WAL file sync operation, once per attempted group sync.", Buckets: seconds}),

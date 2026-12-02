@@ -4,6 +4,7 @@
 package geo
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -34,10 +35,12 @@ const frameHeader = 28
 // A segment begins at a group boundary. Only uncheckpointed frames occupy
 // space in the in-memory offset table.
 type walSegment struct {
-	first   uint64
-	bytes   int64
-	offsets []int64
-	path    string
+	first     uint64
+	bytes     int64
+	offsets   []int64
+	locations *os.File // Disposable on-disk offset index for GMF3.
+	count     uint64
+	path      string
 }
 
 type disk struct {
@@ -46,13 +49,16 @@ type disk struct {
 	sealMu   sync.Mutex
 	writerMu sync.Mutex // Serializes append, rotation, and close.
 	// The catalog lock is never held across WAL writes or file synchronization.
-	mu       sync.RWMutex
-	active   *os.File
-	segments []*walSegment
-	cuts     []uint64
-	last     uint64
-	failed   error
-	metrics  *storeMetrics
+	mu            sync.RWMutex
+	active        *os.File
+	segments      []*walSegment
+	cuts          []uint64
+	last          uint64
+	lastDefinedID uint64
+	seriesNames   map[uint64]string // Immutable bindings. Published with WAL offsets under mu.
+	failed        error
+	metrics       *storeMetrics
+	v3            *chunkDisk
 
 	// Tests run the seal operation in a subprocess and exit at this boundary.
 	afterSealStep func(string)
@@ -62,6 +68,10 @@ func openDisk(dir string, recoverRecord func(uint64, Record) error) (_ *disk, er
 	if dir == "" {
 		return nil, errors.New("empty GeoStore directory")
 	}
+	return openDiskFormat(dir, recoverRecord, nil)
+}
+
+func openDiskFormat(dir string, recoverRecord func(uint64, Record) error, chunks *chunkDisk) (_ *disk, err error) {
 	dir = filepath.Clean(dir)
 	if err := createDirectory(dir); err != nil {
 		return nil, err
@@ -70,7 +80,37 @@ func openDisk(dir string, recoverRecord func(uint64, Record) error) (_ *disk, er
 	if err != nil {
 		return nil, fmt.Errorf("lock GeoStore %s: %w", dir, err)
 	}
-	d := &disk{dir: dir, lock: lock}
+	d := &disk{dir: dir, lock: lock, v3: chunks}
+	var definitions int
+	if chunks != nil {
+		chunks.disk = d
+		d.seriesNames = make(map[uint64]string)
+		// Blocks are visited by window, not by LSN. A first observation may
+		// appear later in the traversal than another row of the same series.
+		forward := make(map[string]uint64)
+		visit := recoverRecord
+		recoverRecord = func(n uint64, r Record) error {
+			if r.Series == "" || r.SeriesID == 0 || r.SeriesID > n {
+				return fmt.Errorf("invalid series ID at LSN %d", n)
+			}
+			if name, ok := d.seriesNames[r.SeriesID]; ok {
+				if name != r.Series {
+					return fmt.Errorf("inconsistent labels for series ID %d", r.SeriesID)
+				}
+				r.Series = name
+			} else {
+				if id := forward[r.Series]; id != 0 && id != r.SeriesID {
+					return fmt.Errorf("inconsistent series ID at LSN %d", n)
+				}
+				forward[r.Series], d.seriesNames[r.SeriesID] = r.SeriesID, r.Series
+			}
+			if r.SeriesID == n {
+				definitions++
+				d.lastDefinedID = max(d.lastDefinedID, n)
+			}
+			return visit(n, r)
+		}
+	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, d.close())
@@ -84,41 +124,75 @@ func openDisk(dir string, recoverRecord func(uint64, Record) error) (_ *disk, er
 	if err = syncDirectory(dir); err != nil {
 		return nil, err
 	}
-	manifest, err := os.ReadFile(filepath.Join(dir, "manifest"))
+	root := filepath.Join(dir, "manifest")
+	_, err = os.Stat(root)
 	if errors.Is(err, os.ErrNotExist) {
-		for _, name := range []string{"blocks", "wal"} {
-			entries, err := os.ReadDir(filepath.Join(dir, name))
-			if err != nil {
+		for _, name := range []string{"wal", "blocks"} {
+			if err = eachEntry(filepath.Join(dir, name), func(os.DirEntry) error { return errors.New("missing GeoStore manifest with existing storage files") }); err != nil {
 				return nil, err
-			}
-			if len(entries) > 0 {
-				return nil, errors.New("missing GeoStore manifest with existing storage files")
 			}
 		}
 		if err = d.writeManifest(nil); err != nil {
 			return nil, err
 		}
-	} else {
-		if err != nil {
-			return nil, err
-		}
-		d.cuts, err = parseManifest(manifest)
-		if err != nil {
-			return nil, err
-		}
+	} else if err != nil {
+		return nil, err
 	}
-	for _, last := range d.cuts {
+	loadLegacy := func(last uint64) error {
 		first := d.last + 1
-		if err := walkGeoBlock(d.blockPath(first, last), first, last, recoverRecord); err != nil {
-			return nil, err
+		var readErr error
+		if chunks != nil {
+			readErr = chunks.walkLegacy(first, last, recoverRecord)
+		} else {
+			readErr = walkGeoBlock(d.blockPath(first, last), first, last, recoverRecord)
+		}
+		if readErr != nil {
+			return readErr
 		}
 		d.last = last
+		return nil
+	}
+	if chunks != nil {
+		if err = chunks.loadCatalog(root); err != nil {
+			return nil, fmt.Errorf("invalid GeoStore manifest: %w", err)
+		}
+		for last, e := range chunks.catalog.legacy() {
+			if e != nil {
+				return nil, e
+			}
+			if e = loadLegacy(last); e != nil {
+				return nil, e
+			}
+		}
+	} else {
+		manifest, e := os.ReadFile(root)
+		if e != nil {
+			return nil, e
+		}
+		d.cuts, e = parseManifest(manifest)
+		if e != nil {
+			return nil, e
+		}
+		for _, last := range d.cuts {
+			if e = loadLegacy(last); e != nil {
+				return nil, e
+			}
+		}
 	}
 	entries, err := os.ReadDir(filepath.Join(dir, "wal"))
 	if err != nil {
 		return nil, err
 	}
 	sealed := d.last
+	if chunks != nil {
+		if err = chunks.validateParts(recoverRecord); err != nil {
+			return nil, err
+		}
+		if chunks.catalog.Prefix > sealed {
+			sealed = chunks.catalog.Prefix
+		}
+		d.last = sealed
+	}
 	for i, e := range entries {
 		first, err := strconv.ParseUint(e.Name(), 10, 64)
 		if err != nil || e.IsDir() || first == 0 || walName(first) != e.Name() {
@@ -126,6 +200,16 @@ func openDisk(dir string, recoverRecord func(uint64, Record) error) (_ *disk, er
 		}
 		path := filepath.Join(dir, "wal", e.Name())
 		if first <= sealed {
+			if chunks != nil {
+				if i+1 == len(entries) {
+					return nil, errors.New("missing active WAL after recovered prefix")
+				}
+				if err := chunks.verifyCoveredSegment(path, first, sealed); err != nil {
+					return nil, err
+				}
+				chunks.staleWAL = append(chunks.staleWAL, path)
+				continue
+			}
 			if err := os.Remove(path); err != nil {
 				return nil, err
 			}
@@ -135,7 +219,11 @@ func openDisk(dir string, recoverRecord func(uint64, Record) error) (_ *disk, er
 			return nil, fmt.Errorf("WAL gap before %s, want LSN %d", path, d.last+1)
 		}
 		active := i == len(entries)-1
-		if err := d.recoverSegment(path, first, active, recoverRecord); err != nil {
+		recoverOne := recoverRecord
+		if chunks != nil {
+			recoverOne = func(n uint64, r Record) error { return chunks.recoverWAL(n, r, recoverRecord) }
+		}
+		if err := d.recoverSegment(path, first, active, recoverOne); err != nil {
 			return nil, err
 		}
 	}
@@ -144,8 +232,18 @@ func openDisk(dir string, recoverRecord func(uint64, Record) error) (_ *disk, er
 			return nil, err
 		}
 	}
-	if err := d.cleanOrphans(); err != nil {
-		return nil, err
+	if chunks != nil {
+		if definitions != len(d.seriesNames) {
+			return nil, errors.New("missing first observation for recovered Geo series ID")
+		}
+		if err = chunks.finishOpen(); err != nil {
+			return nil, err
+		}
+	}
+	if chunks == nil {
+		if err := d.cleanOrphans(); err != nil {
+			return nil, err
+		}
 	}
 	return d, nil
 }
@@ -213,9 +311,14 @@ func (d *disk) newSegment(first uint64) error {
 			return err
 		}
 	}
+	seg := &walSegment{first: first, path: path}
+	if err := d.initLocations(seg); err != nil {
+		f.Close()
+		return err
+	}
 	d.active = f
 	d.mu.Lock()
-	d.segments = append(d.segments, &walSegment{first: first, path: path})
+	d.segments = append(d.segments, seg)
 	d.mu.Unlock()
 	return nil
 }
@@ -236,12 +339,54 @@ func (d *disk) recoverSegment(path string, first uint64, active bool, recoverRec
 		return err
 	}
 	segment := &walSegment{first: first, path: path}
+	if err := d.initLocations(segment); err != nil {
+		return err
+	}
+	var offsets *bufio.Writer
+	segmentPublished := false
+	defer func() {
+		if !segmentPublished && segment.locations != nil {
+			segment.locations.Close()
+		}
+	}()
+	if segment.locations != nil {
+		offsets = bufio.NewWriter(segment.locations)
+	}
+	var view *fileutil.MmapFile
+	if d.v3 != nil && info.Size() > 0 {
+		view, err = fileutil.OpenMmapFile(path)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if view != nil {
+				view.Close()
+			}
+		}()
+	}
 	var off int64
 	for off < info.Size() {
 		lsn := d.last + 1
-		r, size, err := readFrame(f, off, info.Size(), lsn, nil)
+		var r Record
+		var size int64
+		if view == nil {
+			r, size, err = d.readFrame(f, off, info.Size(), lsn, nil)
+		} else {
+			var frame []byte
+			frame, err = walFrame(view.Bytes()[off:], lsn, d.v3.compactWAL)
+			if err == nil {
+				r, err = d.decodeWALRecord(string(frame[:4]), lsn, frame[frameHeader:])
+				size = int64(len(frame))
+			}
+		}
 		if err != nil {
 			if active && errors.Is(err, io.ErrUnexpectedEOF) {
+				if view != nil {
+					if err := view.Close(); err != nil {
+						return err
+					}
+					view = nil
+				}
 				if err := f.Truncate(off); err != nil {
 					return err
 				}
@@ -255,11 +400,25 @@ func (d *disk) recoverSegment(path string, first uint64, active bool, recoverRec
 		if err := recoverRecord(lsn, r); err != nil {
 			return fmt.Errorf("geo WAL %s offset %d: %w", path, off, err)
 		}
-		segment.offsets = append(segment.offsets, off)
+		if offsets != nil {
+			var b [8]byte
+			little.PutUint64(b[:], uint64(off))
+			if _, err := offsets.Write(b[:]); err != nil {
+				return err
+			}
+		} else {
+			segment.offsets = append(segment.offsets, off)
+		}
+		segment.count++
 		off += size
 		d.last = lsn
 	}
-	if !active && len(segment.offsets) == 0 {
+	if offsets != nil {
+		if err := offsets.Flush(); err != nil {
+			return err
+		}
+	}
+	if !active && segment.count == 0 {
 		return fmt.Errorf("empty closed WAL segment %s", path)
 	}
 	if active {
@@ -271,11 +430,13 @@ func (d *disk) recoverSegment(path string, first uint64, active bool, recoverRec
 	}
 	segment.bytes = off
 	d.segments = append(d.segments, segment)
+	segmentPublished = true
 	return nil
 }
 
-func packRecord(r Record) []byte {
-	p := little.AppendUint64(nil, r.SeriesID)
+func packRecord(r Record) []byte { return appendPackedRecord(nil, r) }
+func appendPackedRecord(p []byte, r Record) []byte {
+	p = little.AppendUint64(p, r.SeriesID)
 	p = little.AppendUint64(p, uint64(r.Time))
 	p = binary.AppendUvarint(p, uint64(len(r.Series)))
 	p = append(p, r.Series...)
@@ -312,16 +473,60 @@ func unpackRecord(p []byte) (Record, error) {
 	return Record{SeriesID: id, Series: string(series), Time: t, CRS: string(crs), Body: body}, nil
 }
 
+// decodeWALRecord returns a body borrowing the supplied payload. Reference
+// frames use the immutable, previously registered full label key.
+func (d *disk) decodeWALRecord(version string, n uint64, payload []byte) (Record, error) {
+	r, err := unpackRecord(payload)
+	if err != nil {
+		return Record{}, err
+	}
+	if r.SeriesID > n {
+		return Record{}, errors.New("series identity exceeds observation LSN")
+	}
+	if version == "GWL3" {
+		if d.v3 == nil || !d.v3.compactWAL {
+			return Record{}, errors.New("GWL3 record without a GMF4 manifest")
+		}
+		if r.SeriesID == n {
+			if r.Series == "" {
+				return Record{}, errors.New("missing first-frame Geo series definition")
+			}
+		} else {
+			if r.Series != "" {
+				return Record{}, errors.New("repeated definition in Geo reference frame")
+			}
+			d.mu.RLock()
+			r.Series = d.seriesNames[r.SeriesID]
+			d.mu.RUnlock()
+			if r.Series == "" {
+				return Record{}, fmt.Errorf("unknown Geo series ID %d", r.SeriesID)
+			}
+		}
+	}
+	return r, nil
+}
+
+func validWALPrefix(data []byte, n uint64, compact bool) bool {
+	var prefix [12]byte
+	copy(prefix[:], "GWL2")
+	little.PutUint64(prefix[4:], n)
+	length := min(len(data), len(prefix))
+	if bytes.Equal(data[:length], prefix[:length]) {
+		return true
+	}
+	prefix[3] = '3'
+	return compact && bytes.Equal(data[:length], prefix[:length])
+}
+
 func framePrefix(lsn uint64) []byte { return little.AppendUint64([]byte("GWL2"), lsn) }
 
-func readFrame(f *os.File, off, limit int64, lsn uint64, q *Query) (Record, int64, error) {
+func (d *disk) readFrame(f *os.File, off, limit int64, lsn uint64, q *Query) (Record, int64, error) {
 	var h [frameHeader]byte
 	n, err := f.ReadAt(h[:], off)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return Record{}, 0, err
 	}
-	prefix := framePrefix(lsn)
-	if !bytes.Equal(h[:min(len(prefix), n)], prefix[:min(len(prefix), n)]) {
+	if !validWALPrefix(h[:n], lsn, d.v3 != nil && d.v3.compactWAL) {
 		return Record{}, 0, errors.New("invalid frame magic, version or LSN")
 	}
 	if n < len(h) {
@@ -352,9 +557,13 @@ func readFrame(f *os.File, off, limit int64, lsn uint64, q *Query) (Record, int6
 	if little.Uint32(h[20:24]) != crc32.Checksum(p, checksums) {
 		return Record{}, 0, errors.New("frame payload checksum mismatch")
 	}
-	r, err := unpackRecord(p)
-	if err == nil && r.SeriesID > lsn {
-		return Record{}, 0, errors.New("series identity exceeds observation LSN")
+	r, err := d.decodeWALRecord(string(h[:4]), lsn, p)
+	if err == nil && q != nil && string(h[:4]) == "GWL3" && r.SeriesID != lsn {
+		// Preserve the quota on logical record size from the full-label WAL.
+		extra := uint64(walRecordSize(r, true) - walRecordSize(r, false))
+		if err = spend(&q.left.MaxBytes, extra, "bytes"); err == nil {
+			err = q.reserveRead(extra)
+		}
 	}
 	return r, int64(size) + frameHeader, err
 }
@@ -377,6 +586,32 @@ func (d *disk) appendGroup(first uint64, records []Record) error {
 		if r.SeriesID == 0 || r.SeriesID > first+uint64(i) {
 			return errors.New("invalid series identity for Geo WAL observation")
 		}
+		if d.v3 != nil {
+			if r.Series == "" {
+				return errors.New("empty Geo series labels")
+			}
+			var name string
+			if r.SeriesID < first {
+				name = d.seriesNames[r.SeriesID]
+			} else {
+				def := records[r.SeriesID-first]
+				if def.SeriesID == r.SeriesID {
+					name = def.Series
+				}
+			}
+			if name != r.Series {
+				return fmt.Errorf("unknown or inconsistent Geo series ID %d", r.SeriesID)
+			}
+		}
+	}
+	d.mu.RLock()
+	rotateNow := d.v3 != nil && d.segments[len(d.segments)-1].bytes >= 16<<20
+	d.mu.RUnlock()
+	if rotateNow {
+		if err := d.newSegment(first); err != nil {
+			d.failed = err
+			return err
+		}
 	}
 	if err := d.appendFrames(first, records); err != nil {
 		d.failed = fmt.Errorf("geo WAL group from LSN %d: %w", first, err)
@@ -391,21 +626,41 @@ func (d *disk) appendFrames(first uint64, records []Record) error {
 		return err
 	}
 	begin := off
-	offsets := make([]int64, 0, len(records))
+	d.mu.RLock()
+	active := d.segments[len(d.segments)-1]
+	d.mu.RUnlock()
+	var frameOffsets []int64
+	var locationBytes []byte
+	if active.locations != nil {
+		locationBytes = make([]byte, 0, 8*len(records))
+	} else {
+		frameOffsets = make([]int64, 0, len(records))
+	}
+	version := "GWL2"
+	if d.v3 != nil {
+		version = "GWL3"
+	}
+	// Encode several frames directly into one buffer.
+	out := bufio.NewWriterSize(d.active, min(32768, max(256, len(records)*128)))
 	for i, r := range records {
-		p := packRecord(r)
-		h := framePrefix(first + uint64(i))
-		h = little.AppendUint64(h, uint64(len(p)))
-		h = little.AppendUint32(h, crc32.Checksum(p, checksums))
-		h = little.AppendUint32(h, crc32.Checksum(h, checksums))
-		if _, err := d.active.Write(h); err != nil {
+		n, err := writeWALFrame(out, first+uint64(i), r, version)
+		if err != nil {
 			return err
 		}
-		if _, err := d.active.Write(p); err != nil {
+		if active.locations != nil {
+			locationBytes = little.AppendUint64(locationBytes, uint64(off))
+		} else {
+			frameOffsets = append(frameOffsets, off)
+		}
+		off += int64(n)
+	}
+	if err := out.Flush(); err != nil {
+		return err
+	}
+	if active.locations != nil {
+		if _, err := active.locations.Write(locationBytes); err != nil {
 			return err
 		}
-		offsets = append(offsets, off)
-		off += int64(len(h) + len(p))
 	}
 	start := time.Now()
 	err = d.active.Sync()
@@ -417,8 +672,16 @@ func (d *disk) appendFrames(first uint64, records []Record) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	active := d.segments[len(d.segments)-1]
-	active.offsets = append(active.offsets, offsets...)
+	if d.v3 != nil {
+		for i, r := range records {
+			if r.SeriesID == first+uint64(i) {
+				d.seriesNames[r.SeriesID] = r.Series
+				d.lastDefinedID = r.SeriesID
+			}
+		}
+	}
+	active.offsets = append(active.offsets, frameOffsets...)
+	active.count += uint64(len(records))
 	active.bytes += off - begin
 	if m := d.metrics; m != nil {
 		m.groupObservations.Observe(float64(len(records)))
@@ -466,8 +729,16 @@ func (d *disk) readQueryRecord(ctx context.Context, lsn uint64, q *Query) (Recor
 		return r, count, nil
 	}
 	i := sort.Search(len(d.segments), func(i int) bool { return d.segments[i].first > lsn }) - 1
+	if i < 0 {
+		d.mu.RUnlock()
+		return Record{}, 0, errWALReclaimed
+	}
 	s := d.segments[i]
-	off := s.offsets[lsn-s.first]
+	off, err := s.offset(lsn)
+	if err != nil {
+		d.mu.RUnlock()
+		return Record{}, 0, err
+	}
 	f, err := os.Open(s.path)
 	d.mu.RUnlock()
 	if err != nil {
@@ -478,7 +749,7 @@ func (d *disk) readQueryRecord(ctx context.Context, lsn uint64, q *Query) (Recor
 	if err != nil {
 		return Record{}, 0, err
 	}
-	r, _, err := readFrame(f, off, info.Size(), lsn, q)
+	r, _, err := d.readFrame(f, off, info.Size(), lsn, q)
 	if err != nil {
 		return Record{}, 0, fmt.Errorf("geo WAL %s offset %d LSN %d: %w", s.path, off, lsn, err)
 	}
@@ -671,6 +942,12 @@ func (d *disk) close() error {
 	if d.active != nil {
 		err = d.active.Close()
 		d.active = nil
+	}
+	for _, seg := range d.segments {
+		if seg.locations != nil {
+			err = errors.Join(err, seg.locations.Close())
+			seg.locations = nil
+		}
 	}
 	if d.lock != nil {
 		err = errors.Join(err, d.lock.Release())

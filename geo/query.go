@@ -274,7 +274,7 @@ func (q *Query) ReadFiltered(ctx context.Context, matchers []*labels.Matcher, at
 	selected := map[string]labels.Labels{}
 	indexBytes := 0
 	defer func() { q.ReleaseBytes(indexBytes) }()
-	err = q.visitVisibleSeries(ctx, func(name string) error {
+	err = q.view.visitSeries(ctx, func(name string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -438,29 +438,6 @@ func spend(left *int, n uint64, what string) error {
 	}
 	*left -= int(n)
 	return nil
-}
-
-// visitVisibleSeries visits the union of the snapshot's active and sealed
-// series. A series present in both or in several blocks may be visited again.
-func (q *Query) visitVisibleSeries(ctx context.Context, visit func(string) error) error {
-	s := q.view.s
-	s.indexMu.RLock()
-	cut := min(s.sealed, q.view.lsn)
-	for name, idx := range s.series {
-		if idx.first <= q.view.lsn {
-			if err := visit(name); err != nil {
-				s.indexMu.RUnlock()
-				return err
-			}
-		}
-	}
-	s.indexMu.RUnlock()
-	if cut > 0 {
-		if err := s.log.visitSeries(ctx, cut, visit); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
 }
 
 func matchesSeries(ls labels.Labels, matchers []*labels.Matcher) bool {
