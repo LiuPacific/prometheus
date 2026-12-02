@@ -123,7 +123,7 @@ func TestWALSeriesTornFirstFrame(t *testing.T) {
 	require.NoError(t, d.appendGroup(1, rows[:1]))
 	var raw bytes.Buffer
 	out := bufio.NewWriter(&raw)
-	_, err = writeWALFrame(out, 2, rows[1], "GWL3")
+	_, err = writeWALFrame(out, 2, rows[1], "GWL3", 4096)
 	require.NoError(t, err)
 	require.NoError(t, out.Flush())
 	_, err = d.active.Write(raw.Bytes()[:frameHeader+16+len(rows[1].Series)/2])
@@ -190,7 +190,7 @@ func TestWALSeriesRejectsConflictingCoveredLegacyFrame(t *testing.T) {
 	other.CRS = "B"
 	var corrupted bytes.Buffer
 	buf := bufio.NewWriter(&corrupted)
-	_, err = writeWALFrame(buf, 1, other, "GWL2")
+	_, err = writeWALFrame(buf, 1, other, "GWL2", 4096)
 	require.NoError(t, err)
 	require.NoError(t, buf.Flush())
 	require.NoError(t, os.WriteFile(path, corrupted.Bytes(), 0o640))

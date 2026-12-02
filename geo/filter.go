@@ -105,6 +105,12 @@ func (plan filterPlan) checkScan(row *Observation) error {
 }
 
 func (plan filterPlan) matches(ctx context.Context, q *Query, row *Observation, point QueryPoint) (bool, error) {
+	return plan.matchesAttrs(ctx, q, row, point, nil)
+}
+
+// Native members are tested in place. Only selected members acquire an
+// independently owned attribute map for the query result.
+func (plan filterPlan) matchesAttrs(ctx context.Context, q *Query, row *Observation, point QueryPoint, attrs []nativeAttr) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -117,11 +123,25 @@ func (plan filterPlan) matches(ctx context.Context, q *Query, row *Observation, 
 		}
 		switch p.Op {
 		case "geo_attr_eq":
+			if attrs != nil {
+				a, ok := findNativeAttr(attrs, p.Field)
+				if !ok || !a.isText || a.text != p.Text {
+					return false, nil
+				}
+				continue
+			}
 			v, ok := point.Attrs[p.Field].GetValue().(*writepb.Attribute_Text)
 			if !ok || v.Text != p.Text {
 				return false, nil
 			}
 		case "geo_attr_ge":
+			if attrs != nil {
+				a, ok := findNativeAttr(attrs, p.Field)
+				if !ok || a.isText || !(math.Float64frombits(a.bits) >= p.Number) {
+					return false, nil
+				}
+				continue
+			}
 			v, ok := point.Attrs[p.Field].GetValue().(*writepb.Attribute_Number)
 			if !ok || !(v.Number >= p.Number) {
 				return false, nil
@@ -176,7 +196,7 @@ func (g *GeometryResult) finishRow(row Observation, owns bool) error {
 	if err := spend(&g.query.left.MaxResults, 1, "geometry rows"); err != nil {
 		return err
 	}
-	if row.Type == "Point" && len(row.Points) == 0 {
+	if row.Type == "Point" && len(row.Points) == 0 && (!g.projection.count || row.projectedNumber == 0) {
 		if err := g.reserve(48); err != nil {
 			return err
 		}

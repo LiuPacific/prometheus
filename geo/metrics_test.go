@@ -79,7 +79,11 @@ func TestGeoMetricsMixedCommitAndRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, float64(actual.Size()), geoMetric(t, reg, "wal_group_bytes").GetHistogram().GetSampleSum())
 	require.Equal(t, float64(actual.Size()), geoMetric(t, reg, "wal_uncheckpointed_bytes").GetGauge().GetValue())
-	require.Equal(t, float64(3*headGrowth(0)), geoMetric(t, reg, "head_bytes", "state", "active").GetGauge().GetValue())
+	residentBytes := 0
+	for _, r := range rows {
+		residentBytes += headGrowth(0) + residentCharge(r)
+	}
+	require.Equal(t, float64(residentBytes), geoMetric(t, reg, "head_bytes", "state", "active").GetGauge().GetValue())
 	require.Zero(t, geoMetric(t, reg, "write_queue_bytes", "geometry", "multipoint").GetGauge().GetValue())
 	require.Equal(t, uint64(3), geoMetric(t, reg, "write_visibility_duration_seconds", "geometry", "multipoint").GetHistogram().GetSampleCount())
 
@@ -190,10 +194,10 @@ func TestGeoMetricsDuringCheckpoint(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(func() { resume(); require.NoError(t, s.Close()) })
+	pause := sync.OnceFunc(func() { close(entered); <-release })
 	s.storage.afterSealStep = func(step string) {
 		if step == "block-synced" {
-			close(entered)
-			<-release
+			pause()
 		}
 	}
 	require.NoError(t, s.Write(t.Context(), rows[1:2]))
@@ -202,12 +206,12 @@ func TestGeoMetricsDuringCheckpoint(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("small chunk did not reach publication")
 	}
-	require.Equal(t, float64(headGrowth(0)), testutil.ToFloat64(s.metrics.frozen))
+	require.Equal(t, float64(headGrowth(0)+residentCharge(rows[1])), testutil.ToFloat64(s.metrics.frozen))
 	require.Zero(t, testutil.ToFloat64(s.metrics.active))
 	pending := testutil.ToFloat64(s.metrics.walBytes)
 	require.Positive(t, pending)
 	require.NoError(t, s.Write(t.Context(), rows[:1]))
-	require.Equal(t, float64(headGrowth(0)), testutil.ToFloat64(s.metrics.active))
+	require.Equal(t, float64(headGrowth(0)+residentCharge(rows[0])), testutil.ToFloat64(s.metrics.active))
 	all := testutil.ToFloat64(s.metrics.walBytes)
 	require.Greater(t, all, pending)
 	resume()

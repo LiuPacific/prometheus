@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/atomic"
 )
 
 // Errors used by the Geo receiver to classify writes.
@@ -46,20 +47,23 @@ type Record struct {
 	Time     int64
 	Body     []byte
 	CRS      string
+	native   *nativeObservation
 }
 
-func (r Record) size() int { return len(r.Series) + len(r.Body) + len(r.CRS) + 64 }
+func (r Record) size() int { return len(r.Series) + len(r.Body) + r.nativeBytes() + len(r.CRS) + 64 }
 
 // StoreOptions specifies the byte budgets and maximum group commit delay.
 type StoreOptions struct {
 	QueueBytes, HeadBytes, GroupBytes int
 	GroupWait                         time.Duration
+	FlushInterval                     time.Duration
+	Durability                        string
 	Registerer                        prometheus.Registerer
 }
 
 // DefaultStoreOptions returns the initial storage budgets.
 func DefaultStoreOptions() StoreOptions {
-	return StoreOptions{QueueBytes: 64 << 20, HeadBytes: 128 << 20, GroupBytes: 256 << 10, GroupWait: time.Millisecond}
+	return StoreOptions{QueueBytes: 64 << 20, HeadBytes: 128 << 20, GroupBytes: 256 << 10, GroupWait: time.Millisecond, Durability: "wal", FlushInterval: 5 * time.Second}
 }
 
 type logBackend interface {
@@ -68,6 +72,7 @@ type logBackend interface {
 	readQueryRecord(context.Context, uint64, *Query) (Record, int, error)
 	appendGroup(uint64, []Record) error
 	readRecord(uint64) (Record, error)
+	equalColdRecord(uint64, Record, int) (bool, error)
 	sealedSeries(context.Context, uint64) ([]string, error)
 	sealedSeriesID(string, uint64) (uint64, error)
 	sealedRange(context.Context, string, int64, int64, uint64) ([]uint64, error)
@@ -86,43 +91,57 @@ type writeBatch struct {
 }
 
 type item struct {
-	record   Record
-	batch    *writeBatch
-	err      error
-	geometry *geometryMetrics
-	scanBody []byte
-	fresh    bool
+	history         *historyWork
+	record          Record
+	batch           *writeBatch
+	err             error
+	geometry        *geometryMetrics
+	scanBody        []byte
+	fresh           bool
+	compared, equal bool
 }
 
 type seriesSummary struct {
-	head    *headChunk
-	id      uint64
-	maxTime int64
+	parsedLabels parsedSeriesLabels
+	name         string
+	latestLSN    uint64
+	lastRead     uint64
+	head         *headChunk
+	id           uint64
+	maxTime      int64
 }
 
 // Store serializes durable commits and publishes their sequence numbers to readers.
 type Store struct {
+	history historyQueue
 	opts    StoreOptions
 	log     logBackend
 	metrics *storeMetrics
 
-	mu         sync.Mutex
-	queues     [2][]*item
-	used       [2]int // Queued and in flight, including the group being synced.
-	smallBytes int
-	wake       chan struct{}
-	done       chan struct{}
-	closing    bool
-	failure    error
+	mu           sync.Mutex
+	queues       [2][]*item
+	waitingBytes int    // Prepared HTTP input retained before queue admission.
+	used         [2]int // Queued and in flight, including the group being synced.
+	smallBytes   int
+	wake         chan struct{}
+	done         chan struct{}
+	closing      bool
+	failure      error
 
 	indexMu      sync.RWMutex
 	last, sealed uint64 // Visible LSN and contiguous disk coverage, respectively.
 	summaries    map[string]*seriesSummary
+	resident     map[uint64]Record
+	pinned       map[uint64]*rowPin // Protected by indexMu.
+	retiredBytes atomic.Int64
+	hot          map[uint64]int
+	hotBytes     int
 
 	// The single commit loop owns admission, the LRU, and the background work queue.
 	storage                                                         *chunkDisk
 	active, ready                                                   chunkList
 	oldest, youngest                                                *headChunk
+	oldestUnflushed, newestUnflushed                                *headChunk
 	activeBytes, frozenBytes, workBytes, highWater                  int
 	window                                                          int64
 	haveWindow, compact, preferCompact, pressure, maintenanceFailed bool
@@ -141,19 +160,34 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 	if opts.GroupBytes < 1 || opts.QueueBytes < opts.GroupBytes || opts.HeadBytes < opts.GroupBytes || opts.GroupWait < 0 {
 		return nil, errors.New("geo group bytes must be positive and fit queue and Head budgets, and group wait must be nonnegative")
 	}
+	if opts.Durability == "" {
+		opts.Durability = "wal"
+	}
+	if opts.Durability != "memory" && opts.Durability != "wal" {
+		return nil, fmt.Errorf("unknown Geo durability %q", opts.Durability)
+	}
+	if opts.FlushInterval < 0 {
+		return nil, errors.New("negative Geo flush interval")
+	}
+	if opts.FlushInterval == 0 {
+		opts.FlushInterval = 5 * time.Second
+	}
 	s := &Store{
-		opts: opts, summaries: make(map[string]*seriesSummary), workBytes: chunkWorkBytes(opts.HeadBytes),
+		resident: make(map[uint64]Record),
+		opts:     opts, summaries: make(map[string]*seriesSummary), workBytes: chunkWorkBytes(opts.HeadBytes),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
+	s.history.scratchBytes = min(64<<10, opts.HeadBytes/64)
+	s.workBytes += historyWorkers * s.history.scratchBytes
 	if opts.Registerer != nil {
 		s.metrics = newStoreMetrics()
 	}
 	start := time.Now()
-	d, err := openChunkDisk(dir, opts.HeadBytes, func(n uint64, r Record) error {
+	d, err := openGeoDisk(dir, opts.HeadBytes, opts.Durability, true, func(n uint64, r Record) error {
 		if prev := s.summaries[r.Series]; prev != nil && prev.id != r.SeriesID {
 			return fmt.Errorf("inconsistent Geo series ID at LSN %d: got %d, want %d", n, r.SeriesID, prev.id)
 		}
-		s.updateSummary(r)
+		s.updateSummary(n, r)
 		s.last = max(s.last, n)
 		w := geoWindow(r.Time)
 		if !s.haveWindow || w > s.window {
@@ -197,24 +231,27 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) updateSummary(r Record) *seriesSummary {
+func (s *Store) updateSummary(n uint64, r Record) *seriesSummary {
 	ss := s.summaries[r.Series]
 	if ss == nil {
-		ss = &seriesSummary{id: r.SeriesID, maxTime: r.Time}
+		ss = &seriesSummary{id: r.SeriesID, maxTime: r.Time, latestLSN: n, name: r.Series}
 		s.summaries[r.Series] = ss
 		if s.metrics != nil {
 			// Label storage, summary, and both directions of the series dictionary.
 			s.metrics.summaryBytes.Add(float64(len(r.Series) + 96))
 		}
 	} else if r.Time > ss.maxTime {
-		ss.maxTime = r.Time
+		if ss.lastRead == ss.latestLSN {
+			s.dropHot(ss.latestLSN)
+		}
+		ss.maxTime, ss.latestLSN = r.Time, n
 	}
 	return ss
 }
 
 func recordPayloadSize(r Record) int {
 	varintBytes := func(n int) int { return max(1, (bits.Len(uint(n))+6)/7) }
-	return 16 + varintBytes(len(r.Series)) + len(r.Series) + varintBytes(len(r.CRS)) + len(r.CRS) + len(r.Body)
+	return 16 + varintBytes(len(r.Series)) + len(r.Series) + varintBytes(len(r.CRS)) + len(r.CRS) + r.wireBodySize()
 }
 
 func (s *Store) signal() {
@@ -224,13 +261,44 @@ func (s *Store) signal() {
 	}
 }
 
-// Write acknowledges only records that are durable and visible. If it returns
-// an error, some complete observations may already be durable and can be retried.
+// Write accepts caller-owned records. A successful write is visible; wal mode
+// additionally guarantees recovery after an unclean shutdown.
 func (s *Store) Write(ctx context.Context, records []Record) error {
-	// Reject static storage limits before any observation in the batch commits.
+	return s.write(ctx, records, nil)
+}
+
+// writePrepared transfers an immutable receiver batch and releases the decode
+// slot when the entire remaining batch is covered by storage reservations.
+func (s *Store) writePrepared(ctx context.Context, records []Record, transferred func()) error {
+	return s.write(ctx, records, transferred)
+}
+
+func (s *Store) write(ctx context.Context, records []Record, transferred func()) error {
+	total := 0
 	for _, r := range records {
-		if r.size() > s.opts.QueueBytes || r.size() > s.opts.HeadBytes {
+		size := r.size()
+		if size > s.opts.QueueBytes || size > s.opts.HeadBytes {
 			return ErrTooLarge
+		}
+		total += size
+	}
+	owned := transferred != nil
+	reserved := 0
+	if owned && total <= s.opts.QueueBytes {
+		s.mu.Lock()
+		if total <= s.opts.QueueBytes-s.used[0]-s.used[1]-s.waitingBytes {
+			s.waitingBytes += total
+			reserved = total
+		}
+		s.mu.Unlock()
+		if reserved != 0 {
+			transferred()
+			transferred = nil
+			defer func() {
+				s.mu.Lock()
+				s.waitingBytes -= reserved
+				s.mu.Unlock()
+			}()
 		}
 	}
 	var conflict error
@@ -238,9 +306,13 @@ func (s *Store) Write(ctx context.Context, records []Record) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		batch, n, err := s.enqueue(records)
+		batch, n, err := s.enqueueBatch(records, owned, &reserved)
 		if err != nil {
 			return err
+		}
+		if n == len(records) && transferred != nil {
+			transferred()
+			transferred = nil
 		}
 		select {
 		case err := <-batch.done:
@@ -268,6 +340,11 @@ func (s *Store) class(size int) int {
 // likely to occupy in the WAL. A new (or as-yet unpublished) ID is estimated
 // as a definition. The writer later accounts for the exact, deduplicated size.
 func (s *Store) enqueue(records []Record) (*writeBatch, int, error) {
+	reserved := 0
+	return s.enqueueBatch(records, false, &reserved)
+}
+
+func (s *Store) enqueueBatch(records []Record, owned bool, reserved *int) (*writeBatch, int, error) {
 	var sizes [2]int
 	n, walBytes := 0, 0
 	s.indexMu.RLock()
@@ -291,7 +368,7 @@ func (s *Store) enqueue(records []Record) (*writeBatch, int, error) {
 	if s.failure != nil {
 		return nil, 0, s.failure
 	}
-	all := s.used[0] + s.used[1]
+	all := s.used[0] + s.used[1] + s.waitingBytes - *reserved
 	if sizes[0]+sizes[1] > s.opts.QueueBytes-all {
 		return nil, 0, ErrBusy
 	}
@@ -305,11 +382,21 @@ func (s *Store) enqueue(records []Record) (*writeBatch, int, error) {
 	batch := &writeBatch{done: make(chan error, 1), remaining: n, queued: time.Now()}
 	items := make([]item, n)
 	for j, r := range records[:n] {
-		r.Body = bytes.Clone(r.Body)
+		if !owned {
+			r.Body = bytes.Clone(r.Body)
+		}
 		i := &items[j]
 		i.record, i.batch = r, batch
 		if s.metrics != nil {
-			i.geometry, i.scanBody = s.metrics.inputGeometry(r.Body)
+			if r.native != nil {
+				_, scan := r.nativeMemberCount()
+				i.geometry = &s.metrics.point
+				if scan {
+					i.geometry = &s.metrics.scan
+				}
+			} else {
+				i.geometry, i.scanBody = s.metrics.inputGeometry(r.Body)
+			}
 			i.geometry.queueBytes.Add(float64(r.size()))
 		}
 		c := s.class(r.size())
@@ -317,6 +404,10 @@ func (s *Store) enqueue(records []Record) (*writeBatch, int, error) {
 	}
 	for c, size := range sizes {
 		s.used[c] += size
+		if *reserved > 0 {
+			s.waitingBytes -= size
+			*reserved -= size
+		}
 	}
 	s.signal()
 	return batch, n, nil
@@ -330,7 +421,7 @@ type observationID struct {
 type commitGroup struct {
 	items  []*item
 	fresh  []Record
-	staged map[observationID][]byte
+	staged map[observationID]int
 	newIDs map[string]uint64
 	bytes  int
 	oldest time.Time
@@ -353,26 +444,41 @@ func (s *Store) takeAvailable(g *commitGroup) (full, closing bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	total := g.bytes
-	for len(s.queues[0])+len(s.queues[1]) > 0 {
+	for len(s.queues[0])+len(s.queues[1])+len(s.history.ready) > 0 {
 		c := 0
-		if len(s.queues[0]) == 0 {
-			c = 1
-		} else if len(s.queues[1]) > 0 {
-			firstLarge := s.queues[1][0].batch.queued
-			if s.smallBytes >= s.opts.GroupBytes || (firstLarge.Before(s.queues[0][0].batch.queued) && time.Since(firstLarge) >= s.opts.GroupWait) {
+		var i *item
+		fromHistory := len(s.history.ready) > 0
+		if fromHistory {
+			i = s.history.ready[0]
+			c = s.class(i.record.size())
+		} else {
+			if len(s.queues[0]) == 0 {
 				c = 1
+			} else if len(s.queues[1]) > 0 {
+				firstLarge := s.queues[1][0].batch.queued
+				if s.smallBytes >= s.opts.GroupBytes || (firstLarge.Before(s.queues[0][0].batch.queued) && time.Since(firstLarge) >= s.opts.GroupWait) {
+					c = 1
+				}
 			}
+			i = s.queues[c][0]
 		}
-		q := s.queues[c]
-		i := q[0]
 		frame := walRecordSize(i.record, s.summaries[i.record.Series] == nil && g.newIDs[i.record.Series] == 0)
 		if total > 0 && frame > s.opts.GroupBytes-total {
 			return true, s.closing
 		}
-		q[0] = nil
-		s.queues[c] = q[1:]
-		if len(s.queues[c]) == 0 {
-			s.queues[c] = nil
+		if fromHistory {
+			s.history.ready[0] = nil
+			s.history.ready = s.history.ready[1:]
+			if len(s.history.ready) == 0 {
+				s.history.ready = nil
+			}
+		} else {
+			q := s.queues[c]
+			q[0] = nil
+			s.queues[c] = q[1:]
+			if len(s.queues[c]) == 0 {
+				s.queues[c] = nil
+			}
 		}
 		g.items = append(g.items, i)
 		total += frame
@@ -390,18 +496,31 @@ func (s *Store) takeAvailable(g *commitGroup) (full, closing bool) {
 
 func (s *Store) run() {
 	defer close(s.done)
-	group := commitGroup{staged: make(map[observationID][]byte), newIDs: make(map[string]uint64)}
+	tick := time.NewTicker(s.opts.FlushInterval)
+	defer tick.Stop()
+	group := commitGroup{staged: make(map[observationID]int), newIDs: make(map[string]uint64)}
 	for {
 		select {
+		case res := <-s.history.results:
+			s.receiveHistory(res)
 		case result := <-s.maintenance:
 			s.finishWork(result)
+		case now := <-tick.C:
+			s.freezeThrough(now)
 		default:
+		}
+		if len(s.history.pending) > 0 {
+			s.startHistory()
 		}
 		s.startWork()
 		start := len(group.items)
 		full, closing := s.takeAvailable(&group)
 		if len(group.items) == 0 {
-			if closing {
+			if closing && len(s.history.keys) == 0 {
+				if !s.maintenanceFailed && (s.active.length != 0 || s.ready.length != 0) && s.maintenance == nil {
+					s.freezeThrough(time.Time{})
+					continue
+				}
 				if s.maintenance != nil {
 					s.finishWork(<-s.maintenance)
 					continue
@@ -410,6 +529,10 @@ func (s *Store) run() {
 			}
 			select {
 			case <-s.wake:
+			case res := <-s.history.results:
+				s.receiveHistory(res)
+			case now := <-tick.C:
+				s.freezeThrough(now)
 			case result := <-s.maintenance:
 				s.finishWork(result)
 			}
@@ -419,11 +542,15 @@ func (s *Store) run() {
 		err := s.failure
 		s.mu.Unlock()
 		if err == nil {
-			err = s.stage(&group, group.items[start:])
+			s.stage(&group, start)
 		}
 		if err != nil {
 			s.fail(err)
 			s.complete(group.items, err)
+			group.reset()
+			continue
+		}
+		if len(group.items) == 0 {
 			group.reset()
 			continue
 		}
@@ -432,7 +559,7 @@ func (s *Store) run() {
 		if full && len(group.items) > start && group.bytes < s.opts.GroupBytes {
 			continue
 		}
-		if delay := time.Until(group.oldest.Add(s.opts.GroupWait)); !closing && !full && group.bytes > 0 && group.bytes < s.opts.GroupBytes && delay > 0 {
+		if delay := time.Until(group.oldest.Add(s.opts.GroupWait)); s.opts.Durability == "wal" && !closing && !full && group.bytes > 0 && group.bytes < s.opts.GroupBytes && delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
@@ -465,6 +592,7 @@ func (s *Store) complete(items []*item, failure error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, i := range items {
+		s.history.release(i)
 		size := i.record.size()
 		c := s.class(size)
 		s.used[c] -= size
@@ -485,10 +613,11 @@ func (s *Store) complete(items []*item, failure error) {
 	}
 }
 
-func (s *Store) stage(g *commitGroup, items []*item) error {
+func (s *Store) stage(g *commitGroup, start int) {
 	now := time.Now()
-	for _, i := range items {
-		if i.geometry != nil {
+	selected := g.items[:start]
+	for _, i := range g.items[start:] {
+		if i.geometry != nil && i.history == nil {
 			i.geometry.wait.Observe(now.Sub(i.batch.queued).Seconds())
 		}
 		r := i.record
@@ -503,61 +632,73 @@ func (s *Store) stage(g *commitGroup, items []*item) error {
 			}
 		}
 		k := observationID{r.SeriesID, r.Time}
-		body, found := g.staged[k]
-		if !found && summary != nil && r.Time <= summary.maxTime {
+		var prior Record
+		staged, found := g.staged[k]
+		if found {
+			prior = g.fresh[staged]
+		} else if summary != nil && r.Time <= summary.maxTime {
 			// Only this loop edits the series index, including eviction after
 			// disk publication. A pending flush remains visible in the Head.
-			var lsn uint64
-			_ = s.visitHeadRows(r.Series, r.Time, r.Time, s.last, func(_ int64, n uint64) error { lsn = n; return nil })
-			if lsn == 0 {
-				matches, err := s.log.sealedRange(context.Background(), r.Series, r.Time, r.Time, s.last)
-				if err != nil {
-					return err
+			w := s.history.keys[k]
+			if w != nil {
+				if i.compared {
+					found = true
+				} else if !w.known || w.lsn != 0 {
+					s.history.wait(k, i, s.last, w.lsn)
+					continue
 				}
-				if len(matches) > 0 {
-					lsn = matches[0]
+			} else {
+				var lsn uint64
+				_ = s.visitHeadRows(r.Series, r.Time, r.Time, s.last, func(_ int64, n uint64) error { lsn = n; return nil })
+				if lsn != 0 {
+					prior, found = s.resident[lsn]
 				}
-			}
-			if lsn != 0 {
-				old, err := s.log.readRecord(lsn)
-				if err != nil {
-					return err
+				if !found {
+					s.history.wait(k, i, s.last, lsn)
+					continue
 				}
-				body, found = old.Body, true
 			}
 		}
+		selected = append(selected, i)
 		if found {
 			// A default CRS may have changed since the original observation.
-			if !bytes.Equal(body, r.Body) {
+			if i.compared && !i.equal || !i.compared && !recordsEqual(prior, r) {
 				i.err = fmt.Errorf("%w: series %s, time %d", ErrConflict, r.Series, r.Time)
 			}
 			continue
 		}
 		i.fresh = true
-		g.staged[k] = r.Body
+		g.staged[k] = len(g.fresh)
 		g.bytes += walRecordSize(r, r.SeriesID == s.last+uint64(len(g.fresh))+1)
 		g.fresh = append(g.fresh, r)
 	}
-	return nil
+	clear(g.items[len(selected):])
+	g.items = selected
 }
 
 func (s *Store) publishGroup(g *commitGroup) {
 	items, fresh := g.items, g.fresh
 	// Tiny budgets may only fit the streamed locator, not a Head header.
 	direct := headGrowth(0) > s.opts.HeadBytes-s.workBytes
+	var deadline time.Time
 	for len(fresh) > 0 {
-		fit := 1
-		if !direct {
-			fit = s.fittingRows(fresh)
-		}
+		singleDirect := direct || headGrowth(0)+residentCharge(fresh[0]) > s.opts.HeadBytes-s.workBytes
+		fit := s.admissibleRows(fresh, singleDirect)
 		if fit < len(fresh) {
 			s.pressure = true
 		}
 		if fit == 0 {
-			s.complete(items, ErrBusy)
-			return
+			if deadline.IsZero() {
+				deadline = time.Now().Add(time.Second)
+			}
+			var err error
+			fit, err = s.waitForHead(fresh, singleDirect, deadline)
+			if err != nil {
+				s.complete(items, err)
+				return
+			}
 		}
-		if err := s.publish(fresh[:fit], direct); err != nil {
+		if err := s.publish(fresh[:fit], singleDirect); err != nil {
 			s.fail(err)
 			s.complete(items, err)
 			return
@@ -583,10 +724,53 @@ func (s *Store) publishGroup(g *commitGroup) {
 	s.complete(items, nil)
 }
 
+const directBytes = 40 // One disk chunk and its LSN slot, against the queue-owned row.
+
+func (s *Store) admissibleRows(rows []Record, direct bool) int {
+	if !direct {
+		return s.fittingRows(rows)
+	}
+	if s.opts.HeadBytes-s.workBytes-s.activeBytes-s.frozenBytes-s.hotBytes-int(s.retiredBytes.Load()) >= directBytes {
+		return 1
+	}
+	return 0
+}
+
+// Already admitted input owns its queue bytes. Let a pending checkpoint
+// release Head space before making the client retry the entire HTTP request.
+func (s *Store) waitForHead(rows []Record, direct bool, deadline time.Time) (int, error) {
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for {
+		if s.maintenanceFailed {
+			s.mu.Lock()
+			err := s.failure
+			s.mu.Unlock()
+			return 0, err
+		}
+		s.pressure = true
+		s.startWork()
+		select {
+		case result := <-s.maintenance:
+			s.finishWork(result)
+		case <-s.wake:
+		case <-timer.C:
+			return 0, ErrBusy
+		}
+		if !s.maintenanceFailed {
+			if fit := s.admissibleRows(rows, direct); fit > 0 {
+				return fit, nil
+			}
+		}
+	}
+}
+
 func (s *Store) publish(fresh []Record, direct bool) error {
 	first := s.last + 1
-	if err := s.log.appendGroup(first, fresh); err != nil {
-		return err
+	if s.opts.Durability == "wal" {
+		if err := s.log.appendGroup(first, fresh); err != nil {
+			return err
+		}
 	}
 	if direct {
 		w := geoWindow(fresh[0].Time)
@@ -595,11 +779,12 @@ func (s *Store) publish(fresh []Record, direct bool) error {
 			current = max(current, s.window)
 		}
 		// The small direct path holds one diskChunk and one uint64 slot.
-		const directBytes = 40
-		s.frozenBytes, s.directPending = directBytes, 1
+		s.frozenBytes += directBytes
+		s.directPending = 1
 		s.reportHead()
-		err := s.storage.flushChunks([]diskChunk{{Window: w, LSNs: []uint64{first}}}, current)
-		s.frozenBytes, s.directPending = 0, 0
+		err := s.storage.flushResident([]residentRow{{first, fresh[0]}}, current)
+		s.frozenBytes -= directBytes
+		s.directPending = 0
 		s.reportHead()
 		if err != nil {
 			return err
@@ -611,7 +796,8 @@ func (s *Store) publish(fresh []Record, direct bool) error {
 	s.indexMu.Lock()
 	for n, r := range fresh {
 		lsn := first + uint64(n)
-		ss := s.updateSummary(r)
+		ss := s.updateSummary(lsn, r)
+		s.noteHistoricalCommit(r, lsn)
 		w := geoWindow(r.Time)
 		s.advanceWindow(w)
 		if direct {
@@ -620,7 +806,9 @@ func (s *Store) publish(fresh []Record, direct bool) error {
 				s.compact = true
 			}
 		} else {
-			s.addHead(ss, headKey{r.Time, lsn}, w, recordPayloadSize(r))
+			r.Series = ss.name
+			s.resident[lsn] = r
+			s.addHead(ss, headKey{r.Time, lsn}, w, recordPayloadSize(r), residentCharge(r))
 		}
 		s.last = lsn
 	}
@@ -641,12 +829,16 @@ func (s *Store) observeConfirmed(group []*item) {
 		i.geometry.visibility.Observe(now.Sub(i.batch.queued).Seconds())
 		if i.fresh {
 			i.geometry.newObservations.Inc()
-			if len(i.scanBody) > 0 {
+			if n, scan := i.record.nativeMemberCount(); scan {
+				s.metrics.newMembers.Add(float64(n))
+			} else if len(i.scanBody) > 0 {
 				s.metrics.newMembers.Add(countInputMembers(i.scanBody))
 			}
 		} else {
 			i.geometry.duplicates.Inc()
-			if len(i.scanBody) > 0 {
+			if n, scan := i.record.nativeMemberCount(); scan {
+				s.metrics.duplicateMembers.Add(float64(n))
+			} else if len(i.scanBody) > 0 {
 				s.metrics.duplicateMembers.Add(countInputMembers(i.scanBody))
 			}
 		}
@@ -741,7 +933,16 @@ func (v View) Range(ctx context.Context, series string, mint, maxt int64) ([]Rec
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		r, err := s.log.readRecord(n)
+		r, release, ok := s.pinResident(n)
+		var err error
+		if ok {
+			r.Body, err = recordBody(r)
+			r.Body = bytes.Clone(r.Body)
+			r.native = nil
+			release()
+		} else {
+			r, err = s.log.readRecord(n)
+		}
 		if err != nil {
 			return nil, err
 		}

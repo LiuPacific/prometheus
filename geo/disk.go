@@ -37,6 +37,7 @@ const frameHeader = 28
 type walSegment struct {
 	first     uint64
 	bytes     int64
+	torn      bool // Incomplete source tail, retained until the new root is durable.
 	offsets   []int64
 	locations *os.File // Disposable on-disk offset index for GMF3.
 	count     uint64
@@ -192,6 +193,9 @@ func openDiskFormat(dir string, recoverRecord func(uint64, Record) error, chunks
 			sealed = chunks.catalog.Prefix
 		}
 		d.last = sealed
+		if chunks.nativeFormat && !chunks.catalog.WALActive {
+			d.last = max(d.last, chunks.maxPersisted)
+		}
 	}
 	for i, e := range entries {
 		first, err := strconv.ParseUint(e.Name(), 10, 64)
@@ -199,9 +203,22 @@ func openDiskFormat(dir string, recoverRecord func(uint64, Record) error, chunks
 			return nil, fmt.Errorf("invalid WAL segment %q", e.Name())
 		}
 		path := filepath.Join(dir, "wal", e.Name())
+		if chunks != nil && chunks.nativeFormat && !chunks.catalog.WALActive && first > sealed {
+			// A switch can leave its next empty segment, or the retired
+			// writer's final, incomplete frame. No complete record is legal.
+			if first != d.last+1 || i+1 != len(entries) {
+				return nil, errors.New("unexpected WAL in memory-mode GeoStore")
+			}
+			if err = d.recoverSegment(path, first, true, true, func(uint64, Record) error {
+				return errors.New("unexpected WAL in memory-mode GeoStore")
+			}); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if first <= sealed {
 			if chunks != nil {
-				if i+1 == len(entries) {
+				if i+1 == len(entries) && !chunks.nativeFormat {
 					return nil, errors.New("missing active WAL after recovered prefix")
 				}
 				if err := chunks.verifyCoveredSegment(path, first, sealed); err != nil {
@@ -219,13 +236,37 @@ func openDiskFormat(dir string, recoverRecord func(uint64, Record) error, chunks
 			return nil, fmt.Errorf("WAL gap before %s, want LSN %d", path, d.last+1)
 		}
 		active := i == len(entries)-1
+		allowTorn := active
+		if !active && chunks != nil && chunks.durability != "" && i+2 == len(entries) {
+			// An interrupted migration may already have created the next
+			// empty segment. Its name must still match the boundary below.
+			st, err := entries[i+1].Info()
+			if err != nil {
+				return nil, err
+			}
+			allowTorn = st.Size() == 0
+		}
 		recoverOne := recoverRecord
 		if chunks != nil {
 			recoverOne = func(n uint64, r Record) error { return chunks.recoverWAL(n, r, recoverRecord) }
 		}
-		if err := d.recoverSegment(path, first, active, recoverOne); err != nil {
+		if err := d.recoverSegment(path, first, active, allowTorn, recoverOne); err != nil {
 			return nil, err
 		}
+	}
+	if chunks != nil && (chunks.durability != "" || chunks.nativeFormat) {
+		// A fresh memory-mode store has neither a recovery log nor an empty
+		// active segment. Older roots still require their first definitions.
+		if !chunks.nativeFormat && definitions != len(d.seriesNames) {
+			return nil, errors.New("missing first observation for recovered Geo series ID")
+		}
+		if chunks.nativeFormat && chunks.catalog.WALActive && d.active == nil {
+			return nil, errors.New("missing active Geo WAL segment")
+		}
+		if err := chunks.finishNativeOpen(); err != nil {
+			return nil, err
+		}
+		return d, nil
 	}
 	if d.active == nil {
 		if err := d.newSegment(d.last + 1); err != nil {
@@ -323,7 +364,7 @@ func (d *disk) newSegment(first uint64) error {
 	return nil
 }
 
-func (d *disk) recoverSegment(path string, first uint64, active bool, recoverRecord func(uint64, Record) error) error {
+func (d *disk) recoverSegment(path string, first uint64, active, allowTorn bool, recoverRecord func(uint64, Record) error) error {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return err
@@ -380,7 +421,11 @@ func (d *disk) recoverSegment(path string, first uint64, active bool, recoverRec
 			}
 		}
 		if err != nil {
-			if active && errors.Is(err, io.ErrUnexpectedEOF) {
+			if allowTorn && errors.Is(err, io.ErrUnexpectedEOF) {
+				if d.v3 != nil && (d.v3.nativeFormat || d.v3.durability != "") {
+					segment.torn = true
+					break
+				}
 				if view != nil {
 					if err := view.Close(); err != nil {
 						return err
@@ -641,9 +686,13 @@ func (d *disk) appendFrames(first uint64, records []Record) error {
 		version = "GWL3"
 	}
 	// Encode several frames directly into one buffer.
+	scratchLimit := 256 << 10
+	if d.v3 != nil {
+		scratchLimit = d.v3.workBytes / 16
+	}
 	out := bufio.NewWriterSize(d.active, min(32768, max(256, len(records)*128)))
 	for i, r := range records {
-		n, err := writeWALFrame(out, first+uint64(i), r, version)
+		n, err := writeWALFrame(out, first+uint64(i), r, version, scratchLimit)
 		if err != nil {
 			return err
 		}

@@ -6,7 +6,6 @@ package geo
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/golang/snappy"
 	"github.com/prometheus/common/model"
@@ -46,6 +46,8 @@ type MetricSchema struct {
 
 // ReceiverOptions limits the receiver's wire buffers and decoded message sizes.
 type ReceiverOptions struct {
+	layouts             map[string]*nativeLayout
+	wireCache           *seriesWireCache
 	MaxCompressedBytes  int                     `yaml:"max_compressed_bytes,omitempty"`
 	MaxDecodedBytes     int                     `yaml:"max_decoded_bytes,omitempty"`
 	MaxObservationBytes int                     `yaml:"max_observation_bytes,omitempty"`
@@ -110,10 +112,12 @@ type Receiver struct {
 	store   interface {
 		Write(context.Context, []Record) error
 	}
-	mu       sync.Mutex
-	opts     *ReceiverOptions
-	inflight int
-	bytes    int
+	mu                    sync.Mutex
+	opts                  *ReceiverOptions
+	inflight              int
+	bytes                 int
+	waiters, waitingBytes int
+	slotAvailable         chan struct{}
 }
 
 // NewReceiver constructs a receiver backed by the local store.
@@ -131,6 +135,8 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 	if err := opts.Validate(); err != nil {
 		return err
 	}
+	opts.wireCache = new(seriesWireCache)
+	opts.layouts = make(map[string]*nativeLayout, len(opts.Metrics))
 	opts.Metrics = maps.Clone(opts.Metrics)
 	for name, schema := range opts.Metrics {
 		if schema.MaxAge != nil {
@@ -140,10 +146,14 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 		schema.IdentityLabels = slices.Clone(schema.IdentityLabels)
 		schema.PointAttributes = maps.Clone(schema.PointAttributes)
 		schema.ObservationAttributes = maps.Clone(schema.ObservationAttributes)
+		layout := &nativeLayout{observation: internFields(schema.ObservationAttributes), point: internFields(schema.PointAttributes)}
+		layout.observation["crs"] = "crs"
+		opts.layouts[name] = layout
 		opts.Metrics[name] = schema
 	}
 	r.mu.Lock()
 	r.opts = &opts
+	r.wakeAdmissions()
 	r.mu.Unlock()
 	return nil
 }
@@ -155,23 +165,69 @@ func (r *Receiver) QuerySchemas() map[string]MetricSchema {
 	return r.opts.Metrics
 }
 
-func (r *Receiver) acquire(length int64) (*ReceiverOptions, int, error) {
+const decodeWait = 25 * time.Millisecond
+
+// Callers hold mu. Only requests already waiting need a wake-up channel.
+func (r *Receiver) wakeAdmissions() {
+	if r.slotAvailable != nil {
+		close(r.slotAvailable)
+		r.slotAvailable = nil
+	}
+}
+
+func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions, int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	opts := r.opts
-	if length > int64(opts.MaxCompressedBytes) {
-		return nil, 0, ErrTooLarge
+	var timer *time.Timer
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		opts := r.opts
+		if length > int64(opts.MaxCompressedBytes) {
+			return nil, 0, ErrTooLarge
+		}
+		reserved := opts.MaxCompressedBytes
+		if length >= 0 {
+			reserved = int(length)
+		}
+		if reserved > opts.DecodeBudgetBytes {
+			return nil, 0, ErrBusy
+		}
+		if r.inflight < opts.DecodeConcurrency && reserved <= opts.DecodeBudgetBytes-r.bytes {
+			r.inflight++
+			r.bytes += reserved
+			return opts, reserved, nil
+		}
+		if timer == nil {
+			// Pending clients hold sockets and unconsumed request bodies. Bound
+			// both their number and total advertised bytes during a short burst.
+			if r.waiters >= 4*opts.DecodeConcurrency || reserved > opts.DecodeBudgetBytes-r.waitingBytes {
+				return nil, 0, ErrBusy
+			}
+			r.waiters++
+			r.waitingBytes += reserved
+			timer = time.NewTimer(decodeWait)
+			defer func() { timer.Stop(); r.waiters--; r.waitingBytes -= reserved }()
+		}
+		if r.slotAvailable == nil {
+			r.slotAvailable = make(chan struct{})
+		}
+		wake := r.slotAvailable
+		r.mu.Unlock()
+		var err error
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-timer.C:
+			err = ErrBusy
+		}
+		r.mu.Lock()
+		if err != nil {
+			return nil, 0, err
+		}
 	}
-	reserved := opts.MaxCompressedBytes
-	if length >= 0 {
-		reserved = int(length)
-	}
-	if r.inflight >= opts.DecodeConcurrency || reserved > opts.DecodeBudgetBytes-r.bytes {
-		return nil, 0, ErrBusy
-	}
-	r.inflight++
-	r.bytes += reserved
-	return opts, reserved, nil
 }
 
 // ServeHTTP verifies the complete request before handing observations to the store.
@@ -187,17 +243,24 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.reject(w, "media_type", "expected Snappy block-compressed "+messageName, http.StatusUnsupportedMediaType)
 		return
 	}
-	opts, reserved, err := r.acquire(req.ContentLength)
+	opts, reserved, err := r.acquire(req.Context(), req.ContentLength)
 	if err != nil {
 		r.writeError(w, err, "decode_busy")
 		return
 	}
-	defer func() {
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
 		r.mu.Lock()
 		r.bytes -= reserved
 		r.inflight--
+		r.wakeAdmissions()
 		r.mu.Unlock()
-	}()
+	}
+	defer release()
 
 	// For a known Content-Length, bound the read by the reservation as well.
 	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, int64(reserved)))
@@ -241,16 +304,46 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.reject(w, "bad_data", "invalid Snappy block", http.StatusBadRequest)
 		return
 	}
-	records, err := decodeRecords(decoded, opts)
+	credit := 0
+	charge := func(n int) error {
+		if err := req.Context().Err(); err != nil {
+			return err
+		}
+		if n <= credit {
+			credit -= n
+			return nil
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		remaining := r.opts.DecodeBudgetBytes - r.bytes
+		need := n - credit
+		if need > remaining {
+			return ErrBusy
+		}
+		add := min(remaining, max(need, 32<<10))
+		r.bytes += add
+		reserved += add
+		credit += add - n
+		return nil
+	}
+	records, err := decodeNativeRecords(decoded, opts, charge)
 	if err != nil {
-		if errors.Is(err, ErrTooLarge) || errors.Is(err, ErrConflict) {
+		if errors.Is(err, ErrBusy) || errors.Is(err, ErrTooLarge) || errors.Is(err, ErrConflict) || req.Context().Err() != nil {
 			r.writeError(w, err, "decode_busy")
 		} else {
 			r.reject(w, "bad_data", err.Error(), http.StatusBadRequest)
 		}
 		return
 	}
-	if err := r.store.Write(req.Context(), records); err != nil {
+	if store, ok := r.store.(*Store); ok {
+		err = store.writePrepared(req.Context(), records, release)
+	} else {
+		for i := range records {
+			records[i].Body, _ = recordBody(records[i])
+		}
+		err = r.store.Write(req.Context(), records)
+	}
+	if err != nil {
 		r.writeError(w, err, "store_busy")
 		return
 	}
@@ -289,6 +382,9 @@ func visitMessages(data []byte, field protowire.Number, visit func([]byte) error
 		if n < 0 {
 			return protowire.ParseError(n)
 		}
+		if num > protowire.MaxValidNumber {
+			return errors.New("invalid protobuf field number")
+		}
 		data = data[n:]
 		if num == field && typ == protowire.BytesType {
 			value, consumed := protowire.ConsumeBytes(data)
@@ -308,78 +404,6 @@ func visitMessages(data []byte, field protowire.Number, visit func([]byte) error
 		}
 	}
 	return nil
-}
-
-func decodeRecords(data []byte, opts *ReceiverOptions) ([]Record, error) {
-	var records []Record
-	type observationKey struct {
-		series string
-		time   int64
-	}
-	seen := make(map[observationKey][]byte)
-	err := visitMessages(data, 6, func(rawSeries []byte) error {
-		// Check wire lengths and counts before expanding repeated fields into Go objects.
-		count := 0
-		err := visitMessages(rawSeries, 2, func(rawObs []byte) error {
-			count++
-			if count > opts.MaxObservations-len(records) || len(rawObs) > opts.MaxObservationBytes {
-				return ErrTooLarge
-			}
-			members := 0
-			return visitMessages(rawObs, 4, func(rawScan []byte) error {
-				return visitMessages(rawScan, 1, func([]byte) error {
-					members++
-					if members > opts.MaxMembers {
-						return ErrTooLarge
-					}
-					return nil
-				})
-			})
-		})
-		if err != nil {
-			return err
-		}
-		if count == 0 {
-			return errors.New("geo series has no observations")
-		}
-		var series writepb.Series
-		if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(rawSeries, &series); err != nil {
-			return fmt.Errorf("invalid Geo series: %w", err)
-		}
-		metric := series.Labels[model.MetricNameLabel]
-		schema, ok := opts.Metrics[metric]
-		if !ok {
-			return fmt.Errorf("undeclared Geo metric %q", metric)
-		}
-		for name := range series.Labels {
-			if !model.UTF8Validation.IsValidLabelName(name) {
-				return errors.New("invalid Geo label name")
-			}
-		}
-		// encoding/json sorts the map's string keys.
-		labels, err := json.Marshal(series.Labels)
-		if err != nil {
-			return err
-		}
-		key := string(labels)
-		for i, obs := range series.Observations {
-			record, err := observationRecord(key, schema, obs)
-			if err != nil {
-				return fmt.Errorf("metric %q, observation %d: %w", metric, i, err)
-			}
-			id := observationKey{series: key, time: record.Time}
-			if prior, exists := seen[id]; exists && !bytes.Equal(prior, record.Body) {
-				return fmt.Errorf("%w: series %s, time %d", ErrConflict, key, record.Time)
-			}
-			seen[id] = record.Body
-			records = append(records, record)
-		}
-		return nil
-	})
-	if err == nil && len(records) == 0 {
-		err = errors.New("empty Geo write request")
-	}
-	return records, err
 }
 
 func observationRecord(series string, schema MetricSchema, obs *writepb.Observation) (Record, error) {

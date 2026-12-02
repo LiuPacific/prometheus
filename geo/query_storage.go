@@ -104,6 +104,12 @@ func (q *Query) latest(ctx context.Context, series string, maxt int64) (blockKey
 		}
 		return spend(&q.left.MaxObservations, 1, "observation candidates")
 	}
+	if k, ok := q.view.s.latestCandidate(series, maxt, q.view.lsn); ok {
+		if err := inspect(); err != nil {
+			return blockKey{}, false, err
+		}
+		return k, true, nil
+	}
 	err := q.view.visitHead(ctx, series, math.MinInt64, math.MaxInt64, func(ts int64, n uint64) error {
 		if err := inspect(); err != nil {
 			return err
@@ -131,6 +137,10 @@ func (q *Query) latest(ctx context.Context, series string, maxt int64) (blockKey
 // The first durable LSN of a series remains its identity across all windows.
 // The summary table covers every visible series, including fully archived ones.
 func (v View) visitSeries(ctx context.Context, visit func(string) error) error {
+	return v.visitSeriesSummaries(ctx, func(name string, _ *seriesSummary) error { return visit(name) })
+}
+
+func (v View) visitSeriesSummaries(ctx context.Context, visit func(string, *seriesSummary) error) error {
 	s := v.s
 	s.indexMu.RLock()
 	defer s.indexMu.RUnlock()
@@ -139,7 +149,7 @@ func (v View) visitSeries(ctx context.Context, visit func(string) error) error {
 			return err
 		}
 		if summary.id <= v.lsn {
-			if err := visit(name); err != nil {
+			if err := visit(name, summary); err != nil {
 				return err
 			}
 		}

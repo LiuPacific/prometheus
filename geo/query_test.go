@@ -337,7 +337,9 @@ func TestLatestScanWorkAndSharedGeometryLifetime(t *testing.T) {
 	limits.MaxObservations = 3
 	schemas := map[string]MetricSchema{"car": schema}
 	q := NewQuery(s.Snapshot(), schemas, limits)
-	_, err = q.ReadFiltered(t.Context(), metricMatchers("car"), 100, nil, nil)
+	// Historical reads must search the visible candidates. The current maximum
+	// uses the per-series latest pointer and needs only one inspection.
+	_, err = q.ReadFiltered(t.Context(), metricMatchers("car"), 2, nil, nil)
 	require.ErrorIs(t, err, ErrQueryLimit)
 	require.Equal(t, limits.MaxBytes, q.memoryLeft)
 	require.Zero(t, q.readBuffers)

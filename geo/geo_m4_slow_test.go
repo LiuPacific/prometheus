@@ -33,7 +33,7 @@ func TestReceiverSlowWALBackpressure(t *testing.T) {
 		msg := &writepb.Request{Series: []*writepb.Series{{Labels: fixture.Series[0].Labels, Observations: []*writepb.Observation{o}}}}
 		raw, err := proto.Marshal(msg)
 		require.NoError(t, err)
-		batch, err := decodeRecords(raw, &receiverOpts)
+		batch, err := decodeNativeRecords(raw, &receiverOpts, nil)
 		require.NoError(t, err)
 		rows = append(rows, batch...)
 		requests = append(requests, snappy.Encode(nil, raw))

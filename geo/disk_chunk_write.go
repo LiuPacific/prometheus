@@ -21,10 +21,10 @@ import (
 	"github.com/prometheus/prometheus/tsdb/fileutil"
 )
 
-// The published chunk representation retains complete, byte-exact GWL2 frames.
-// Writers only hold sort keys and file-backed frame slices while building.
+// Each part has a single writer for its LSN and time indexes.
 type chunkWriter struct {
 	dir                     string
+	native                  *nativePartWriter
 	files                   [4]*os.File
 	out                     [4]*bufio.Writer
 	count, min, max, offset uint64
@@ -32,6 +32,7 @@ type chunkWriter struct {
 	dictPos                 uint64
 	previous                chunkKey
 	keyCount                uint64
+	indexRow                [keyRowSize]byte
 }
 
 func (c *chunkDisk) newWriter() (*chunkWriter, error) {
@@ -53,6 +54,15 @@ func (c *chunkDisk) newWriter() (*chunkWriter, error) {
 }
 
 func (w *chunkWriter) abort() {
+	if w.native != nil && w.native.mappedKeys != nil {
+		w.native.mappedKeys.close()
+	}
+	if w.native != nil && w.native.points.file != nil {
+		w.native.points.file.Close()
+	}
+	if w.native != nil && w.native.segment != nil {
+		w.native.segment.Close()
+	}
 	for _, f := range w.files {
 		if f != nil {
 			f.Close()
@@ -84,10 +94,10 @@ func (w *chunkWriter) beginFrame(n, id uint64, size int) error {
 	w.maxID = max(w.maxID, id)
 	w.max = n
 	w.count++
-	var b [16]byte
-	little.PutUint64(b[:], n)
+	b := w.indexRow[:16]
+	little.PutUint64(b, n)
 	little.PutUint64(b[8:], w.offset)
-	if _, err := w.out[1].Write(b[:]); err != nil {
+	if _, err := w.out[1].Write(b); err != nil {
 		return err
 	}
 	w.offset += uint64(size)
@@ -100,17 +110,21 @@ func (w *chunkWriter) key(k chunkKey) error {
 	}
 	if w.keyCount == 0 || !bytes.Equal(k.series, w.previous.series) {
 		w.dictPos += uint64(len(w.previous.series))
+		if w.native != nil && w.native.labelBudget >= len(k.series)+64 {
+			w.native.labelBudget -= len(k.series) + 64
+			w.native.labels[string(k.series)] = w.dictPos
+		}
 		if _, err := w.out[3].Write(k.series); err != nil {
 			return err
 		}
 	}
-	var b [keyRowSize]byte
-	little.PutUint64(b[:], w.dictPos)
+	b := w.indexRow[:]
+	little.PutUint64(b, w.dictPos)
 	little.PutUint64(b[8:], uint64(len(k.series)))
 	little.PutUint64(b[16:], uint64(k.time))
 	little.PutUint64(b[24:], k.lsn)
 	little.PutUint32(b[32:], crc32.Update(crc32.Checksum(b[:32], checksums), checksums, k.series))
-	if _, err := w.out[2].Write(b[:]); err != nil {
+	if _, err := w.out[2].Write(b); err != nil {
 		return err
 	}
 	w.previous = k
@@ -119,8 +133,19 @@ func (w *chunkWriter) key(k chunkKey) error {
 }
 
 func (c *chunkDisk) finishPart(w *chunkWriter, win int64, kind string, check func(*mappedChunk) error) (chunkPart, error) {
+	if w.native != nil {
+		if err := w.native.points.finish(); err != nil {
+			return chunkPart{}, err
+		}
+	}
 	if w.keyCount != w.count || w.count == 0 {
 		return chunkPart{}, errors.New("incomplete Geo output")
+	}
+	if w.native != nil && w.native.segment != nil {
+		if err := errors.Join(w.native.buffer.Flush(), w.native.segment.Sync(), w.native.segment.Close()); err != nil {
+			return chunkPart{}, err
+		}
+		w.native.segment = nil
 	}
 	for i, f := range w.files {
 		if err := errors.Join(w.out[i].Flush(), f.Sync(), f.Close()); err != nil {
@@ -134,7 +159,7 @@ func (c *chunkDisk) finishPart(w *chunkWriter, win int64, kind string, check fun
 	if err != nil {
 		return p, err
 	}
-	err = v.check(nil)
+	err = v.check(nil, nil)
 	if err == nil {
 		err = check(v)
 	}
@@ -226,7 +251,7 @@ func (c *chunkDisk) writeBlockFrame(w *chunkWriter, n uint64, f []byte) error {
 		if err = w.beginFrame(n, r.SeriesID, walRecordSize(r, true)); err != nil {
 			return err
 		}
-		_, err = writeWALFrame(w.out[0], n, r, "GWL2")
+		_, err = writeWALFrame(w.out[0], n, r, "GWL2", c.workBytes/16)
 		return err
 	}
 	return w.frame(n, f)
@@ -590,6 +615,9 @@ func (c *chunkDisk) compactWindow(current int64) (bool, error) {
 		return false, err
 	}
 	defer w.abort()
+	if c.nativeFormat {
+		return c.compactNative(w, vs, names, window)
+	}
 	if err = mergeChunkRows(vs, false, func(r mergeRow) error {
 		f, err := r.v.frame(r.i)
 		if err != nil {
@@ -805,6 +833,16 @@ func (c *chunkDisk) checkChunkDefinitions(v *mappedChunk, first, last uint64) er
 		name := c.seriesNames[n]
 		c.mu.RUnlock()
 		if name == "" {
+			continue
+		}
+		if bytes.HasPrefix(v.data.Bytes(), []byte(nativeRowMagic)) {
+			r, err := v.nativeRow(i, true)
+			if err != nil {
+				return err
+			}
+			if r.id != n || string(r.series) != name {
+				return fmt.Errorf("uncovered Geo series ID %d at WAL reclamation", n)
+			}
 			continue
 		}
 		f, err := v.frame(i)

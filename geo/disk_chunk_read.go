@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -33,6 +34,14 @@ func (c *chunkDisk) verifyCoveredSegment(path string, first, end uint64) error {
 	}
 	for n := first; len(data) > 0; n++ {
 		if n > end {
+			if c.nativeFormat && n == c.catalog.WALBase+1 && n == end+1 {
+				// The new root is durable, but the old active segment was
+				// not yet unlinked. Only its incomplete, unconfirmed tail
+				// may follow the records verified above.
+				if _, err := walFrame(data, n, c.compactWAL); errors.Is(err, io.ErrUnexpectedEOF) {
+					return nil
+				}
+			}
 			return errors.New("WAL segment straddles checkpoint")
 		}
 		frame, err := walFrame(data, n, c.compactWAL)
@@ -112,7 +121,7 @@ func (c *chunkDisk) readQueryRecord(ctx context.Context, n uint64, q *Query) (Re
 	// already removed the segment, the next pinned catalog contains its records.
 	c.mu.RLock()
 	i := sort.Search(len(c.segments), func(i int) bool { return c.segments[i].first > n }) - 1
-	if i >= 0 && n-c.segments[i].first < c.segments[i].count {
+	if (q == nil || !c.nativeFormat) && i >= 0 && n-c.segments[i].first < c.segments[i].count {
 		s := c.segments[i]
 		off, err := s.offset(n)
 		if err != nil {
@@ -173,6 +182,48 @@ func (c *chunkDisk) readQueryRecord(ctx context.Context, n uint64, q *Query) (Re
 		if i < 0 {
 			v.close()
 			continue
+		}
+		raw, err := v.rawRow(i)
+		if err != nil {
+			v.close()
+			return Record{}, 0, err
+		}
+		if q != nil && bytes.HasPrefix(raw, []byte(nativeRowMagic)) {
+			defer v.close()
+			row, err := v.nativeRow(i, true)
+			if err != nil {
+				return Record{}, 0, err
+			}
+			size := uint64(len(raw)) + uint64(len(row.series))
+			if row.kind == scanBody {
+				extent := little.Uint64(row.payload[16:])
+				if extent > math.MaxInt64-size {
+					return Record{}, 0, errNativePart
+				}
+				size += extent
+			}
+			if err = spend(&q.left.MaxBytes, size, "bytes"); err != nil {
+				return Record{}, 0, err
+			}
+			if err = q.reserveRead(size); err != nil {
+				return Record{}, 0, err
+			}
+			data, err := v.geometryBytes(row)
+			if err != nil {
+				return Record{}, 0, err
+			}
+			r := Record{SeriesID: row.id, Time: row.time, Series: string(row.series), CRS: string(row.crs)}
+			if row.kind == opaqueBody {
+				r.Body = bytes.Clone(data)
+				n, err := q.wireMemberCount(ctx, data)
+				return r, n, err
+			}
+			r.native, err = v.decodePartGeometry(row, data, q)
+			if err != nil {
+				return Record{}, 0, err
+			}
+			n, _ := r.nativeMemberCount()
+			return r, n, nil
 		}
 		f, err := v.frame(i)
 		if err != nil {

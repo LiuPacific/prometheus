@@ -33,6 +33,8 @@ const (
 )
 
 type chunkCatalog struct {
+	WALBase     uint64 `json:"wal_base,omitempty"`
+	WALActive   bool   `json:"wal_active,omitempty"`
 	Width       int64  `json:"width"`
 	Prefix      uint64 `json:"prefix"`
 	Generation  uint64 `json:"generation"`
@@ -272,7 +274,7 @@ func (c *chunkDisk) loadCatalog(root string) error {
 				return err
 			}
 		}
-	case "GMF3", "GMF4":
+	case "GMF3", "GMF4", "GMF5":
 		const maxCatalogBytes = 1024
 		b, err := io.ReadAll(io.LimitReader(f, maxCatalogBytes-int64(len(sig))+1))
 		if err != nil {
@@ -302,7 +304,8 @@ func (c *chunkDisk) loadCatalog(root string) error {
 	default:
 		return fmt.Errorf("unsupported GeoStore manifest signature %q", sig)
 	}
-	c.compactWAL = string(sig[:]) == "GMF4"
+	c.nativeFormat = string(sig[:]) == "GMF5"
+	c.compactWAL = c.nativeFormat || string(sig[:]) == "GMF4"
 	c.catalog = m
 	c.reaped = m.Generation
 	return nil
@@ -363,7 +366,11 @@ func (c *chunkDisk) writeCatalog(m chunkCatalog) error {
 	if err != nil {
 		return err
 	}
-	raw := append([]byte("GMF4"), b...)
+	signature := "GMF4"
+	if c.nativeFormat {
+		signature = "GMF5"
+	}
+	raw := append([]byte(signature), b...)
 	raw = little.AppendUint32(raw, crc32.Checksum(raw, checksums))
 	f, err := os.CreateTemp(c.dir, ".manifest-")
 	if err != nil {

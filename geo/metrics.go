@@ -17,23 +17,27 @@ type geometryMetrics struct {
 }
 
 type storeMetrics struct {
-	registry                                               *prometheus.Registry
-	point, scan                                            geometryMetrics
-	newMembers, duplicateMembers                           prometheus.Counter
-	work, highWater, summaryBytes, pending, windowsPending prometheus.Gauge
-	flushed, compacted                                     prometheus.Counter
-	active, frozen, walBytes, recovery                     prometheus.Gauge
-	walSync, groupBytes, groupObservations, checkpoint     prometheus.Histogram
-	rejected                                               *prometheus.CounterVec
-	queries                                                *prometheus.HistogramVec
-	queryObservations, queryMembers                        *prometheus.CounterVec
+	hot                                                           prometheus.Gauge
+	registry                                                      *prometheus.Registry
+	point, scan                                                   geometryMetrics
+	newMembers, duplicateMembers                                  prometheus.Counter
+	work, highWater, summaryBytes, pending, windowsPending        prometheus.Gauge
+	flushed, compacted                                            prometheus.Counter
+	active, frozen, walBytes, recovery                            prometheus.Gauge
+	checkpointSpill                                               prometheus.Gauge
+	streamedRows, spilledPages                                    prometheus.Counter
+	historySpill, historyScratch, oldestUnflushed, unflushedBytes prometheus.Gauge
+	walSync, groupBytes, groupObservations, checkpoint            prometheus.Histogram
+	rejected                                                      *prometheus.CounterVec
+	queries                                                       *prometheus.HistogramVec
+	queryObservations, queryMembers                               *prometheus.CounterVec
 }
 
 func newStoreMetrics() *storeMetrics {
 	reg := prometheus.NewRegistry()
 	f := promauto.With(prometheus.WrapRegistererWithPrefix("prometheus_geo_", reg))
 	seconds := prometheus.ExponentialBuckets(0.0000625, 2, 19)
-	observations := f.NewCounterVec(prometheus.CounterOpts{Name: "write_observations_total", Help: "Durably published observations and confirmed identical observations, including individually committed items in partially acknowledged requests."}, []string{"geometry", "result"})
+	observations := f.NewCounterVec(prometheus.CounterOpts{Name: "write_observations_total", Help: "Published observations and confirmed identical observations, including individually committed items in partially acknowledged requests."}, []string{"geometry", "result"})
 	members := f.NewCounterVec(prometheus.CounterOpts{Name: "write_scan_members_total", Help: "Members of new or confirmed identical MultiPoint observations. Empty scans contribute zero."}, []string{"result"})
 	queue := f.NewGaugeVec(prometheus.GaugeOpts{Name: "write_queue_bytes", Help: "GeoStore admission bytes held by queued and in-flight observations."}, []string{"geometry"})
 	wait := f.NewHistogramVec(prometheus.HistogramOpts{Name: "write_queue_wait_seconds", Help: "Time from admission to group selection, per dequeued observation.", Buckets: seconds}, []string{"geometry"})
@@ -53,6 +57,7 @@ func newStoreMetrics() *storeMetrics {
 		rejected.WithLabelValues(reason)
 	}
 	return &storeMetrics{
+		hot:               head.WithLabelValues("cached"),
 		registry:          reg,
 		point:             geometry("point"),
 		scan:              geometry("multipoint"),
@@ -64,6 +69,13 @@ func newStoreMetrics() *storeMetrics {
 		highWater:         f.NewGauge(prometheus.GaugeOpts{Name: "head_high_water_bytes", Help: "Peak accounted Head bytes including background work reservations."}),
 		summaryBytes:      f.NewGauge(prometheus.GaugeOpts{Name: "series_summary_bytes", Help: "Estimated persistent series summary and label bytes, outside the Head."}),
 		pending:           f.NewGauge(prometheus.GaugeOpts{Name: "head_chunks_pending", Help: "Frozen per-series chunks waiting for or undergoing publication."}),
+		checkpointSpill:   f.NewGauge(prometheus.GaugeOpts{Name: "checkpoint_spill_bytes", Help: "Current file-backed scratch bytes for oversized native scan page encoding."}),
+		streamedRows:      f.NewCounter(prometheus.CounterOpts{Name: "checkpoint_streamed_row_bytes_total", Help: "Native row bytes emitted directly without a row-sized heap buffer."}),
+		spilledPages:      f.NewCounter(prometheus.CounterOpts{Name: "checkpoint_spill_bytes_total", Help: "File-backed raw and worst-case compressed bytes reserved for oversized native scan pages."}),
+		historySpill:      f.NewGauge(prometheus.GaugeOpts{Name: "history_scan_spill_bytes", Help: "File-backed decoded scan page bytes held by current cold comparisons."}),
+		historyScratch:    f.NewGauge(prometheus.GaugeOpts{Name: "history_scratch_active_bytes", Help: "Part of the Head work reservation held by active historical duplicate checks."}),
+		oldestUnflushed:   f.NewGauge(prometheus.GaugeOpts{Name: "oldest_unflushed_timestamp_seconds", Help: "Unix time of the oldest resident page awaiting durable publication, or zero when all pages are durable."}),
+		unflushedBytes:    f.NewGauge(prometheus.GaugeOpts{Name: "unflushed_bytes", Help: "Accounted Head bytes for observations awaiting durable part publication."}),
 		windowsPending:    f.NewGauge(prometheus.GaugeOpts{Name: "windows_pending", Help: "Published old windows awaiting compaction."}),
 		flushed:           f.NewCounter(prometheus.CounterOpts{Name: "head_chunks_flushed_total", Help: "Per-series chunks durably published."}),
 		compacted:         f.NewCounter(prometheus.CounterOpts{Name: "window_compactions_total", Help: "Completed old-window compaction publications."}),

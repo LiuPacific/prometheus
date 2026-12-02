@@ -13,6 +13,76 @@ const (
 	headChunkPayload = 16 << 10
 )
 
+// residentRow is an immutable observation with its assigned publication sequence.
+type residentRow struct {
+	lsn    uint64
+	record Record
+}
+
+// Account for the resident map entry and its allocator overhead. Labels are
+// interned at publication and accounted in the series dictionary.
+func residentCharge(r Record) int {
+	return int(unsafe.Sizeof(r)) + 40 + len(r.Body) + len(r.CRS) + r.nativeBytes()
+}
+
+func (s *Store) residentRecord(lsn uint64) (Record, bool) {
+	s.indexMu.RLock()
+	defer s.indexMu.RUnlock()
+	row, ok := s.resident[lsn]
+	return row, ok
+}
+
+type rowPin struct {
+	readers int
+	retired int
+}
+
+// A query may keep using an immutable row while its page moves to disk. Its
+// payload stays charged to the Head until the last local reader releases it.
+func (s *Store) pinResident(n uint64) (Record, func(), bool) {
+	s.indexMu.Lock()
+	r, ok := s.resident[n]
+	if !ok {
+		s.indexMu.Unlock()
+		return Record{}, nil, false
+	}
+	if ss := s.summaries[r.Series]; ss != nil && ss.latestLSN == n {
+		ss.lastRead = n
+	}
+	if s.pinned == nil {
+		s.pinned = make(map[uint64]*rowPin)
+	}
+	pin := s.pinned[n]
+	if pin == nil {
+		pin = &rowPin{}
+		s.pinned[n] = pin
+	}
+	pin.readers++
+	s.indexMu.Unlock()
+	return r, func() {
+		s.indexMu.Lock()
+		defer s.indexMu.Unlock()
+		pin.readers--
+		if pin.readers == 0 {
+			delete(s.pinned, n)
+			if pin.retired != 0 {
+				s.retiredBytes.Add(-int64(pin.retired))
+				s.signal()
+			}
+		}
+	}, true
+}
+
+func (s *Store) latestCandidate(series string, at int64, through uint64) (blockKey, bool) {
+	s.indexMu.RLock()
+	defer s.indexMu.RUnlock()
+	ss := s.summaries[series]
+	if ss == nil || ss.latestLSN > through || ss.maxTime > at {
+		return blockKey{}, false
+	}
+	return blockKey{time: ss.maxTime, lsn: ss.latestLSN}, true
+}
+
 type headKey struct {
 	time int64
 	lsn  uint64
@@ -26,15 +96,17 @@ type headPage struct {
 }
 
 type headChunk struct {
-	owner                  *seriesSummary
-	older, newer           *headChunk // Same series, including frozen chunks.
-	prev, next             *headChunk // Active LRU or ready queue.
-	bornPrev, bornNext     *headChunk // Active chunks in first-LSN order.
-	page                   *headPage
-	first                  headKey
-	window, mint, maxt     int64
-	count, encoded, charge int
-	frozen                 bool
+	owner                        *seriesSummary
+	older, newer                 *headChunk // Same series, including frozen chunks.
+	prev, next                   *headChunk // Active LRU or ready queue.
+	bornPrev, bornNext           *headChunk // Active chunks in first-LSN order.
+	unflushedPrev, unflushedNext *headChunk // All unpersisted chunks in creation order.
+	page                         *headPage
+	first                        headKey
+	window, mint, maxt           int64
+	count, encoded, charge       int
+	frozen                       bool
+	born                         time.Time
 }
 
 type chunkList struct {
@@ -143,13 +215,22 @@ func (s *Store) freeze(c *headChunk) {
 	s.frozenBytes += c.charge
 }
 
-func (s *Store) addHead(ss *seriesSummary, k headKey, w int64, encoded int) {
+func (s *Store) addHead(ss *seriesSummary, k headKey, w int64, encoded, resident int) {
 	c := ss.head
 	if c == nil || c.frozen || c.window != w || (c.count != 0 && encoded >= headChunkPayload) {
 		if c != nil && !c.frozen {
 			s.freeze(c)
 		}
-		c = &headChunk{owner: ss, older: ss.head, first: k, window: w, mint: k.time, maxt: k.time, bornPrev: s.youngest}
+		c = &headChunk{born: time.Now(), owner: ss, older: ss.head, first: k, window: w, mint: k.time, maxt: k.time, bornPrev: s.youngest}
+		if s.metrics != nil {
+			c.unflushedPrev = s.newestUnflushed
+			if s.newestUnflushed == nil {
+				s.oldestUnflushed = c
+			} else {
+				s.newestUnflushed.unflushedNext = c
+			}
+			s.newestUnflushed = c
+		}
 		if ss.head != nil {
 			ss.head.newer = c
 		}
@@ -169,7 +250,7 @@ func (s *Store) addHead(ss *seriesSummary, k headKey, w int64, encoded int) {
 		c.mint, c.maxt = min(c.mint, k.time), max(c.maxt, k.time)
 	}
 	s.active.add(c)
-	charge := headGrowth(c.count)
+	charge := headGrowth(c.count) + resident
 	c.charge += charge
 	s.activeBytes += charge
 	c.count++
@@ -187,10 +268,18 @@ type headCursor struct {
 // Count the pages and chunk headers this commit would allocate. This also
 // accounts for repeated writes to one series within a single WAL group.
 func (s *Store) fittingRows(rows []Record) int {
-	left := s.opts.HeadBytes - s.workBytes - s.activeBytes - s.frozenBytes
+	left := s.opts.HeadBytes - s.workBytes - s.activeBytes - s.frozenBytes - s.hotBytes - int(s.retiredBytes.Load())
 	// A new chunk and a 32-key page are the two largest allocations.
 	// Most groups fit even this upper bound and need no simulation.
-	if len(rows) <= left/max(headGrowth(0), headGrowth(headChunkRows/2)) {
+	worst := max(headGrowth(0), headGrowth(headChunkRows/2))
+	upper := 0
+	for _, r := range rows {
+		upper += residentCharge(r) + worst
+		if upper > left {
+			break
+		}
+	}
+	if upper <= left {
 		return len(rows)
 	}
 	cursors := make(map[uint64]headCursor, len(rows))
@@ -211,7 +300,7 @@ func (s *Store) fittingRows(rows []Record) int {
 		if c.window != w || w < window || sz >= headChunkPayload {
 			c = headCursor{window: w}
 		}
-		left -= headGrowth(c.count)
+		left -= headGrowth(c.count) + residentCharge(r)
 		if left < 0 {
 			return i
 		}
@@ -245,6 +334,15 @@ func (s *Store) advanceWindow(w int64) {
 	}
 }
 
+// Freeze the oldest active pages up to the cutoff; shutdown includes every page.
+func (s *Store) freezeThrough(cutoff time.Time) {
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	for s.oldest != nil && (cutoff.IsZero() || !s.oldest.born.After(cutoff)) {
+		s.freeze(s.oldest)
+	}
+}
+
 type maintenanceResult struct {
 	compacted bool
 	err       error
@@ -256,11 +354,14 @@ func (s *Store) startWork() {
 	if s.maintenance != nil || s.maintenanceFailed {
 		return
 	}
-	used := s.workBytes + s.activeBytes + s.frozenBytes
+	used := s.workBytes + s.activeBytes + s.frozenBytes + s.hotBytes + int(s.retiredBytes.Load())
 	high := s.opts.HeadBytes - s.opts.HeadBytes/4
 	reclaim := used >= high || s.pressure
 	if reclaim {
 		s.indexMu.Lock()
+		for n := range s.hot {
+			s.dropHot(n)
+		}
 		if c := s.oldest; c != nil {
 			s.freeze(c)
 		}
@@ -290,29 +391,37 @@ func (s *Store) startWork() {
 	// chunks per publication even if all hot series freeze simultaneously.
 	count := min(4096, s.ready.length)
 	s.flushing = make([]*headChunk, 0, count)
+	// Capture row references on the sole writer. Subsequent queue and Head
+	// changes cannot mutate this worker's immutable rows.
+	total := 0
 	for range count {
 		c := s.ready.first
+		if total != 0 && total+c.count > max(1, s.storage.workBytes/128) {
+			break
+		}
+		total += c.count
 		s.ready.remove(c)
 		s.flushing = append(s.flushing, c)
 		if c.window < window {
 			s.compact = true
 		}
 	}
+	rows := make([]residentRow, 0, total)
+	for _, c := range s.flushing {
+		_ = c.each(func(k headKey) error {
+			rows = append(rows, residentRow{k.lsn, s.resident[k.lsn]})
+			return nil
+		})
+	}
 	s.reportHead()
-	go func(batch []*headChunk) {
+	go func() {
 		started := time.Now()
-		chunks := make([]diskChunk, len(batch))
-		for i, c := range batch {
-			lsns := make([]uint64, 0, c.count)
-			_ = c.each(func(k headKey) error { lsns = append(lsns, k.lsn); return nil })
-			chunks[i] = diskChunk{Window: c.window, LSNs: lsns}
-		}
-		err := s.storage.flushChunks(chunks, window)
+		err := s.storage.flushResident(rows, window)
 		if s.metrics != nil {
 			s.metrics.checkpoint.Observe(time.Since(started).Seconds())
 		}
 		ch <- maintenanceResult{err: err}
-	}(s.flushing)
+	}()
 }
 
 func (s *Store) finishWork(result maintenanceResult) {
@@ -324,6 +433,25 @@ func (s *Store) finishWork(result maintenanceResult) {
 	}
 	s.indexMu.Lock()
 	for _, c := range s.flushing {
+		if s.metrics != nil {
+			if c.unflushedPrev == nil {
+				s.oldestUnflushed = c.unflushedNext
+			} else {
+				c.unflushedPrev.unflushedNext = c.unflushedNext
+			}
+			if c.unflushedNext == nil {
+				s.newestUnflushed = c.unflushedPrev
+			} else {
+				c.unflushedNext.unflushedPrev = c.unflushedPrev
+			}
+		}
+		_ = c.each(func(k headKey) error {
+			if c.owner.lastRead == k.lsn && c.owner.latestLSN == k.lsn && s.keepHot(k.lsn) {
+				return nil
+			}
+			s.evictResident(k.lsn)
+			return nil
+		})
 		if c.newer != nil {
 			c.newer.older = c.older
 		} else {
@@ -354,11 +482,62 @@ func (s *Store) reportHead() {
 		return
 	}
 	s.metrics.active.Set(float64(s.activeBytes))
-	s.metrics.frozen.Set(float64(s.frozenBytes))
+	s.metrics.hot.Set(float64(s.hotBytes))
+	s.metrics.frozen.Set(float64(s.frozenBytes + int(s.retiredBytes.Load())))
 	s.metrics.pending.Set(float64(s.ready.length + len(s.flushing) + s.directPending))
-	used := s.workBytes + s.activeBytes + s.frozenBytes
+	s.metrics.unflushedBytes.Set(float64(s.activeBytes + s.frozenBytes))
+	oldest := float64(0)
+	if s.oldestUnflushed != nil {
+		oldest = float64(s.oldestUnflushed.born.UnixNano()) / 1e9
+	}
+	s.metrics.oldestUnflushed.Set(oldest)
+	used := s.workBytes + s.activeBytes + s.frozenBytes + s.hotBytes + int(s.retiredBytes.Load())
 	if used > s.highWater {
 		s.highWater = used
 		s.metrics.highWater.Set(float64(used))
 	}
+}
+
+// Only the latest native observation that was actually read qualifies for
+// retention after a successful flush. The writer evicts it on replacement
+// or pressure. Large scans can use their disk locator immediately.
+func (s *Store) keepHot(n uint64) bool {
+	r := s.resident[n]
+	if r.native == nil {
+		return false
+	}
+	charge := residentCharge(r) + 32
+	limit := s.opts.HeadBytes / 32
+	if charge > limit {
+		return false
+	}
+	if s.hot == nil {
+		s.hot = make(map[uint64]int)
+	}
+	if charge > limit-s.hotBytes {
+		for old := range s.hot {
+			s.dropHot(old)
+		}
+	}
+	s.hot[n] = charge
+	s.hotBytes += charge
+	return true
+}
+
+func (s *Store) dropHot(n uint64) {
+	charge, ok := s.hot[n]
+	if !ok {
+		return
+	}
+	delete(s.hot, n)
+	s.hotBytes -= charge
+	s.evictResident(n)
+}
+
+func (s *Store) evictResident(n uint64) {
+	if pin := s.pinned[n]; pin != nil {
+		pin.retired = residentCharge(s.resident[n])
+		s.retiredBytes.Add(int64(pin.retired))
+	}
+	delete(s.resident, n)
 }

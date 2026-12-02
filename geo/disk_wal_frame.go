@@ -17,12 +17,12 @@ func walRecordSize(r Record, definition bool) int {
 		labels = len(r.Series)
 	}
 	return frameHeader + 16 + max(1, (bits.Len(uint(labels))+6)/7) + labels +
-		max(1, (bits.Len(uint(len(r.CRS)))+6)/7) + len(r.CRS) + len(r.Body)
+		max(1, (bits.Len(uint(len(r.CRS)))+6)/7) + len(r.CRS) + r.wireBodySize()
 }
 
 // Encode small observations directly in the group buffer. A large scan can
 // use its queued body throughout checksum calculation and writing.
-func writeWALFrame(w *bufio.Writer, lsn uint64, r Record, version string) (int, error) {
+func writeWALFrame(w *bufio.Writer, lsn uint64, r Record, version string, scratchLimit int) (int, error) {
 	if version == "GWL3" && r.SeriesID != lsn {
 		r.Series = ""
 	}
@@ -35,9 +35,23 @@ func writeWALFrame(w *bufio.Writer, lsn uint64, r Record, version string) (int, 
 		}
 		frame := w.AvailableBuffer()[:frameHeader]
 		frame = appendPackedRecord(frame, r)
+		if r.native != nil && r.Body == nil {
+			frame = r.appendNativeBody(frame)
+		}
 		payload := frame[frameHeader:]
 		putFrameHeader(frame[:frameHeader], version, lsn, len(payload), crc32.Checksum(payload, checksums))
 		return w.Write(frame)
+	}
+	if r.native != nil && r.Body == nil {
+		if upper > scratchLimit {
+			return writeLargeNativeWALFrame(w, lsn, r, version, upper)
+		}
+		body, err := recordBody(r)
+		if err != nil {
+			return 0, err
+		}
+		r.Body = body
+		r.native = nil
 	}
 	var meta [16 + binary.MaxVarintLen64]byte
 	little.PutUint64(meta[:], r.SeriesID)

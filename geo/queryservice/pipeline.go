@@ -64,7 +64,20 @@ func (e *execution) pipeline(ctx context.Context, root *expr.Node) (*stageValue,
 	var err error
 	owned := true
 	if (base.Op == "geo" || base.Op == "geo_latest") && (base == root || e.uses[base] == 1) {
-		g, err = e.query.ReadFiltered(ctx, base.Matchers, e.at.UnixMilli(), base.MaxAgeMS, predicates)
+		if project {
+			var field *string
+			if root.Op == "geo_point_value" {
+				field = &root.Field
+			}
+			var samples []geo.Sample
+			samples, err = e.query.ReadProjected(ctx, base.Matchers, e.at.UnixMilli(), base.MaxAgeMS, predicates, field, (e.limits.MaxSamples-e.live)/2)
+			if err == nil {
+				defer e.query.ReleaseSamples(samples)
+				return e.vector(samples)
+			}
+		} else {
+			g, err = e.query.ReadFiltered(ctx, base.Matchers, e.at.UnixMilli(), base.MaxAgeMS, predicates)
+		}
 	} else {
 		input, depErr := e.eval(ctx, base)
 		if depErr != nil {
@@ -112,11 +125,15 @@ func (e *execution) project(ctx context.Context, n *expr.Node, g *geo.GeometryRe
 		return nil, err
 	}
 	defer e.query.ReleaseSamples(samples)
+	return e.vector(samples)
+}
+
+func (e *execution) vector(samples []geo.Sample) (*stageValue, error) {
 	size := 0
 	for _, s := range samples {
 		size += 64 + int(s.Labels.ByteSize())
 	}
-	if err = e.reserve(len(samples), size); err != nil {
+	if err := e.reserve(len(samples), size); err != nil {
 		return nil, err
 	}
 	vec := make(promql.Vector, len(samples))

@@ -14,8 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
 )
@@ -131,12 +129,16 @@ type QueryPoint struct {
 
 // Observation retains the original timestamp and ordered selection of members.
 type Observation struct {
-	Labels labels.Labels `json:"labels"`
-	Time   int64         `json:"observation_ms"`
-	Type   string        `json:"geometry"`
-	CRS    string        `json:"crs"`
-	Attrs  Attributes    `json:"attrs,omitempty"`
-	Points []QueryPoint  `json:"points"`
+	// A fused numeric query carries its selected native value directly into
+	// vector projection, without constructing a protobuf attribute map.
+	projectedNumber float64
+	hasNumber       bool
+	Labels          labels.Labels `json:"labels"`
+	Time            int64         `json:"observation_ms"`
+	Type            string        `json:"geometry"`
+	CRS             string        `json:"crs"`
+	Attrs           Attributes    `json:"attrs,omitempty"`
+	Points          []QueryPoint  `json:"points"`
 }
 
 // Diagnostic describes a matching sequence lacking a recent observation.
@@ -146,9 +148,15 @@ type Diagnostic struct {
 	ObservationTime *int64        `json:"observation_ms,omitempty"`
 }
 
+type nativeProjection struct {
+	field string
+	count bool
+}
+
 // GeometryResult contains immutable rows and the schema binding for empty results.
 // A consumer must release its reference after the last use.
 type GeometryResult struct {
+	projection   nativeProjection
 	Observations []Observation `json:"observations"`
 	Diagnostics  []Diagnostic  `json:"diagnostics"`
 	schemas      map[string]MetricSchema
@@ -236,7 +244,29 @@ func (q *Query) Bind(matchers []*labels.Matcher, maxAgeMS *int64) (map[string]Me
 // ReadFiltered selects the latest complete observation at or before atMS, using the
 // metric freshness when maxAgeMS is nil. Predicates run in order during decoding.
 // Only surviving members and the business keys of valid zero-hit observations remain live.
-func (q *Query) ReadFiltered(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, predicates []Predicate) (_ *GeometryResult, retErr error) {
+func (q *Query) ReadFiltered(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, predicates []Predicate) (*GeometryResult, error) {
+	return q.readFiltered(ctx, matchers, atMS, maxAgeMS, predicates, nativeProjection{})
+}
+
+// ReadProjected returns a numeric Point attribute, or the count of matching
+// members when field is nil. The filter and projection share the native read.
+func (q *Query) ReadProjected(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, predicates []Predicate, field *string, maxSamples int) ([]Sample, error) {
+	projection := nativeProjection{count: field == nil}
+	if field != nil {
+		projection.field = *field
+	}
+	g, err := q.readFiltered(ctx, matchers, atMS, maxAgeMS, predicates, projection)
+	if err != nil {
+		return nil, err
+	}
+	defer g.Release()
+	if field == nil {
+		return q.CountValues(ctx, g, maxSamples)
+	}
+	return q.PointValues(ctx, g, *field, maxSamples)
+}
+
+func (q *Query) readFiltered(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, predicates []Predicate, projection nativeProjection) (_ *GeometryResult, retErr error) {
 	chosen, err := q.Bind(matchers, maxAgeMS)
 	if err != nil {
 		return nil, err
@@ -247,6 +277,7 @@ func (q *Query) ReadFiltered(ctx context.Context, matchers []*labels.Matcher, at
 	}
 	defer q.ReleaseBytes(plan.held)
 	result := q.geometry(chosen, nil)
+	result.projection = projection
 	defer func() {
 		if retErr != nil {
 			result.Release()
@@ -274,7 +305,7 @@ func (q *Query) ReadFiltered(ctx context.Context, matchers []*labels.Matcher, at
 	selected := map[string]labels.Labels{}
 	indexBytes := 0
 	defer func() { q.ReleaseBytes(indexBytes) }()
-	err = q.view.visitSeries(ctx, func(name string) error {
+	err = q.view.visitSeriesSummaries(ctx, func(name string, summary *seriesSummary) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -284,15 +315,21 @@ func (q *Query) ReadFiltered(ctx context.Context, matchers []*labels.Matcher, at
 		if err := spend(&q.left.MaxBytes, uint64(len(name)), "series index bytes"); err != nil {
 			return err
 		}
-		temporary := 96 + len(name)*2
-		if err := q.ReserveBytes(temporary); err != nil {
-			return err
+		cached := summary.parsedLabels.Load()
+		if cached == nil {
+			temporary := 96 + len(name)*2
+			if err := q.ReserveBytes(temporary); err != nil {
+				return err
+			}
+			defer q.ReleaseBytes(temporary)
+			var parsed labels.Labels
+			if err := json.Unmarshal([]byte(name), &parsed); err != nil {
+				return err
+			}
+			summary.parsedLabels.CompareAndSwap(nil, &parsed)
+			cached = summary.parsedLabels.Load()
 		}
-		defer q.ReleaseBytes(temporary)
-		var ls labels.Labels
-		if err := json.Unmarshal([]byte(name), &ls); err != nil {
-			return err
-		}
+		ls := *cached
 		if _, ok := chosen[ls.Get(labels.MetricName)]; !ok || !matchesSeries(ls, matchers) {
 			return nil
 		}
@@ -361,51 +398,131 @@ func (q *Query) ReadFiltered(ctx context.Context, matchers []*labels.Matcher, at
 
 func (q *Query) readObservation(ctx context.Context, key blockKey, name string, ls labels.Labels, schema MetricSchema, result *GeometryResult, plan filterPlan) error {
 	defer q.releaseRead()
-	record, n, err := q.view.s.log.readQueryRecord(ctx, key.lsn, q)
-	if err != nil {
-		return err
+	record, release, hot := q.view.s.pinResident(key.lsn)
+	if hot {
+		defer release()
+		if err := spend(&q.left.MaxBytes, uint64(record.wireBodySize()), "hot observation bytes"); err != nil {
+			return err
+		}
+		if record.native != nil {
+			if err := spend(&q.left.MaxMembers, uint64(len(record.native.points())), "members"); err != nil {
+				return err
+			}
+		} else if _, err := q.wireMemberCount(ctx, record.Body); err != nil {
+			return err
+		}
+	} else {
+		var err error
+		record, _, err = q.view.s.log.readQueryRecord(ctx, key.lsn, q)
+		if err != nil {
+			return err
+		}
 	}
 	if record.Series != name || record.Time != key.time {
 		return fmt.Errorf("%w: index mismatch for %s", ErrQuery, ls)
 	}
-	if err := q.reserveRead(uint64(4*len(record.Body) + 96*n)); err != nil {
-		return err
+	o := record.native
+	if o == nil {
+		parseBudget := func(n int) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if n < 0 {
+				q.readBuffers += n
+				q.ReleaseBytes(-n)
+				return nil
+			}
+			return q.reserveRead(uint64(n))
+		}
+		var err error
+		_, o, err = parseNativeBudget(record.Body, math.MaxInt, nil, parseBudget)
+		if err != nil {
+			return fmt.Errorf("%w: %s at %d: %w", ErrQuery, ls, key.time, err)
+		}
 	}
-	var obs writepb.Observation
-	if err := proto.Unmarshal(record.Body, &obs); err != nil {
+	if err := validateNativeAttrs(o.attrs, schema.ObservationAttributes, true); err != nil {
 		return fmt.Errorf("%w: %s at %d: %w", ErrQuery, ls, key.time, err)
 	}
-	if err := validateAttributes(obs.Attrs, schema.ObservationAttributes, true); err != nil {
-		return fmt.Errorf("%w: %s at %d: %w", ErrQuery, ls, key.time, err)
-	}
-	row := Observation{Labels: ls, Time: record.Time, CRS: record.CRS, Attrs: obs.Attrs, Points: []QueryPoint{}}
-	var points []*writepb.Point
-	switch {
-	case schema.Geometry == "point" && obs.GetPoint() != nil:
-		row.Type = "Point"
-		points = []*writepb.Point{obs.GetPoint()}
-	case schema.Geometry == "multipoint" && obs.GetMultipoint() != nil:
+	row := Observation{Labels: ls, Time: record.Time, CRS: record.CRS, Type: "Point", Points: []QueryPoint{}}
+	if o.scan {
 		row.Type = "MultiPoint"
-		points = obs.GetMultipoint().Points
-	default:
+	}
+	if o.scan != (schema.Geometry == "multipoint") {
 		return fmt.Errorf("%w: %s at %d: observation shape conflicts with declared %s", ErrQuery, ls, key.time, schema.Geometry)
 	}
 	if err := plan.checkScan(&row); err != nil {
 		return err
 	}
-	for _, p := range points {
+	if result.projection == (nativeProjection{}) {
+		if err := result.reserve(materializedAttrBytes(o.attrs) + len(record.CRS)); err != nil {
+			return err
+		}
+		row.Attrs = materializeAttrs(o.attrs)
+	}
+	for _, p := range o.points() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := validatePoint(p, schema.PointAttributes); err != nil {
+		if err := validateNativeAttrs(p.attrs, schema.PointAttributes, false); err != nil {
 			return fmt.Errorf("%w: %s at %d: %w", ErrQuery, ls, key.time, err)
 		}
-		point := QueryPoint{X: p.GetX(), Y: p.GetY(), Attrs: p.Attrs}
-		if err := result.keepMember(ctx, plan, &row, point, true); err != nil {
+		point := QueryPoint{X: p.x, Y: p.y}
+		match, err := plan.matchesAttrs(ctx, q, &row, point, p.attrs)
+		if err != nil {
 			return err
 		}
+		if !match {
+			continue
+		}
+		if err := spend(&q.left.MaxResults, 1, "geometry members"); err != nil {
+			return err
+		}
+		if result.projection.count {
+			row.projectedNumber++
+			continue
+		}
+		if result.projection.field != "" {
+			if a, ok := findNativeAttr(p.attrs, result.projection.field); ok && !a.isText {
+				row.hasNumber = true
+				row.projectedNumber = math.Float64frombits(a.bits)
+			}
+			if err := result.reserve(64); err != nil {
+				return err
+			}
+		} else {
+			if err := result.reserve(64 + materializedAttrBytes(p.attrs)); err != nil {
+				return err
+			}
+			point.Attrs = materializeAttrs(p.attrs)
+		}
+		row.Points = append(row.Points, point)
 	}
-	return result.finishRow(row, true)
+	return result.finishRow(row, false)
+}
+
+func materializedAttrBytes(attrs []nativeAttr) int {
+	n := 0
+	for _, a := range attrs {
+		n += 128 + len(a.name) + len(a.text)
+	}
+	return n
+}
+
+func materializeAttrs(src []nativeAttr) Attributes {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(Attributes, len(src))
+	for _, a := range src {
+		v := new(writepb.Attribute)
+		if a.isText {
+			v.Value = &writepb.Attribute_Text{Text: a.text}
+		} else {
+			v.Value = &writepb.Attribute_Number{Number: math.Float64frombits(a.bits)}
+		}
+		out[a.name] = v
+	}
+	return out
 }
 
 // A fully specified declared identity can diagnose a source which has never reported.

@@ -15,6 +15,8 @@ import (
 
 	mmap "github.com/edsrzf/mmap-go"
 	"google.golang.org/protobuf/encoding/protowire"
+
+	"github.com/prometheus/prometheus/tsdb/fileutil"
 )
 
 // A legacy frame is valid until the reader advances. For large scans the
@@ -173,7 +175,7 @@ func legacyScratch(dir string, size int) (mmap.MMap, func(), error) {
 		return nil, nil, err
 	}
 	path := f.Name()
-	if err = f.Truncate(int64(size)); err != nil {
+	if err = fileutil.Preallocate(f, int64(size), true); err != nil {
 		_ = f.Close()
 		_ = os.Remove(path)
 		return nil, nil, err

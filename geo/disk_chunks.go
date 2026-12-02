@@ -51,7 +51,9 @@ type chunkPart struct {
 type chunkDisk struct {
 	*disk
 	workBytes         int
-	compactWAL        bool // Only a durable GMF4 root permits GWL3 WAL frames.
+	nativeFormat      bool
+	durability        string // Empty for the older standalone chunk fixture.
+	compactWAL        bool   // Only a durable GMF4 root permits GWL3 WAL frames.
 	startupCheckpoint time.Duration
 	catalogMu         sync.Mutex
 	catalog           chunkCatalog
@@ -62,24 +64,40 @@ type chunkDisk struct {
 	// sealMu serializes catalog publications. A failed publication must be recovered.
 	publishError error
 	// Startup-only scratch for certifying actual LSN ownership across files.
-	recovered    *os.File
-	maxPersisted uint64
-	replaySource *fileutil.MmapFile
-	replayID     uint64
-	staleWAL     []string
-	covered      map[uint64]uint64 // Published rows per uncheckpointed WAL segment.
+	recovered       *os.File
+	maxPersisted    uint64
+	recoveryScratch *historyScratch // Used only while registering metadata for Store.Open.
+	replaySource    *mappedChunk
+	replayID        uint64
+	staleWAL        []string
+	covered         map[uint64]uint64 // Published rows per uncheckpointed WAL segment.
 }
 
 // openChunkDisk calls recoverRecord synchronously with a frame borrowed for
 // the duration of the callback. Only retained observation bodies need copying.
 func openChunkDisk(dir string, headBytes int, recoverRecord func(uint64, Record) error) (*chunkDisk, error) {
-	c := &chunkDisk{workBytes: chunkWorkBytes(headBytes), covered: make(map[uint64]uint64)}
+	return openStoreDisk(dir, headBytes, "", recoverRecord)
+}
+
+func openStoreDisk(dir string, headBytes int, durability string, recoverRecord func(uint64, Record) error) (*chunkDisk, error) {
+	return openGeoDisk(dir, headBytes, durability, false, recoverRecord)
+}
+
+func openGeoDisk(dir string, headBytes int, durability string, metadataOnly bool, recoverRecord func(uint64, Record) error) (*chunkDisk, error) {
+	c := &chunkDisk{durability: durability, workBytes: chunkWorkBytes(headBytes), covered: make(map[uint64]uint64)}
+	if metadataOnly {
+		c.recoveryScratch = &historyScratch{limit: min(64<<10, c.workBytes), root: filepath.Join(dir, "blocks")}
+		defer func() {
+			c.recoveryScratch.close()
+			c.recoveryScratch = nil
+		}()
+	}
 	opened, err := openDiskFormat(dir, recoverRecord, c)
 	if err == nil {
 		err = c.cleanRecoveryScratch()
 	}
 	if c.replaySource != nil {
-		err = errors.Join(err, c.replaySource.Close())
+		c.replaySource.close()
 		c.replaySource = nil
 	}
 	if c.recovered != nil {
@@ -125,12 +143,16 @@ func (s *walSegment) offset(n uint64) (int64, error) {
 func (c *chunkDisk) partDir(p chunkPart) string { return filepath.Join(c.dir, "blocks", p.Name) }
 
 type mappedChunk struct {
+	points                pointColumnView
 	p                     chunkPart
+	dir                   string
+	segmentID             uint64
+	segment               *fileutil.MmapFile
 	data, lsn, keys, dict *fileutil.MmapFile
 }
 
 func mapChunk(dir string, p chunkPart) (*mappedChunk, error) {
-	v := &mappedChunk{p: p}
+	v := &mappedChunk{p: p, dir: dir}
 	for _, e := range []struct {
 		name string
 		dst  **fileutil.MmapFile
@@ -150,7 +172,7 @@ func mapChunk(dir string, p chunkPart) (*mappedChunk, error) {
 }
 
 func (v *mappedChunk) close() {
-	for _, m := range []*fileutil.MmapFile{v.data, v.lsn, v.keys, v.dict} {
+	for _, m := range []*fileutil.MmapFile{v.data, v.lsn, v.keys, v.dict, v.segment, v.points.file} {
 		if m != nil {
 			m.Close()
 		}
@@ -165,14 +187,14 @@ func (v *mappedChunk) find(n uint64) int {
 	return i
 }
 
-func (v *mappedChunk) frame(i int) ([]byte, error) {
+func (v *mappedChunk) rawRow(i int) ([]byte, error) {
 	idx := v.lsn.Bytes()
 	off := little.Uint64(idx[i*16+8:])
 	end := uint64(len(v.data.Bytes()))
 	if i+1 < int(v.p.Count) {
 		end = little.Uint64(idx[(i+1)*16+8:])
 	}
-	if off > end || end > uint64(len(v.data.Bytes())) || end-off < frameHeader {
+	if off > end || end > uint64(len(v.data.Bytes())) || end-off < 4 {
 		return nil, errors.New("invalid chunk extent")
 	}
 	frame := v.data.Bytes()[off:end]
@@ -235,7 +257,10 @@ func (v *mappedChunk) key(i int) (chunkKey, error) {
 	return chunkKey{label, int64(little.Uint64(b[16:])), little.Uint64(b[24:])}, nil
 }
 
-func (v *mappedChunk) check(visit func(n uint64, r Record, offset uint64) error) error {
+func (v *mappedChunk) check(visit func(n uint64, r Record, offset uint64) error, scratch *historyScratch) error {
+	if bytes.HasPrefix(v.data.Bytes(), []byte(nativeRowMagic)) {
+		return v.checkNative(visit, scratch)
+	}
 	var prev chunkKey
 	var minID, maxID uint64
 	for i := 0; i < int(v.p.Count); i++ {
@@ -347,17 +372,21 @@ func (c *chunkDisk) validateParts(cb func(uint64, Record) error) error {
 				return err
 			}
 			c.maxPersisted = max(c.maxPersisted, n)
-			if n <= c.catalog.Prefix {
+			if n <= c.catalog.Prefix && (!c.nativeFormat || n > c.catalog.WALBase) {
 				covered++
 			}
 			return cb(n, r)
-		})
+		}, c.recoveryScratch)
 		v.close()
 		if err != nil {
 			return err
 		}
 	}
-	if covered != c.catalog.Prefix-legacyEnd(c.catalog) {
+	floor := legacyEnd(c.catalog)
+	if c.nativeFormat {
+		floor = max(floor, c.catalog.WALBase)
+	}
+	if floor > c.catalog.Prefix || covered != c.catalog.Prefix-floor {
 		return errors.New("hole in published WAL prefix")
 	}
 	return nil
@@ -371,41 +400,58 @@ func (c *chunkDisk) recoverWAL(n uint64, r Record, cb func(uint64, Record) error
 	if s != 0 {
 		if c.replaySource == nil || c.replayID != s {
 			if c.replaySource != nil {
-				if err := c.replaySource.Close(); err != nil {
-					return err
-				}
+				c.replaySource.close()
 				c.replaySource = nil
 			}
-			path := filepath.Join(c.dir, "blocks", "chunk-"+strconv.FormatUint(s-1, 10), "data")
-			c.replaySource, err = fileutil.OpenMmapFile(path)
+			name := "chunk-" + strconv.FormatUint(s-1, 10)
+			part, found, err := c.catalog.named(name)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return errors.New("missing WAL overlap part")
+			}
+			c.replaySource, err = mapChunk(c.partDir(part), part)
 			if err != nil {
 				return err
 			}
 			c.replayID = s
 		}
-		var position [8]byte
-		if _, err = c.recovered.ReadAt(position[:], int64(n-1)*16+8); err != nil {
-			return err
+		i := c.replaySource.find(n)
+		if i < 0 {
+			return errors.New("missing WAL overlap row")
 		}
-		data := c.replaySource.Bytes()
-		off := little.Uint64(position[:])
-		if off > uint64(len(data)) {
-			return errors.New("invalid replay frame offset")
-		}
-		frame, err := walFrame(data[off:], n, false)
+		source := c.replaySource
+		raw, err := source.rawRow(i)
 		if err != nil {
 			return err
 		}
-		payload := frame[frameHeader:]
-		series, rest, err := consumeBytes(payload[16:])
+		if c.recoveryScratch != nil && bytes.HasPrefix(raw, []byte(nativeRowMagic)) {
+			row, err := source.nativeRow(i, true)
+			if err != nil {
+				return err
+			}
+			if row.id != r.SeriesID || row.time != r.Time || string(row.series) != r.Series || string(row.crs) != r.CRS {
+				return errors.New("WAL and chunk disagree")
+			}
+			ok, err := source.matchesNativeBody(row, r, c.recoveryScratch)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("WAL and chunk disagree")
+			}
+			return nil
+		}
+		frame, err := source.frame(i)
 		if err != nil {
 			return err
 		}
-		crs, body, err := consumeBytes(rest)
+		other, err := decodeChunkFrame(frame, n)
 		if err != nil {
 			return err
 		}
-		if little.Uint64(payload) != r.SeriesID || int64(little.Uint64(payload[8:])) != r.Time || string(series) != r.Series || string(crs) != r.CRS || !bytes.Equal(body, r.Body) {
+		if r.SeriesID != other.SeriesID || r.Series != other.Series || r.Time != other.Time || r.CRS != other.CRS || !bytes.Equal(r.Body, other.Body) {
 			return errors.New("WAL and chunk disagree")
 		}
 		return nil

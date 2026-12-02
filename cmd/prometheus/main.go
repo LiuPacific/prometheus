@@ -521,6 +521,10 @@ func main() {
 	serverOnlyFlag(a, "storage.geo.path", "Independent data directory for the Geo receiver.").
 		Default("geo-data/").StringVar(&cfg.geoStoragePath)
 	geoDefaults := geo.DefaultStoreOptions()
+	serverOnlyFlag(a, "storage.geo.durability", "Acknowledge Geo writes after WAL sync (wal), or after publication in queryable memory (memory).").
+		Default(geoDefaults.Durability).EnumVar(&cfg.geoStoreOpts.Durability, "wal", "memory")
+	serverOnlyFlag(a, "storage.geo.flush-interval", "Interval for flushing resident Geo observations to disk.").
+		Default(geoDefaults.FlushInterval.String()).DurationVar(&cfg.geoStoreOpts.FlushInterval)
 	serverOnlyFlag(a, "storage.geo.queue-bytes", "Byte capacity of the Geo write queue.").
 		Default(strconv.Itoa(geoDefaults.QueueBytes)).IntVar(&cfg.geoStoreOpts.QueueBytes)
 	serverOnlyFlag(a, "storage.geo.head-bytes", "Byte budget for the GeoStore in-memory head.").

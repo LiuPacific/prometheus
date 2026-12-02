@@ -69,7 +69,7 @@ func (q *Query) project(ctx context.Context, g *GeometryResult, field string, ma
 			if len(row.Points) != 1 || row.Type != "Point" {
 				return nil, fmt.Errorf("%w: expected one Point in %s", ErrQuery, row.Labels)
 			}
-			if row.Points[0].Attrs[field] != nil {
+			if row.hasNumber || row.Points[0].Attrs[field] != nil {
 				capacity++
 			}
 			if capacity > maxSamples {
@@ -126,16 +126,26 @@ func (q *Query) project(ctx context.Context, g *GeometryResult, field string, ma
 			return nil, err
 		}
 		value := float64(len(o.Points))
+		if g.projection.count {
+			value = o.projectedNumber
+		}
 		if field != "" {
-			a := o.Points[0].Attrs[field]
-			if a == nil {
-				continue
+			if g.projection.field != "" {
+				if !o.hasNumber {
+					continue
+				}
+				value = o.projectedNumber
+			} else {
+				a := o.Points[0].Attrs[field]
+				if a == nil {
+					continue
+				}
+				number, ok := a.GetValue().(*writepb.Attribute_Number)
+				if !ok {
+					return nil, fmt.Errorf("%w: %s.%s is not numeric", ErrQuery, o.Labels, field)
+				}
+				value = number.Number
 			}
-			number, ok := a.GetValue().(*writepb.Attribute_Number)
-			if !ok {
-				return nil, fmt.Errorf("%w: %s.%s is not numeric", ErrQuery, o.Labels, field)
-			}
-			value = number.Number
 			if math.IsNaN(value) {
 				value = math.NaN()
 			}

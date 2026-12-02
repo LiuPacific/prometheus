@@ -146,5 +146,8 @@ func TestHeadLargeScanRemainsOneKey(t *testing.T) {
 	stored := proto.CloneOf(scan)
 	require.NoError(t, proto.Unmarshal(got[0].Body, stored))
 	require.True(t, proto.Equal(scan, stored))
-	require.Less(t, testutil.ToFloat64(s.metrics.highWater)-float64(s.workBytes), float64(proto.Size(scan)))
+	// The Head now owns the complete geometry and charges its coordinates,
+	// members and attributes while the immutable page is being published.
+	require.GreaterOrEqual(t, testutil.ToFloat64(s.metrics.highWater)-float64(s.workBytes), float64(proto.Size(scan)))
+	require.LessOrEqual(t, testutil.ToFloat64(s.metrics.highWater), float64(opts.HeadBytes))
 }
