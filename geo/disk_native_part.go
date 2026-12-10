@@ -342,6 +342,7 @@ func (c *chunkDisk) writeResidentPart(rows []residentRow, window, current int64)
 	for i := range refs {
 		refs[i].index = i
 	}
+	sorted := time.Now()
 	slices.SortFunc(refs, func(a, b reference) int {
 		l, r := &rows[a.index].record, &rows[b.index].record
 		if c := cmp.Compare(l.Series, r.Series); c != 0 {
@@ -349,6 +350,8 @@ func (c *chunkDisk) writeResidentPart(rows []residentRow, window, current int64)
 		}
 		return cmp.Compare(l.Time, r.Time)
 	})
+	c.metrics.observeStorageStage("flush", "sort", sorted)
+	encoded := time.Now()
 	var lastSeries string
 	var label []byte
 	for i, ref := range refs {
@@ -362,13 +365,18 @@ func (c *chunkDisk) writeResidentPart(rows []residentRow, window, current int64)
 		}
 		refs[i].offset = w.dictPos
 	}
+	c.metrics.observeStorageStage("flush", "encode", encoded)
+	sorted = time.Now()
 	slices.SortFunc(refs, func(a, b reference) int { return cmp.Compare(rows[a.index].lsn, rows[b.index].lsn) })
+	c.metrics.observeStorageStage("flush", "sort", sorted)
+	encoded = time.Now()
 	for _, ref := range refs {
 		r := &rows[ref.index]
 		if err = w.appendResident(r.lsn, r.record, ref.offset); err != nil {
 			return chunkPart{}, err
 		}
 	}
+	c.metrics.observeStorageStage("flush", "encode", encoded)
 	kind := "small"
 	if window < current {
 		kind = "delta"
@@ -377,7 +385,9 @@ func (c *chunkDisk) writeResidentPart(rows []residentRow, window, current int64)
 }
 
 func (c *chunkDisk) buildResidentParts(rows []residentRow, current int64) ([]chunkPart, error) {
+	sorted := time.Now()
 	slices.SortFunc(rows, func(a, b residentRow) int { return cmp.Compare(geoWindow(a.record.Time), geoWindow(b.record.Time)) })
+	c.metrics.observeStorageStage("flush", "sort", sorted)
 	var parts []chunkPart
 	for len(rows) > 0 {
 		win := geoWindow(rows[0].record.Time)
@@ -411,29 +421,63 @@ func (c *chunkDisk) flushResident(rows []residentRow, current int64) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	c.sealMu.Lock()
-	defer c.sealMu.Unlock()
-	if c.publishError != nil {
-		return c.publishError
+	if err := c.canBuildParts(); err != nil {
+		return err
 	}
 	parts, err := c.buildResidentParts(rows, current)
 	if err != nil {
 		return err
 	}
+	return c.publishBuiltParts(parts, func(visit func(uint64) error) error {
+		for _, row := range rows {
+			if err := visit(row.lsn); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Part construction owns only new files. The caller must keep its immutable
+// inputs and work reservation alive until the publication has completed.
+func (c *chunkDisk) canBuildParts() error {
+	c.sealMu.Lock()
+	defer c.sealMu.Unlock()
+	return c.publishError
+}
+
+// Every publication rebases on the latest catalog. In particular, WAL coverage
+// cannot be captured before construction: other workers may publish first.
+func (c *chunkDisk) publishBuiltParts(parts []chunkPart, eachLSN func(func(uint64) error) error) error {
+	waited := time.Now()
+	c.sealMu.Lock()
+	defer c.sealMu.Unlock()
+	c.metrics.observeStorageStage("publish", "wait", waited)
+	if c.publishError != nil {
+		return c.publishError
+	}
 	counts := make(map[uint64]uint64)
 	c.mu.RLock()
 	if c.catalog.WALActive {
-		for _, r := range rows {
-			i := sort.Search(len(c.segments), func(i int) bool { return c.segments[i].first > r.lsn }) - 1
-			if i < 0 || r.lsn-c.segments[i].first >= c.segments[i].count {
-				c.mu.RUnlock()
+		err := eachLSN(func(n uint64) error {
+			i := sort.Search(len(c.segments), func(i int) bool { return c.segments[i].first > n }) - 1
+			if i < 0 || n-c.segments[i].first >= c.segments[i].count {
 				return errors.New("resident row outside WAL coverage")
 			}
 			counts[c.segments[i].first]++
+			return nil
+		})
+		if err != nil {
+			c.mu.RUnlock()
+			return err
 		}
 	}
 	c.mu.RUnlock()
-	return c.publish(parts, nil, counts)
+	if err := c.publish(parts, nil, counts); err != nil {
+		return err
+	}
+	c.metrics.observePartPublication("flush", len(parts))
+	return nil
 }
 
 // Older stores could also accept opaque bytes through Store.Write. Convert
@@ -458,10 +502,11 @@ func canonicalNativeRecord(r Record, budget int) Record {
 	return r
 }
 
-func (c *chunkDisk) compactNative(w *chunkWriter, vs []*mappedChunk, names map[string]bool, window int64) (bool, error) {
+func (c *chunkDisk) compactNative(w *chunkWriter, vs []*mappedChunk, window int64) (chunkPart, error) {
+	encoded := time.Now()
 	w.startNative(c, c.workBytes/4)
 	if err := mergeChunkRows(vs, true, func(r mergeRow) error { return w.key(r.k) }); err != nil {
-		return false, err
+		return chunkPart{}, err
 	}
 	copyLegacy := func(n uint64, r Record) error {
 		offset, err := w.seriesOffset(r.Series)
@@ -526,13 +571,10 @@ func (c *chunkDisk) compactNative(w *chunkWriter, vs []*mappedChunk, names map[s
 		return w.writeNativeRow(n, r.id, r.time, borrowedHistoryText(r.series), borrowedHistoryText(r.crs), r.kind, r.payload)
 	})
 	if err != nil {
-		return false, err
+		return chunkPart{}, err
 	}
-	out, err := c.finishPart(w, window, "base", func(*mappedChunk) error { return nil })
-	if err != nil {
-		return false, err
-	}
-	return true, c.publish([]chunkPart{out}, names, nil)
+	c.metrics.observeStorageStage("compact", "encode", encoded)
+	return c.finishPart(w, window, "base", func(*mappedChunk) error { return nil })
 }
 
 func (v *mappedChunk) decodePartGeometry(r nativePartRow, data []byte, q *Query) (*nativeObservation, error) {

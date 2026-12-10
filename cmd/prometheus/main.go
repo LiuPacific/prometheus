@@ -523,8 +523,10 @@ func main() {
 	geoDefaults := geo.DefaultStoreOptions()
 	serverOnlyFlag(a, "storage.geo.durability", "Acknowledge Geo writes after WAL sync (wal), or after publication in queryable memory (memory).").
 		Default(geoDefaults.Durability).EnumVar(&cfg.geoStoreOpts.Durability, "wal", "memory")
-	serverOnlyFlag(a, "storage.geo.flush-interval", "Interval for flushing resident Geo observations to disk.").
+	serverOnlyFlag(a, "storage.geo.flush-interval", "Scheduling target for flushing unpersisted Geo observations to disk.").
 		Default(geoDefaults.FlushInterval.String()).DurationVar(&cfg.geoStoreOpts.FlushInterval)
+	serverOnlyFlag(a, "storage.geo.background-concurrency", "Maximum concurrent Geo memory and disk build tasks.").
+		Default(strconv.Itoa(geoDefaults.BackgroundConcurrency)).IntVar(&cfg.geoStoreOpts.BackgroundConcurrency)
 	serverOnlyFlag(a, "storage.geo.queue-bytes", "Byte capacity of the Geo write queue.").
 		Default(strconv.Itoa(geoDefaults.QueueBytes)).IntVar(&cfg.geoStoreOpts.QueueBytes)
 	serverOnlyFlag(a, "storage.geo.head-bytes", "Byte budget for the GeoStore in-memory head.").

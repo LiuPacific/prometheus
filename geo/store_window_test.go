@@ -95,7 +95,9 @@ func TestWindowBackfillAcrossSnapshot(t *testing.T) {
 
 func TestWindowPublicationWhileReading(t *testing.T) {
 	dir := t.TempDir()
-	s, err := Open(dir, DefaultStoreOptions())
+	opts := DefaultStoreOptions()
+	opts.FlushInterval = 100 * time.Millisecond
+	s, err := Open(dir, opts)
 	require.NoError(t, err)
 	entered := make(chan struct{})
 	release := make(chan struct{})

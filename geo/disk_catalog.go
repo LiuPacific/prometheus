@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const catalogRowBytes = 96
@@ -362,6 +363,7 @@ func (m chunkCatalog) validate() error {
 }
 
 func (c *chunkDisk) writeCatalog(m chunkCatalog) error {
+	encoded := time.Now()
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -378,19 +380,28 @@ func (c *chunkDisk) writeCatalog(m chunkCatalog) error {
 	}
 	defer os.Remove(f.Name())
 	_, err = f.Write(raw)
-	err = errors.Join(err, f.Sync(), f.Close())
+	c.metrics.observeStorageStage("publish", "encode", encoded)
+	synced := time.Now()
+	err = errors.Join(err, f.Sync())
+	c.metrics.observeStorageStage("publish", "fsync", synced)
+	err = errors.Join(err, f.Close())
 	if err != nil {
 		return err
 	}
 	if err = os.Rename(f.Name(), filepath.Join(c.dir, "manifest")); err != nil {
 		return err
 	}
-	return syncDirectory(c.dir)
+	return c.syncPartDirectory("publish", c.dir)
 }
 
 // Changed inputs are bounded by the publication batch. Merge the three index
 // orders into a temporary disk generation, never cloning all existing rows.
-func (m chunkCatalog) withParts(add []chunkPart, remove map[string]bool) (updated chunkCatalog, err error) {
+func (m chunkCatalog) withParts(add []chunkPart, remove map[string]bool, stats ...*storeMetrics) (updated chunkCatalog, err error) {
+	var metrics *storeMetrics
+	if len(stats) != 0 {
+		metrics = stats[0]
+	}
+	encoded := time.Now()
 	f, err := os.CreateTemp(filepath.Join(m.dir, "catalog"), ".build-")
 	if err != nil {
 		return m, err
@@ -448,7 +459,12 @@ func (m chunkCatalog) withParts(add []chunkPart, remove map[string]bool) (update
 		}
 		updated.Count = count
 	}
-	return updated, errors.Join(flush(), f.Sync())
+	flushErr := flush()
+	metrics.observeStorageStage("publish", "encode", encoded)
+	synced := time.Now()
+	err = errors.Join(flushErr, f.Sync())
+	metrics.observeStorageStage("publish", "fsync", synced)
+	return updated, err
 }
 
 func (c *chunkDisk) pin() (chunkCatalog, func()) {
@@ -533,7 +549,7 @@ func (c *chunkDisk) install(m chunkCatalog, gone []string) error {
 		return err
 	}
 	m.path = ""
-	if err = syncDirectory(filepath.Join(c.dir, "catalog")); err != nil {
+	if err = c.syncPartDirectory("publish", filepath.Join(c.dir, "catalog")); err != nil {
 		return err
 	}
 	if err = c.writeCatalog(m); err != nil {

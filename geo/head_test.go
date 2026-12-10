@@ -30,13 +30,10 @@ func TestHeadColdSeriesPressureAndRetry(t *testing.T) {
 	require.NoError(t, err)
 	entered, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
+	enter := sync.OnceFunc(func() { close(entered) })
 	s.storage.afterSealStep = func(step string) {
 		if step == "block-synced" {
-			select {
-			case <-entered:
-			default:
-				close(entered)
-			}
+			enter()
 			<-release
 		}
 	}
@@ -126,6 +123,7 @@ func TestHeadLargeScanRemainsOneKey(t *testing.T) {
 	}
 	series.Observations = series.Observations[:1]
 	opts := DefaultStoreOptions()
+	opts.FlushInterval = 100 * time.Millisecond
 	opts.Registerer = prometheus.NewRegistry()
 	opts.GroupBytes, opts.HeadBytes = 512, 128<<10
 	s, err := Open(t.TempDir(), opts)

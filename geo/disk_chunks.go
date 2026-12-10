@@ -61,6 +61,7 @@ type chunkDisk struct {
 	pins              map[uint64]int
 	reaped            uint64
 	reapMu            sync.Mutex
+	compactMu         sync.Mutex // One compactor owns a fixed, pinned input set.
 	// sealMu serializes catalog publications. A failed publication must be recovered.
 	publishError error
 	// Startup-only scratch for certifying actual LSN ownership across files.

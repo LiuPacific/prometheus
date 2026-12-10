@@ -177,6 +177,7 @@ func TestGeoMetricsPendingSyncFailure(t *testing.T) {
 func TestGeoMetricsDuringCheckpoint(t *testing.T) {
 	rows := storageRecords(t)
 	opts := DefaultStoreOptions()
+	opts.FlushInterval = 100 * time.Millisecond
 	opts.Registerer = prometheus.NewPedanticRegistry()
 	// One legal large MultiPoint fills its own small chunk.
 	var scan writepb.Observation
@@ -206,7 +207,11 @@ func TestGeoMetricsDuringCheckpoint(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("small chunk did not reach publication")
 	}
-	require.Equal(t, float64(headGrowth(0)+residentCharge(rows[1])), testutil.ToFloat64(s.metrics.frozen))
+	// The frozen chunk has become a queryable part; its bytes remain charged
+	// while the independent disk builder is paused before publication.
+	require.Zero(t, testutil.ToFloat64(s.metrics.frozen))
+	require.Positive(t, testutil.ToFloat64(s.metrics.memoryPartBytes))
+	require.Equal(t, 1., testutil.ToFloat64(s.metrics.memoryParts))
 	require.Zero(t, testutil.ToFloat64(s.metrics.active))
 	pending := testutil.ToFloat64(s.metrics.walBytes)
 	require.Positive(t, pending)
@@ -215,7 +220,7 @@ func TestGeoMetricsDuringCheckpoint(t *testing.T) {
 	all := testutil.ToFloat64(s.metrics.walBytes)
 	require.Greater(t, all, pending)
 	resume()
-	require.Eventually(t, func() bool { return testutil.ToFloat64(s.metrics.frozen) == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return testutil.ToFloat64(s.metrics.flushed) == 1 }, 5*time.Second, time.Millisecond)
 	// Publishing a chunk can release Head memory while its WAL segment is still open.
 	require.Equal(t, 1., testutil.ToFloat64(s.metrics.flushed))
 	require.GreaterOrEqual(t, testutil.ToFloat64(s.metrics.walBytes), all-pending)

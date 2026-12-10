@@ -12,11 +12,13 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/prometheus/prometheus/tsdb/fileutil"
 )
@@ -24,6 +26,7 @@ import (
 // Each part has a single writer for its LSN and time indexes.
 type chunkWriter struct {
 	dir                     string
+	operation               string
 	native                  *nativePartWriter
 	files                   [4]*os.File
 	out                     [4]*bufio.Writer
@@ -40,7 +43,7 @@ func (c *chunkDisk) newWriter() (*chunkWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &chunkWriter{dir: path}
+	w := &chunkWriter{dir: path, operation: "flush"}
 	for i, name := range []string{"data", "lsn", "keys.v1", "series"} {
 		f, err := os.Create(filepath.Join(path, name))
 		if err != nil {
@@ -134,7 +137,9 @@ func (w *chunkWriter) key(k chunkKey) error {
 
 func (c *chunkDisk) finishPart(w *chunkWriter, win int64, kind string, check func(*mappedChunk) error) (chunkPart, error) {
 	if w.native != nil {
-		if err := w.native.points.finish(); err != nil {
+		if err := w.native.points.finishMeasured(func(stage string, elapsed time.Duration) {
+			c.metrics.observeStorageStageDuration(w.operation, stage, elapsed)
+		}); err != nil {
 			return chunkPart{}, err
 		}
 	}
@@ -142,17 +147,30 @@ func (c *chunkDisk) finishPart(w *chunkWriter, win int64, kind string, check fun
 		return chunkPart{}, errors.New("incomplete Geo output")
 	}
 	if w.native != nil && w.native.segment != nil {
-		if err := errors.Join(w.native.buffer.Flush(), w.native.segment.Sync(), w.native.segment.Close()); err != nil {
+		encoded := time.Now()
+		flushErr := w.native.buffer.Flush()
+		c.metrics.observeStorageStage(w.operation, "encode", encoded)
+		synced := time.Now()
+		syncErr := w.native.segment.Sync()
+		c.metrics.observeStorageStage(w.operation, "fsync", synced)
+		if err := errors.Join(flushErr, syncErr, w.native.segment.Close()); err != nil {
 			return chunkPart{}, err
 		}
 		w.native.segment = nil
 	}
 	for i, f := range w.files {
-		if err := errors.Join(w.out[i].Flush(), f.Sync(), f.Close()); err != nil {
+		encoded := time.Now()
+		flushErr := w.out[i].Flush()
+		c.metrics.observeStorageStage(w.operation, "encode", encoded)
+		synced := time.Now()
+		syncErr := f.Sync()
+		c.metrics.observeStorageStage(w.operation, "fsync", synced)
+		if err := errors.Join(flushErr, syncErr, f.Close()); err != nil {
 			return chunkPart{}, err
 		}
 		w.files[i] = nil
 	}
+	validated := time.Now()
 	name := "chunk-" + strings.TrimPrefix(filepath.Base(w.dir), ".build-")
 	p := chunkPart{Name: name, Kind: kind, Window: win, Min: w.min, Max: w.max, Count: w.count, MinID: w.minID, MaxID: w.maxID}
 	v, err := mapChunk(w.dir, p)
@@ -164,10 +182,11 @@ func (c *chunkDisk) finishPart(w *chunkWriter, win int64, kind string, check fun
 		err = check(v)
 	}
 	v.close()
+	c.metrics.observeStorageStage(w.operation, "validate", validated)
 	if err != nil {
 		return p, err
 	}
-	if err = syncDirectory(w.dir); err != nil {
+	if err = c.syncPartDirectory(w.operation, w.dir); err != nil {
 		return p, err
 	}
 	if c.afterSealStep != nil {
@@ -176,13 +195,24 @@ func (c *chunkDisk) finishPart(w *chunkWriter, win int64, kind string, check fun
 	if err = os.Rename(w.dir, c.partDir(p)); err != nil {
 		return p, err
 	}
-	if err = syncDirectory(filepath.Dir(w.dir)); err != nil {
+	if err = c.syncPartDirectory(w.operation, filepath.Dir(w.dir)); err != nil {
 		return p, err
 	}
 	if c.afterSealStep != nil {
 		c.afterSealStep("block-renamed")
 	}
 	return p, nil
+}
+
+func (c *chunkDisk) syncPartDirectory(operation, dir string) error {
+	f, err := fileutil.OpenDir(dir)
+	if err != nil {
+		return err
+	}
+	started := time.Now()
+	err = f.Sync()
+	c.metrics.observeStorageStage(operation, "fsync", started)
+	return errors.Join(err, f.Close())
 }
 
 type walView struct {
@@ -379,6 +409,7 @@ func (c *chunkDisk) flushChunks(chunks []diskChunk, currentWindow int64) error {
 		if err := c.publish(parts, nil, counts); err != nil {
 			return err
 		}
+		c.metrics.observePartPublication("flush", len(parts))
 		clear(batches)
 		size = 0
 		return nil
@@ -403,12 +434,17 @@ func (c *chunkDisk) flushChunks(chunks []diskChunk, currentWindow int64) error {
 // All new records of a segment are certified by a distinct LSN before counting
 // them. Windows may finish in any order. GC considers entire closed segments.
 func (c *chunkDisk) publish(add []chunkPart, remove map[string]bool, counts map[uint64]uint64) error {
+	if c.publishError != nil {
+		return c.publishError
+	}
 	m := c.catalog
 	var gone []string
 	for name := range remove {
 		gone = append(gone, filepath.Join(c.dir, "blocks", name))
 	}
-	m, err := m.withParts(add, remove)
+	catalogStarted := time.Now()
+	m, err := m.withParts(add, remove, c.metrics)
+	c.metrics.observeStorageStage("publish", "catalog", catalogStarted)
 	if err != nil {
 		return err
 	}
@@ -431,6 +467,7 @@ func (c *chunkDisk) publish(add []chunkPart, remove map[string]bool, counts map[
 		certify = append(certify, [2]uint64{s.first, m.Prefix})
 	}
 	c.mu.RUnlock()
+	validated := time.Now()
 	for _, seg := range certify {
 		if err := c.checkDefinitionCoverage(m, seg[0], seg[1]); err != nil {
 			return err
@@ -439,9 +476,12 @@ func (c *chunkDisk) publish(add []chunkPart, remove map[string]bool, counts map[
 			return err
 		}
 	}
+	c.metrics.observeStorageStage("publish", "validate", validated)
+	installed := time.Now()
 	if err := c.install(m, gone); err != nil {
 		return err
 	}
+	c.metrics.observeStorageStage("publish", "install", installed)
 	for first, n := range counts {
 		c.covered[first] += n
 	}
@@ -469,15 +509,45 @@ func (c *chunkDisk) publish(add []chunkPart, remove map[string]bool, counts map[
 		if c.afterSealStep != nil {
 			c.afterSealStep("wal-removed")
 		}
-		return syncDirectory(filepath.Join(c.dir, "wal"))
+		return c.syncPartDirectory("publish", filepath.Join(c.dir, "wal"))
 	}
 	return nil
+}
+
+// Counts are immutable catalog metadata. Equal bit lengths form bounded size
+// tiers without reading geometry or adding anything to the on-disk format.
+// At most one base per tier is settled; a lone non-base still needs conversion.
+type compactWindowPlan struct {
+	window      int64
+	counts      [65]uint8 // bits.Len64 is in [0, 64], including malformed zero.
+	nonBaseTier int
+	seen        bool
+	hasNonBase  bool
+}
+
+func (p *compactWindowPlan) add(part chunkPart) {
+	tier := bits.Len64(part.Count)
+	if p.counts[tier] < 2 {
+		p.counts[tier]++
+	}
+	if part.Kind != "base" && (!p.hasNonBase || tier < p.nonBaseTier) {
+		p.nonBaseTier, p.hasNonBase = tier, true
+	}
+}
+
+func (p *compactWindowPlan) tier() (int, bool) {
+	for tier, count := range p.counts {
+		if count >= 2 {
+			return tier, true
+		}
+	}
+	return p.nonBaseTier, p.hasNonBase
 }
 
 func (c *chunkDisk) pendingWindows(current int64) int {
 	m, unpin := c.pin()
 	defer unpin()
-	var last int64
+	var plan compactWindowPlan
 	count := 0
 	for p, err := range m.parts(byWindow, nil) {
 		if err != nil {
@@ -486,10 +556,16 @@ func (c *chunkDisk) pendingWindows(current int64) int {
 		if p.Window >= current {
 			break
 		}
-		if p.Kind != "base" && (count == 0 || last != p.Window) {
-			count++
-			last = p.Window
+		if !plan.seen || p.Window != plan.window {
+			if _, pending := plan.tier(); pending {
+				count++
+			}
+			plan = compactWindowPlan{window: p.Window, seen: true}
 		}
+		plan.add(p)
+	}
+	if _, pending := plan.tier(); pending {
+		count++
 	}
 	return count + int(m.LegacyCount)
 }
@@ -558,17 +634,27 @@ func mergeChunkRows(vs []*mappedChunk, keys bool, emit func(mergeRow) error) err
 }
 
 func (c *chunkDisk) compactWindow(current int64) (bool, error) {
+	// A single compactor owns each input set. Flushes may construct and publish
+	// unrelated new parts while this compactor retains its catalog generation.
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
 	c.sealMu.Lock()
-	defer c.sealMu.Unlock()
 	if c.publishError != nil {
-		return false, c.publishError
+		err := c.publishError
+		c.sealMu.Unlock()
+		return false, err
 	}
-	m := c.catalog
-	if m.LegacyCount > 0 {
-		return true, c.migrateLegacy()
+	if c.catalog.LegacyCount > 0 {
+		// Legacy migration also updates legacy-prefix metadata. Keep its older
+		// recovery-compatible transaction serialized until it has been replaced.
+		err := c.migrateLegacy()
+		c.sealMu.Unlock()
+		return true, err
 	}
-	var inputs, bases []chunkPart
-	var window int64
+	m, release := c.pin()
+	c.sealMu.Unlock()
+	defer release()
+	var plan compactWindowPlan
 	for p, err := range m.parts(byWindow, nil) {
 		if err != nil {
 			return false, err
@@ -576,25 +662,37 @@ func (c *chunkDisk) compactWindow(current int64) (bool, error) {
 		if p.Window >= current {
 			break
 		}
-		if len(inputs) > 0 && p.Window != window {
-			break
-		}
-		if p.Window != window {
-			bases = bases[:0]
-			window = p.Window
-		}
-		if p.Kind == "base" {
-			if len(bases) < 16 {
-				bases = append(bases, p)
+		if !plan.seen || p.Window != plan.window {
+			if _, pending := plan.tier(); pending {
+				break
 			}
-		} else if len(inputs) < 12 {
-			inputs = append(inputs, p)
+			plan = compactWindowPlan{window: p.Window, seen: true}
 		}
+		plan.add(p)
 	}
-	if len(inputs) == 0 {
+	tier, pending := plan.tier()
+	if !pending {
 		return false, nil
 	}
-	inputs = append(inputs, bases[:min(len(bases), 16-len(inputs))]...)
+	window := plan.window
+	// Revisit only the chosen window, retaining at most 16 descriptors. A
+	// large existing base never accompanies much smaller new deltas. Merging
+	// two or more same-tier bases advances a tier, so repeated calls converge.
+	inputs := make([]chunkPart, 0, 16)
+	for p, err := range m.parts(byWindow, func(p chunkPart) bool { return p.Window >= window }) {
+		if err != nil {
+			return false, err
+		}
+		if p.Window != window {
+			break
+		}
+		if bits.Len64(p.Count) == tier {
+			inputs = append(inputs, p)
+			if len(inputs) == cap(inputs) {
+				break
+			}
+		}
+	}
 	var vs []*mappedChunk
 	defer func() {
 		for _, v := range vs {
@@ -615,22 +713,55 @@ func (c *chunkDisk) compactWindow(current int64) (bool, error) {
 		return false, err
 	}
 	defer w.abort()
-	if c.nativeFormat {
-		return c.compactNative(w, vs, names, window)
+	w.operation = "compact"
+	out, err := c.buildCompactedPart(w, vs, window)
+	if err != nil {
+		return false, err
 	}
-	if err = mergeChunkRows(vs, false, func(r mergeRow) error {
+	waited := time.Now()
+	c.sealMu.Lock()
+	defer c.sealMu.Unlock()
+	c.metrics.observeStorageStage("publish", "wait", waited)
+	if c.publishError != nil {
+		return false, c.publishError
+	}
+	// Flush publication can advance the catalog while construction runs. Keep
+	// its additions, and never replace an input that another operation removed.
+	for _, input := range inputs {
+		latest, found, err := c.catalog.named(input.Name)
+		if err != nil {
+			return false, err
+		}
+		if !found || latest != input {
+			return false, os.RemoveAll(c.partDir(out))
+		}
+	}
+	if err := c.publish([]chunkPart{out}, names, nil); err != nil {
+		return false, err
+	}
+	c.metrics.observePartPublication("compact", 1)
+	return true, nil
+}
+
+func (c *chunkDisk) buildCompactedPart(w *chunkWriter, vs []*mappedChunk, window int64) (chunkPart, error) {
+	if c.nativeFormat {
+		return c.compactNative(w, vs, window)
+	}
+	encoded := time.Now()
+	if err := mergeChunkRows(vs, false, func(r mergeRow) error {
 		f, err := r.v.frame(r.i)
 		if err != nil {
 			return err
 		}
 		return w.frame(r.v.n(r.i), f)
 	}); err != nil {
-		return false, err
+		return chunkPart{}, err
 	}
-	if err = mergeChunkRows(vs, true, func(r mergeRow) error { return w.key(r.k) }); err != nil {
-		return false, err
+	if err := mergeChunkRows(vs, true, func(r mergeRow) error { return w.key(r.k) }); err != nil {
+		return chunkPart{}, err
 	}
-	out, err := c.finishPart(w, window, "base", func(v *mappedChunk) error {
+	c.metrics.observeStorageStage("compact", "encode", encoded)
+	return c.finishPart(w, window, "base", func(v *mappedChunk) error {
 		i := 0
 		err := mergeChunkRows(vs, false, func(r mergeRow) error {
 			if i >= int(v.p.Count) || v.n(i) != r.v.n(r.i) {
@@ -655,10 +786,6 @@ func (c *chunkDisk) compactWindow(current int64) (bool, error) {
 		}
 		return err
 	})
-	if err != nil {
-		return false, err
-	}
-	return true, c.publish([]chunkPart{out}, names, nil)
 }
 
 // Legacy blocks can span windows. Split one whole block into budgeted runs and
@@ -695,6 +822,7 @@ func (c *chunkDisk) migrateLegacy() error {
 		}
 	}()
 	var add []chunkPart
+	outputs := 0
 	limit := uint64(max(1, c.workBytes/256))
 	for begin := first; begin <= last; {
 		end := min(last, begin+limit-1)
@@ -713,6 +841,7 @@ func (c *chunkDisk) migrateLegacy() error {
 				return err
 			}
 			add = append(add, p)
+			outputs++
 		}
 		next, e := m.withParts(add, nil)
 		if e != nil {
@@ -727,7 +856,11 @@ func (c *chunkDisk) migrateLegacy() error {
 	}
 	m.LegacyCount = parent.LegacyCount - 1
 	m.LegacyEnd = first - 1
-	return c.install(m, []string{path})
+	if err := c.install(m, []string{path}); err != nil {
+		return err
+	}
+	c.metrics.observePartPublication("compact", outputs)
+	return nil
 }
 
 // checkCoverage proves segment coverage from the actual sorted LSN indexes.

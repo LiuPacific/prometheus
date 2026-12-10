@@ -57,13 +57,14 @@ type StoreOptions struct {
 	QueueBytes, HeadBytes, GroupBytes int
 	GroupWait                         time.Duration
 	FlushInterval                     time.Duration
+	BackgroundConcurrency             int
 	Durability                        string
 	Registerer                        prometheus.Registerer
 }
 
 // DefaultStoreOptions returns the initial storage budgets.
 func DefaultStoreOptions() StoreOptions {
-	return StoreOptions{QueueBytes: 64 << 20, HeadBytes: 128 << 20, GroupBytes: 256 << 10, GroupWait: time.Millisecond, Durability: "wal", FlushInterval: 5 * time.Second}
+	return StoreOptions{QueueBytes: 64 << 20, HeadBytes: 128 << 20, GroupBytes: 256 << 10, GroupWait: time.Millisecond, Durability: "wal", FlushInterval: 5 * time.Second, BackgroundConcurrency: 2}
 }
 
 type logBackend interface {
@@ -138,16 +139,24 @@ type Store struct {
 	hotBytes     int
 
 	// The single commit loop owns admission, the LRU, and the background work queue.
-	storage                                                         *chunkDisk
-	active, ready                                                   chunkList
-	oldest, youngest                                                *headChunk
-	oldestUnflushed, newestUnflushed                                *headChunk
-	activeBytes, frozenBytes, workBytes, highWater                  int
-	window                                                          int64
-	haveWindow, compact, preferCompact, pressure, maintenanceFailed bool
-	directPending                                                   int
-	maintenance                                                     chan maintenanceResult
-	flushing                                                        []*headChunk
+	storage                                          *chunkDisk
+	active, ready                                    chunkList
+	readyRows, readyBytes                            int
+	readySince, lastWrite                            time.Time
+	oldest, youngest                                 *headChunk
+	oldestUnflushed, newestUnflushed                 *headChunk
+	activeBytes, frozenBytes, workBytes, highWater   int
+	window                                           int64
+	haveWindow, compact, pressure, maintenanceFailed bool
+	directPending                                    int
+	maintenance                                      chan maintenanceResult
+	jobs                                             []*maintenanceJob
+	parts                                            []*memoryPartState // Protected by indexMu.
+	pageOwners                                       map[*memoryPage]int
+	pageOwnerSlots                                   int // High-water map entries, retained until the map is emptied.
+	partBytes                                        atomic.Int64
+	partRetiredBytes                                 int
+	reclaiming, draining                             bool
 	// Serialize closing files with reads through existing views.
 	filesMu   sync.RWMutex
 	closed    bool
@@ -172,13 +181,23 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 	if opts.FlushInterval == 0 {
 		opts.FlushInterval = 5 * time.Second
 	}
+	if opts.BackgroundConcurrency == 0 {
+		opts.BackgroundConcurrency = 2
+	}
+	if opts.BackgroundConcurrency < 1 || opts.BackgroundConcurrency > 16 {
+		return nil, errors.New("Geo background concurrency must be between 1 and 16")
+	}
 	s := &Store{
 		resident: make(map[uint64]Record),
-		opts:     opts, summaries: make(map[string]*seriesSummary), workBytes: chunkWorkBytes(opts.HeadBytes),
+		opts:     opts, summaries: make(map[string]*seriesSummary), workBytes: opts.BackgroundConcurrency * chunkWorkBytes(opts.HeadBytes),
+		maintenance: make(chan maintenanceResult, opts.BackgroundConcurrency), pageOwners: make(map[*memoryPage]int),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	s.history.scratchBytes = min(64<<10, opts.HeadBytes/64)
 	s.workBytes += historyWorkers * s.history.scratchBytes
+	if s.workBytes+directBytes > opts.HeadBytes {
+		return nil, errors.New("Geo background work reservations leave no room in the Head budget")
+	}
 	if opts.Registerer != nil {
 		s.metrics = newStoreMetrics()
 	}
@@ -496,7 +515,7 @@ func (s *Store) takeAvailable(g *commitGroup) (full, closing bool) {
 
 func (s *Store) run() {
 	defer close(s.done)
-	tick := time.NewTicker(s.opts.FlushInterval)
+	tick := time.NewTicker(min(s.opts.FlushInterval, 10*time.Millisecond))
 	defer tick.Stop()
 	group := commitGroup{staged: make(map[observationID]int), newIDs: make(map[string]uint64)}
 	for {
@@ -506,7 +525,7 @@ func (s *Store) run() {
 		case result := <-s.maintenance:
 			s.finishWork(result)
 		case now := <-tick.C:
-			s.freezeThrough(now)
+			s.freezeThrough(now.Add(-s.opts.FlushInterval))
 		default:
 		}
 		if len(s.history.pending) > 0 {
@@ -517,11 +536,12 @@ func (s *Store) run() {
 		full, closing := s.takeAvailable(&group)
 		if len(group.items) == 0 {
 			if closing && len(s.history.keys) == 0 {
-				if !s.maintenanceFailed && (s.active.length != 0 || s.ready.length != 0) && s.maintenance == nil {
+				if !s.maintenanceFailed && (s.active.length != 0 || s.ready.length != 0 || len(s.parts) != 0) {
+					s.draining = true
 					s.freezeThrough(time.Time{})
-					continue
+					s.startWork()
 				}
-				if s.maintenance != nil {
+				if len(s.jobs) != 0 {
 					s.finishWork(<-s.maintenance)
 					continue
 				}
@@ -532,7 +552,7 @@ func (s *Store) run() {
 			case res := <-s.history.results:
 				s.receiveHistory(res)
 			case now := <-tick.C:
-				s.freezeThrough(now)
+				s.freezeThrough(now.Add(-s.opts.FlushInterval))
 			case result := <-s.maintenance:
 				s.finishWork(result)
 			}
@@ -651,7 +671,7 @@ func (s *Store) stage(g *commitGroup, start int) {
 				var lsn uint64
 				_ = s.visitHeadRows(r.Series, r.Time, r.Time, s.last, func(_ int64, n uint64) error { lsn = n; return nil })
 				if lsn != 0 {
-					prior, found = s.resident[lsn]
+					prior, found = s.residentRecord(lsn)
 				}
 				if !found {
 					s.history.wait(k, i, s.last, lsn)
@@ -730,7 +750,7 @@ func (s *Store) admissibleRows(rows []Record, direct bool) int {
 	if !direct {
 		return s.fittingRows(rows)
 	}
-	if s.opts.HeadBytes-s.workBytes-s.activeBytes-s.frozenBytes-s.hotBytes-int(s.retiredBytes.Load()) >= directBytes {
+	if s.opts.HeadBytes-s.usedHeadBytes() >= directBytes {
 		return 1
 	}
 	return 0
@@ -773,6 +793,17 @@ func (s *Store) publish(fresh []Record, direct bool) error {
 		}
 	}
 	if direct {
+		// Oversized queue-owned observations use the same bounded builder
+		// reservation as asynchronous work, including on tiny Head budgets.
+		for len(s.jobs) >= s.opts.BackgroundConcurrency || s.flushRunning() {
+			s.finishWork(<-s.maintenance)
+		}
+		if s.maintenanceFailed {
+			s.mu.Lock()
+			err := s.failure
+			s.mu.Unlock()
+			return err
+		}
 		w := geoWindow(fresh[0].Time)
 		current := w
 		if s.haveWindow {
@@ -813,6 +844,7 @@ func (s *Store) publish(fresh []Record, direct bool) error {
 		s.last = lsn
 	}
 	s.indexMu.Unlock()
+	s.lastWrite = time.Now()
 	s.reportHead()
 	return nil
 }

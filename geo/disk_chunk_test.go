@@ -130,7 +130,9 @@ func TestChunkDiskUpgradeAndCorruption(t *testing.T) {
 			break
 		}
 	}
-	require.EqualValues(t, 1, d.catalog.Count)
+	// Different row-count tiers may retain separate bases after convergence.
+	require.EqualValues(t, 2, d.catalog.Count)
+	require.Zero(t, d.pendingWindows(1))
 	var p chunkPart
 	for first, err := range d.catalog.parts(byName, nil) {
 		require.NoError(t, err)

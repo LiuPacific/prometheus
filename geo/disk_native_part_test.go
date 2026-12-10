@@ -115,22 +115,25 @@ func TestNativeCompactionConvertsLegacyCanonicalGeometry(t *testing.T) {
 	did, err := d.compactWindow(1)
 	require.NoError(t, err)
 	require.True(t, did)
-	var base chunkPart
-	for p, err := range d.catalog.parts(byName, nil) {
+	for d.pendingWindows(1) != 0 {
+		did, err = d.compactWindow(1)
 		require.NoError(t, err)
-		base = p
+		require.True(t, did)
 	}
-	v, err := mapChunk(d.partDir(base), base)
-	require.NoError(t, err)
 	for i, kind := range []byte{pointBody, scanBody, scanBody, opaqueBody, scanBody, scanBody} {
-		r, err := v.nativeRow(i, true)
+		part, index := diskPartForLSN(t, d, uint64(i+1))
+		v, err := mapChunk(d.partDir(part), part)
+		require.NoError(t, err)
+		r, err := v.nativeRow(index, true)
 		require.NoError(t, err)
 		require.Equal(t, kind, r.kind)
+		v.close()
 	}
-	v.close()
-	migrated, err := os.Stat(filepath.Join(d.partDir(base), scanFile(2)))
+	migratedPart, _ := diskPartForLSN(t, d, 2)
+	nativePart, _ := diskPartForLSN(t, d, 6)
+	migrated, err := os.Stat(filepath.Join(d.partDir(migratedPart), scanFile(2)))
 	require.NoError(t, err)
-	original, err := os.Stat(filepath.Join(d.partDir(base), scanFile(6)))
+	original, err := os.Stat(filepath.Join(d.partDir(nativePart), scanFile(6)))
 	require.NoError(t, err)
 
 	delta := extra(0, "new-point")
@@ -139,13 +142,11 @@ func TestNativeCompactionConvertsLegacyCanonicalGeometry(t *testing.T) {
 	did, err = d.compactWindow(1)
 	require.NoError(t, err)
 	require.True(t, did)
-	for p, err := range d.catalog.parts(byName, nil) {
+	for id, old := range map[uint64]os.FileInfo{2: migrated, 6: original} {
+		part, _ := diskPartForLSN(t, d, id)
+		now, err := os.Stat(filepath.Join(d.partDir(part), scanFile(id)))
 		require.NoError(t, err)
-		for id, old := range map[uint64]os.FileInfo{2: migrated, 6: original} {
-			now, err := os.Stat(filepath.Join(d.partDir(p), scanFile(id)))
-			require.NoError(t, err)
-			require.True(t, os.SameFile(old, now))
-		}
+		require.True(t, os.SameFile(old, now))
 	}
 	require.NoError(t, d.close())
 	d, err = openStoreDisk(dir, 1<<20, "wal", noop)

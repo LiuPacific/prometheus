@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/prometheus/prometheus/tsdb/fileutil"
 )
@@ -63,14 +64,28 @@ func (p *pointColumnWriter) writeRun(n int) error {
 }
 
 func (p *pointColumnWriter) finish() error {
+	return p.finishMeasured(nil)
+}
+
+func (p *pointColumnWriter) finishMeasured(observe func(string, time.Duration)) error {
 	if p.file == nil {
 		return nil
 	}
+	encoded := time.Now()
 	var err error
 	if n := int(p.count % pointRun); n != 0 {
 		err = p.writeRun(n)
 	}
-	err = errors.Join(err, p.out.Flush(), p.file.Sync(), p.file.Close())
+	err = errors.Join(err, p.out.Flush())
+	if observe != nil {
+		observe("encode", time.Since(encoded))
+	}
+	synced := time.Now()
+	err = errors.Join(err, p.file.Sync())
+	if observe != nil {
+		observe("fsync", time.Since(synced))
+	}
+	err = errors.Join(err, p.file.Close())
 	p.file = nil
 	return err
 }

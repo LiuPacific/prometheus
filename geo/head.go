@@ -28,8 +28,15 @@ func residentCharge(r Record) int {
 func (s *Store) residentRecord(lsn uint64) (Record, bool) {
 	s.indexMu.RLock()
 	defer s.indexMu.RUnlock()
-	row, ok := s.resident[lsn]
-	return row, ok
+	if row, ok := s.resident[lsn]; ok {
+		return row, true
+	}
+	for _, part := range s.parts {
+		if i, ok := part.part.findLSN(lsn); ok {
+			return part.part.record(i), true
+		}
+	}
+	return Record{}, false
 }
 
 type rowPin struct {
@@ -43,8 +50,7 @@ func (s *Store) pinResident(n uint64) (Record, func(), bool) {
 	s.indexMu.Lock()
 	r, ok := s.resident[n]
 	if !ok {
-		s.indexMu.Unlock()
-		return Record{}, nil, false
+		return s.pinMemoryPart(n) // Releases indexMu on both paths.
 	}
 	if ss := s.summaries[r.Series]; ss != nil && ss.latestLSN == n {
 		ss.lastRead = n
@@ -96,6 +102,7 @@ type headPage struct {
 }
 
 type headChunk struct {
+	readyAt                      time.Time
 	owner                        *seriesSummary
 	older, newer                 *headChunk // Same series, including frozen chunks.
 	prev, next                   *headChunk // Active LRU or ready queue.
@@ -193,6 +200,11 @@ func (s *Store) visitHeadRows(series string, mint, maxt int64, through uint64, v
 			return err
 		}
 	}
+	for _, part := range s.parts {
+		if err := part.part.visitSeries(series, mint, maxt, through, visit); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -210,7 +222,13 @@ func (s *Store) freeze(c *headChunk) {
 	}
 	c.bornPrev, c.bornNext = nil, nil
 	c.frozen = true
+	c.readyAt = time.Now()
+	if s.ready.length == 0 {
+		s.readySince = c.readyAt
+	}
 	s.ready.add(c)
+	s.readyRows += c.count
+	s.readyBytes += c.charge
 	s.activeBytes -= c.charge
 	s.frozenBytes += c.charge
 }
@@ -268,7 +286,7 @@ type headCursor struct {
 // Count the pages and chunk headers this commit would allocate. This also
 // accounts for repeated writes to one series within a single WAL group.
 func (s *Store) fittingRows(rows []Record) int {
-	left := s.opts.HeadBytes - s.workBytes - s.activeBytes - s.frozenBytes - s.hotBytes - int(s.retiredBytes.Load())
+	left := s.opts.HeadBytes - s.usedHeadBytes()
 	// A new chunk and a 32-key page are the two largest allocations.
 	// Most groups fit even this upper bound and need no simulation.
 	worst := max(headGrowth(0), headGrowth(headChunkRows/2))
@@ -340,161 +358,6 @@ func (s *Store) freezeThrough(cutoff time.Time) {
 	defer s.indexMu.Unlock()
 	for s.oldest != nil && (cutoff.IsZero() || !s.oldest.born.After(cutoff)) {
 		s.freeze(s.oldest)
-	}
-}
-
-type maintenanceResult struct {
-	compacted bool
-	err       error
-}
-
-// The commit loop owns all queues. Only immutable chunks cross into the
-// background worker. Disk publication precedes eviction from the Head.
-func (s *Store) startWork() {
-	if s.maintenance != nil || s.maintenanceFailed {
-		return
-	}
-	used := s.workBytes + s.activeBytes + s.frozenBytes + s.hotBytes + int(s.retiredBytes.Load())
-	high := s.opts.HeadBytes - s.opts.HeadBytes/4
-	reclaim := used >= high || s.pressure
-	if reclaim {
-		s.indexMu.Lock()
-		for n := range s.hot {
-			s.dropHot(n)
-		}
-		if c := s.oldest; c != nil {
-			s.freeze(c)
-		}
-		for s.active.first != nil && s.activeBytes+s.workBytes > s.opts.HeadBytes/5*3 {
-			s.freeze(s.active.first)
-		}
-		s.indexMu.Unlock()
-	}
-	s.pressure = false
-	if s.ready.length == 0 && !s.compact {
-		s.reportHead()
-		return
-	}
-	window := s.window
-	s.maintenance = make(chan maintenanceResult, 1)
-	ch := s.maintenance
-	if s.ready.length == 0 || s.compact && s.preferCompact && !reclaim {
-		s.preferCompact = false
-		s.compact = false
-		go func() {
-			did, err := s.storage.compactWindow(window)
-			ch <- maintenanceResult{did, err}
-		}()
-		return
-	}
-	// A batch shares one disk sync across series, with a bounded number of
-	// chunks per publication even if all hot series freeze simultaneously.
-	count := min(4096, s.ready.length)
-	s.flushing = make([]*headChunk, 0, count)
-	// Capture row references on the sole writer. Subsequent queue and Head
-	// changes cannot mutate this worker's immutable rows.
-	total := 0
-	for range count {
-		c := s.ready.first
-		if total != 0 && total+c.count > max(1, s.storage.workBytes/128) {
-			break
-		}
-		total += c.count
-		s.ready.remove(c)
-		s.flushing = append(s.flushing, c)
-		if c.window < window {
-			s.compact = true
-		}
-	}
-	rows := make([]residentRow, 0, total)
-	for _, c := range s.flushing {
-		_ = c.each(func(k headKey) error {
-			rows = append(rows, residentRow{k.lsn, s.resident[k.lsn]})
-			return nil
-		})
-	}
-	s.reportHead()
-	go func() {
-		started := time.Now()
-		err := s.storage.flushResident(rows, window)
-		if s.metrics != nil {
-			s.metrics.checkpoint.Observe(time.Since(started).Seconds())
-		}
-		ch <- maintenanceResult{err: err}
-	}()
-}
-
-func (s *Store) finishWork(result maintenanceResult) {
-	s.maintenance = nil
-	if result.err != nil {
-		s.maintenanceFailed = true
-		s.fail(result.err)
-		return
-	}
-	s.indexMu.Lock()
-	for _, c := range s.flushing {
-		if s.metrics != nil {
-			if c.unflushedPrev == nil {
-				s.oldestUnflushed = c.unflushedNext
-			} else {
-				c.unflushedPrev.unflushedNext = c.unflushedNext
-			}
-			if c.unflushedNext == nil {
-				s.newestUnflushed = c.unflushedPrev
-			} else {
-				c.unflushedNext.unflushedPrev = c.unflushedPrev
-			}
-		}
-		_ = c.each(func(k headKey) error {
-			if c.owner.lastRead == k.lsn && c.owner.latestLSN == k.lsn && s.keepHot(k.lsn) {
-				return nil
-			}
-			s.evictResident(k.lsn)
-			return nil
-		})
-		if c.newer != nil {
-			c.newer.older = c.older
-		} else {
-			c.owner.head = c.older
-		}
-		if c.older != nil {
-			c.older.newer = c.newer
-		}
-		s.frozenBytes -= c.charge
-	}
-	s.sealed = s.storage.sealedLSN()
-	s.indexMu.Unlock()
-	if s.metrics != nil {
-		s.metrics.flushed.Add(float64(len(s.flushing)))
-		if result.compacted {
-			s.metrics.compacted.Inc()
-		}
-		s.metrics.windowsPending.Set(float64(s.storage.pendingWindows(s.window)))
-	}
-	s.preferCompact = len(s.flushing) > 0
-	s.flushing = nil
-	s.compact = s.compact || result.compacted
-	s.reportHead()
-}
-
-func (s *Store) reportHead() {
-	if s.metrics == nil {
-		return
-	}
-	s.metrics.active.Set(float64(s.activeBytes))
-	s.metrics.hot.Set(float64(s.hotBytes))
-	s.metrics.frozen.Set(float64(s.frozenBytes + int(s.retiredBytes.Load())))
-	s.metrics.pending.Set(float64(s.ready.length + len(s.flushing) + s.directPending))
-	s.metrics.unflushedBytes.Set(float64(s.activeBytes + s.frozenBytes))
-	oldest := float64(0)
-	if s.oldestUnflushed != nil {
-		oldest = float64(s.oldestUnflushed.born.UnixNano()) / 1e9
-	}
-	s.metrics.oldestUnflushed.Set(oldest)
-	used := s.workBytes + s.activeBytes + s.frozenBytes + s.hotBytes + int(s.retiredBytes.Load())
-	if used > s.highWater {
-		s.highWater = used
-		s.metrics.highWater.Set(float64(used))
 	}
 }
 
