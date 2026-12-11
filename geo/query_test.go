@@ -224,6 +224,31 @@ func TestNumericAttributePresenceAndScope(t *testing.T) {
 	require.True(t, math.IsNaN(qvalues[1].Value))
 	require.NotEqual(t, math.Float64bits(staleBits), math.Float64bits(qvalues[1].Value))
 	require.True(t, math.IsInf(qvalues[2].Value, 1))
+	// The iterator projection returns the same ordered values as projecting
+	// retained geometry, including explicit zero and a normalized NaN.
+	stage, err := q.PrepareSelection(t.Context(), metricMatchers("p"), 10, &exact, nil)
+	require.NoError(t, err)
+	projected, err := stage.Projected(proto.String("v"), 3)
+	require.NoError(t, err)
+	require.Len(t, projected, len(qvalues))
+	for i := range qvalues {
+		require.True(t, labels.Equal(qvalues[i].Labels, projected[i].Labels))
+		require.Equal(t, math.Float64bits(qvalues[i].Value), math.Float64bits(projected[i].Value))
+	}
+	q.ReleaseSamples(projected)
+	stage.Close()
+	stage.Close()
+	_, err = stage.Geometry()
+	require.ErrorIs(t, err, ErrQuery)
+
+	before := q.memoryLeft
+	_, err = q.ReadProjected(t.Context(), metricMatchers("p"), 10, &exact, nil, proto.String("v"), 1)
+	require.ErrorIs(t, err, ErrQueryLimit)
+	require.Equal(t, before, q.memoryLeft)
+	// No rows exist at t=0, but the declared string field still fails validation.
+	_, err = q.ReadProjected(t.Context(), metricMatchers("p"), 0, &exact, nil, proto.String("name"), 3)
+	require.ErrorIs(t, err, ErrInvalidArgument)
+	require.Equal(t, before, q.memoryLeft)
 	q.ReleaseSamples(qvalues)
 	jsonValue, err := json.Marshal(all)
 	require.NoError(t, err)
@@ -390,6 +415,15 @@ func TestFusedFiltersShareOneMemberTraversal(t *testing.T) {
 	// One raw scan visits three members. Three gear checks and two numeric checks follow.
 	require.Equal(t, 8, DefaultQueryLimits().MaxMembers-fused.left.MaxMembers)
 	require.Equal(t, 2, DefaultQueryLimits().MaxResults-fused.left.MaxResults)
+	counted := query()
+	values, err := counted.ReadProjected(t.Context(), matches, 7, nil, filters, nil, 1)
+	require.NoError(t, err)
+	require.Len(t, values, 1)
+	require.Equal(t, 1., values[0].Value)
+	require.Equal(t, 8, DefaultQueryLimits().MaxMembers-counted.left.MaxMembers)
+	require.Equal(t, 3, DefaultQueryLimits().MaxResults-counted.left.MaxResults)
+	counted.ReleaseSamples(values)
+	require.Equal(t, DefaultQueryLimits().MaxBytes, counted.memoryLeft)
 	separate := query()
 	raw, err := separate.ReadFiltered(t.Context(), matches, 7, nil, nil)
 	require.NoError(t, err)
@@ -431,4 +465,30 @@ func TestFusedFiltersShareOneMemberTraversal(t *testing.T) {
 	require.Equal(t, 1, predicate.Index)
 	require.ErrorIs(t, err, ErrQuery)
 	require.Equal(t, DefaultQueryLimits().MaxBytes, wrong.memoryLeft)
+}
+
+func TestPointCursorReadsTypedAttributes(t *testing.T) {
+	view := ObservationView{points: []nativePoint{
+		{attrs: []nativeAttr{{name: "confidence", bits: math.Float64bits(0.9)}, {name: "region", isText: true, text: ""}}},
+		{},
+	}}
+	points := view.Points()
+	require.True(t, points.Next())
+	point := points.At()
+	confidence, ok := point.Number("confidence")
+	require.True(t, ok)
+	require.Equal(t, 0.9, confidence)
+	region, ok := point.Text("region")
+	require.True(t, ok)
+	require.Empty(t, region)
+	_, ok = point.Text("confidence")
+	require.False(t, ok)
+	_, ok = point.Number("region")
+	require.False(t, ok)
+	_, ok = point.Text("unknown")
+	require.False(t, ok)
+	require.True(t, points.Next())
+	_, ok = points.At().Text("region")
+	require.False(t, ok)
+	require.False(t, points.Next())
 }

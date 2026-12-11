@@ -25,23 +25,28 @@ import (
 	"github.com/prometheus/prometheus/geo/expr"
 	"github.com/prometheus/prometheus/geo/queryservice"
 	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 )
 
-// Observe the native query after its real execution, before the coordinator
-// can consume its result. Neither the reader nor the writer uses a test hook in production.
+// Observe native query construction or execution using the real coordinator and storage.
 type observedEngine struct {
 	promql.QueryEngine
+	before  func(context.Context, string, storage.Queryable)
 	observe func(context.Context, string, promql.Query)
 }
 
 func (e observedEngine) NewInstantQuery(ctx context.Context, data storage.Queryable, opts promql.QueryOpts, text string, at time.Time) (promql.Query, error) {
+	if e.before != nil {
+		e.before(ctx, text, data)
+	}
 	q, err := e.QueryEngine.NewInstantQuery(ctx, data, opts, text, at)
-	if err != nil {
-		return nil, err
+	if err != nil || e.observe == nil {
+		return q, err
 	}
 	return observedQuery{Query: q, after: func(c context.Context) { e.observe(c, text, q) }}, nil
 }
@@ -81,6 +86,56 @@ func carSchemas() map[string]geo.MetricSchema {
 	return map[string]geo.MetricSchema{"car_location": {Geometry: "point", DefaultCRS: "OGC:CRS84", MaxAge: &age, PointAttributes: map[string]string{"speed": "float64", "gear": "string"}}}
 }
 
+func TestGeoSlotIsReadyBeforeNativeQuery(t *testing.T) {
+	store, err := geo.Open(t.TempDir(), geo.DefaultStoreOptions())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	at := time.UnixMilli(1000)
+	putCar(t, store, at.Add(-time.Second), "A", "D", 12, .2, .4)
+	putCar(t, store, at.Add(-time.Second), "B", "D", 18, .3, .7)
+	native := promqltest.NewTestEngine(t, false, time.Minute, 100)
+	opens := 0
+	engine := observedEngine{QueryEngine: native, before: func(ctx context.Context, text string, data storage.Queryable) {
+		opens++
+		const slot = "__geo_slot_1"
+		require.Contains(t, text, slot)
+		// Inspect exactly what the outer engine can Select before it even starts.
+		qr, err := data.Querier(at.UnixMilli(), at.UnixMilli())
+		require.NoError(t, err)
+		defer qr.Close()
+		ss := qr.Select(ctx, true, nil, labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, slot))
+		got := map[string]float64{}
+		for ss.Next() {
+			s := ss.At()
+			it := s.Iterator(nil)
+			require.Equal(t, chunkenc.ValFloat, it.Next())
+			ts, value := it.At()
+			require.Equal(t, at.UnixMilli(), ts)
+			got[s.Labels().Get("car_id")] = value
+			require.Equal(t, chunkenc.ValNone, it.Next())
+			require.NoError(t, it.Err())
+		}
+		require.NoError(t, ss.Err())
+		require.Equal(t, map[string]float64{"A": 12, "B": 18}, got)
+	}}
+	limits := geo.DefaultQueryLimits()
+	s := queryservice.NewService(expr.NewParser(parser.Options{}), engine, nil,
+		func() *geo.Query { return geo.NewQuery(store.Snapshot(), carSchemas(), limits) },
+		func() queryservice.Limits { return queryservice.Limits{Timeout: time.Second, MaxSamples: 100} })
+	handler := NewQueryHandler(s, 1)
+	const query = `avg(geo_point_value(geo(car_location),"speed"))`
+	ok := mixedRequest(t.Context(), handler, query, at)
+	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
+	require.Contains(t, ok.Body.String(), `"15"`)
+	require.Equal(t, 1, opens)
+
+	// One of the two observations can be read; the native consumer must never see a partial slot.
+	limits.MaxObservations = 1
+	failed := mixedRequest(t.Context(), handler, query, at)
+	require.Equal(t, http.StatusUnprocessableEntity, failed.Code, failed.Body.String())
+	require.Equal(t, 1, opens)
+}
+
 func TestSelectByKeepsRankedObservation(t *testing.T) {
 	opts := geo.DefaultStoreOptions()
 	reg := prometheus.NewRegistry()
@@ -99,7 +154,7 @@ func TestSelectByKeepsRankedObservation(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	var calls, snapshots atomic.Int32
-	engine := observedEngine{native, func(ctx context.Context, text string, q promql.Query) {
+	engine := observedEngine{QueryEngine: native, observe: func(ctx context.Context, text string, q promql.Query) {
 		calls.Add(1)
 		if strings.HasPrefix(text, "topk") {
 			once.Do(func() {
@@ -251,7 +306,7 @@ func TestConcurrentMixedQueriesAreIsolated(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, native.Close()) })
 	entered, release := make(chan struct{}, 2), make(chan struct{})
 	active := atomic.NewBool(true)
-	engine := observedEngine{native, func(ctx context.Context, _ string, _ promql.Query) {
+	engine := observedEngine{QueryEngine: native, observe: func(ctx context.Context, _ string, _ promql.Query) {
 		if active.Load() {
 			entered <- struct{}{}
 			select {

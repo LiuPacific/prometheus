@@ -69,7 +69,7 @@ func (q *Query) project(ctx context.Context, g *GeometryResult, field string, ma
 			if len(row.Points) != 1 || row.Type != "Point" {
 				return nil, fmt.Errorf("%w: expected one Point in %s", ErrQuery, row.Labels)
 			}
-			if row.hasNumber || row.Points[0].Attrs[field] != nil {
+			if row.Points[0].Attrs[field] != nil {
 				capacity++
 			}
 			if capacity > maxSamples {
@@ -77,86 +77,34 @@ func (q *Query) project(ctx context.Context, g *GeometryResult, field string, ma
 			}
 		}
 	}
-	if capacity > maxSamples {
-		return nil, fmt.Errorf("%w: live samples", ErrQueryLimit)
-	}
-	if err := q.ReserveBytes(sampleBytes * capacity); err != nil {
+	out, err := q.newProjectionSamples(maxSamples, capacity)
+	if err != nil {
 		return nil, err
 	}
-	out := make([]Sample, 0, capacity)
-	defer func() {
-		if retErr != nil {
-			q.ReleaseSamples(out)
-		}
-	}()
-	var indexBytes int
-	defer func() { q.ReleaseBytes(indexBytes) }()
-	seen := map[string]bool{}
-	add := func(ls labels.Labels, v float64) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := spend(&q.left.MaxResults, 1, "projection samples"); err != nil {
-			return err
-		}
-		// Reserve the source size first, then refund metadata removed from the projection.
-		sourceSize := labelContentBytes(ls)
-		if err := q.ReserveBytes(sourceSize); err != nil {
-			return err
-		}
-		business := ls.DropReserved(schema.IsMetadataLabel)
-		size := labelContentBytes(business)
-		q.ReleaseBytes(sourceSize - size)
-		if err := q.ReserveBytes(64 + size*2); err != nil {
-			q.ReleaseBytes(size)
-			return err
-		}
-		indexBytes += 64 + size*2
-		key := string(business.Bytes(nil))
-		if seen[key] {
-			q.ReleaseBytes(size)
-			return fmt.Errorf("%w: duplicate projected labels %s", ErrQuery, business)
-		}
-		seen[key] = true
-		out = append(out, Sample{Labels: business, Value: v})
-		return nil
-	}
+	defer func() { out.release(retErr) }()
 	for _, o := range g.Observations {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		value := float64(len(o.Points))
-		if g.projection.count {
-			value = o.projectedNumber
-		}
 		if field != "" {
-			if g.projection.field != "" {
-				if !o.hasNumber {
-					continue
-				}
-				value = o.projectedNumber
-			} else {
-				a := o.Points[0].Attrs[field]
-				if a == nil {
-					continue
-				}
-				number, ok := a.GetValue().(*writepb.Attribute_Number)
-				if !ok {
-					return nil, fmt.Errorf("%w: %s.%s is not numeric", ErrQuery, o.Labels, field)
-				}
-				value = number.Number
+			a := o.Points[0].Attrs[field]
+			if a == nil {
+				continue
 			}
-			if math.IsNaN(value) {
-				value = math.NaN()
+			number, ok := a.GetValue().(*writepb.Attribute_Number)
+			if !ok {
+				return nil, fmt.Errorf("%w: %s.%s is not numeric", ErrQuery, o.Labels, field)
 			}
+			value = number.Number
 		}
-		if err := add(o.Labels, value); err != nil {
+		if err := out.add(ctx, o.Labels, value); err != nil {
 			return nil, err
 		}
 	}
 	if field == "" {
 		for _, ls := range g.zeroPoints {
-			if err := add(ls, 0); err != nil {
+			if err := out.add(ctx, ls, 0); err != nil {
 				return nil, err
 			}
 		}
@@ -164,7 +112,84 @@ func (q *Query) project(ctx context.Context, g *GeometryResult, field string, ma
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return out.values, nil
+}
+
+// Projection samples carry only business labels. Direct and materialized
+// geometry projections share duplicate detection and request-wide accounting.
+type projectionSamples struct {
+	query      *Query
+	maxSamples int
+	values     []Sample
+	seen       map[string]bool
+	indexBytes int
+}
+
+func (q *Query) newProjectionSamples(maxSamples, capacity int) (*projectionSamples, error) {
+	if capacity > maxSamples || capacity > math.MaxInt/sampleBytes {
+		return nil, fmt.Errorf("%w: live samples", ErrQueryLimit)
+	}
+	if err := q.ReserveBytes(sampleBytes * capacity); err != nil {
+		return nil, err
+	}
+	return &projectionSamples{
+		query: q, maxSamples: min(maxSamples, math.MaxInt/sampleBytes),
+		values: make([]Sample, 0, capacity), seen: map[string]bool{},
+	}, nil
+}
+
+func (out *projectionSamples) release(err error) {
+	out.query.ReleaseBytes(out.indexBytes)
+	if err != nil {
+		out.query.ReleaseSamples(out.values)
+	}
+}
+
+func (out *projectionSamples) add(ctx context.Context, ls labels.Labels, value float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(out.values) >= out.maxSamples {
+		return fmt.Errorf("%w: live samples", ErrQueryLimit)
+	}
+	if len(out.values) == cap(out.values) {
+		// A streaming projection learns the number of eligible rows as it goes.
+		// Both backing arrays are live while copying into the new one.
+		capacity := min(max(1, 2*cap(out.values)), out.maxSamples)
+		if err := out.query.ReserveBytes(sampleBytes * capacity); err != nil {
+			return err
+		}
+		values := make([]Sample, len(out.values), capacity)
+		copy(values, out.values)
+		out.query.ReleaseBytes(cap(out.values) * sampleBytes)
+		out.values = values
+	}
+	if err := spend(&out.query.left.MaxResults, 1, "projection samples"); err != nil {
+		return err
+	}
+	sourceSize := labelContentBytes(ls)
+	if err := out.query.ReserveBytes(sourceSize); err != nil {
+		return err
+	}
+	business := ls.DropReserved(schema.IsMetadataLabel)
+	size := labelContentBytes(business)
+	out.query.ReleaseBytes(sourceSize - size)
+	if err := out.query.ReserveBytes(64 + size*2); err != nil {
+		out.query.ReleaseBytes(size)
+		return err
+	}
+	out.indexBytes += 64 + size*2
+	key := string(business.Bytes(nil))
+	if out.seen[key] {
+		out.query.ReleaseBytes(size)
+		return fmt.Errorf("%w: duplicate projected labels %s", ErrQuery, business)
+	}
+	out.seen[key] = true
+	if math.IsNaN(value) {
+		value = math.NaN()
+	}
+	out.values = append(out.values, Sample{Labels: business.Copy(), Value: value})
+	return nil
 }
 
 // SelectBy selects original geometry rows by unique business keys in a native vector.

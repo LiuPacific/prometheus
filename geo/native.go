@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -412,7 +413,8 @@ func parseNativeBudget(raw []byte, maxMembers int, layout *nativeLayout, reserve
 }
 
 func validateNativeAttrs(attrs []nativeAttr, fields map[string]string, observation bool) error {
-	for _, a := range attrs {
+	for i := range attrs {
+		a := &attrs[i]
 		expected := fields[a.name]
 		if observation && a.name == "crs" {
 			expected = "string"
@@ -552,10 +554,15 @@ func (r Record) appendNativeBody(dst []byte) []byte {
 	return dst
 }
 
-func findNativeAttr(attrs []nativeAttr, name string) (nativeAttr, bool) {
-	i, ok := slices.BinarySearchFunc(attrs, name, func(v nativeAttr, s string) int { return strings.Compare(v.name, s) })
-	if !ok {
-		return nativeAttr{}, false
+func findNativeAttr(attrs []nativeAttr, name string) (*nativeAttr, bool) {
+	// A small member often stores its queried field first. Avoid a binary
+	// search and copying comparator arguments when it already matches.
+	if len(attrs) > 0 && attrs[0].name == name {
+		return &attrs[0], true
 	}
-	return attrs[i], true
+	i, ok := sort.Find(len(attrs), func(i int) int { return strings.Compare(name, attrs[i].name) })
+	if !ok {
+		return nil, false
+	}
+	return &attrs[i], true
 }

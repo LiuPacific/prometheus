@@ -111,10 +111,12 @@ func (plan filterPlan) matches(ctx context.Context, q *Query, row *Observation, 
 // Native members are tested in place. Only selected members acquire an
 // independently owned attribute map for the query result.
 func (plan filterPlan) matchesAttrs(ctx context.Context, q *Query, row *Observation, point QueryPoint, attrs []nativeAttr) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
+	if len(plan.members) == 0 {
+		err := ctx.Err()
+		return err == nil, err
 	}
-	for i, p := range plan.members {
+	for i := range plan.members {
+		p := &plan.members[i]
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -196,7 +198,7 @@ func (g *GeometryResult) finishRow(row Observation, owns bool) error {
 	if err := spend(&g.query.left.MaxResults, 1, "geometry rows"); err != nil {
 		return err
 	}
-	if row.Type == "Point" && len(row.Points) == 0 && (!g.projection.count || row.projectedNumber == 0) {
+	if row.Type == "Point" && len(row.Points) == 0 {
 		if err := g.reserve(48); err != nil {
 			return err
 		}

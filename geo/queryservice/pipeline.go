@@ -64,19 +64,24 @@ func (e *execution) pipeline(ctx context.Context, root *expr.Node) (*stageValue,
 	var err error
 	owned := true
 	if (base.Op == "geo" || base.Op == "geo_latest") && (base == root || e.uses[base] == 1) {
+		prepared, prepareErr := e.query.PrepareSelection(ctx, base.Matchers, e.at.UnixMilli(), base.MaxAgeMS, predicates)
+		if prepareErr != nil {
+			return nil, pipelineError(base, nodes, prepareErr)
+		}
+		defer prepared.Close()
 		if project {
 			var field *string
 			if root.Op == "geo_point_value" {
 				field = &root.Field
 			}
 			var samples []geo.Sample
-			samples, err = e.query.ReadProjected(ctx, base.Matchers, e.at.UnixMilli(), base.MaxAgeMS, predicates, field, (e.limits.MaxSamples-e.live)/2)
+			samples, err = prepared.Projected(field, (e.limits.MaxSamples-e.live)/2)
 			if err == nil {
 				defer e.query.ReleaseSamples(samples)
 				return e.vector(samples)
 			}
 		} else {
-			g, err = e.query.ReadFiltered(ctx, base.Matchers, e.at.UnixMilli(), base.MaxAgeMS, predicates)
+			g, err = prepared.Geometry()
 		}
 	} else {
 		input, depErr := e.eval(ctx, base)
@@ -92,11 +97,7 @@ func (e *execution) pipeline(ctx context.Context, root *expr.Node) (*stageValue,
 		}
 	}
 	if err != nil {
-		var p *geo.PredicateError
-		if errors.As(err, &p) && p.Index >= 0 && p.Index < len(nodes) {
-			return nil, atNode(nodes[p.Index], err)
-		}
-		return nil, atNode(base, err)
+		return nil, pipelineError(base, nodes, err)
 	}
 	if !project {
 		return &stageValue{geometry: g}, nil
@@ -109,6 +110,14 @@ func (e *execution) pipeline(ctx context.Context, root *expr.Node) (*stageValue,
 		return nil, atNode(root, err)
 	}
 	return v, nil
+}
+
+func pipelineError(base *expr.Node, predicates []*expr.Node, err error) error {
+	var p *geo.PredicateError
+	if errors.As(err, &p) && p.Index >= 0 && p.Index < len(predicates) {
+		return atNode(predicates[p.Index], err)
+	}
+	return atNode(base, err)
 }
 
 func (e *execution) project(ctx context.Context, n *expr.Node, g *geo.GeometryResult) (*stageValue, error) {
