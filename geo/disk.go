@@ -35,6 +35,7 @@ const frameHeader = 28
 // A segment begins at a group boundary. Only uncheckpointed frames occupy
 // space in the in-memory offset table.
 type walSegment struct {
+	streamed  bool // A logical segment with four physical WAL streams.
 	first     uint64
 	bytes     int64
 	torn      bool // Incomplete source tail, retained until the new root is durable.
@@ -180,10 +181,6 @@ func openDiskFormat(dir string, recoverRecord func(uint64, Record) error, chunks
 			}
 		}
 	}
-	entries, err := os.ReadDir(filepath.Join(dir, "wal"))
-	if err != nil {
-		return nil, err
-	}
 	sealed := d.last
 	if chunks != nil {
 		if err = chunks.validateParts(recoverRecord); err != nil {
@@ -196,6 +193,16 @@ func openDiskFormat(dir string, recoverRecord func(uint64, Record) error, chunks
 		if chunks.nativeFormat && !chunks.catalog.WALActive {
 			d.last = max(d.last, chunks.maxPersisted)
 		}
+		if err = cleanupWALStreams(filepath.Join(dir, "wal")); err != nil {
+			return nil, err
+		}
+		if err = recoverWALStreams(dir, sealed, chunks.maxPersisted); err != nil {
+			return nil, err
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "wal"))
+	if err != nil {
+		return nil, err
 	}
 	for i, e := range entries {
 		first, err := strconv.ParseUint(e.Name(), 10, 64)
@@ -719,6 +726,15 @@ func (d *disk) appendFrames(first uint64, records []Record) error {
 	if err != nil {
 		return err
 	}
+	if d.metrics != nil {
+		d.metrics.walWriterSyncs.WithLabelValues("0").Inc()
+	}
+	d.recordGroup(active, first, records, off-begin, frameOffsets)
+	return nil
+}
+
+// Both serial and pipelined writers publish offsets only after durability.
+func (d *disk) recordGroup(active *walSegment, first uint64, records []Record, size int64, frameOffsets []int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.v3 != nil {
@@ -731,14 +747,13 @@ func (d *disk) appendFrames(first uint64, records []Record) error {
 	}
 	active.offsets = append(active.offsets, frameOffsets...)
 	active.count += uint64(len(records))
-	active.bytes += off - begin
+	active.bytes += size
 	if m := d.metrics; m != nil {
 		m.groupObservations.Observe(float64(len(records)))
-		m.groupBytes.Observe(float64(off - begin))
-		m.walBytes.Add(float64(off - begin))
+		m.groupBytes.Observe(float64(size))
+		m.walBytes.Add(float64(size))
 	}
 	d.last += uint64(len(records))
-	return nil
 }
 
 func (d *disk) readRecord(lsn uint64) (Record, error) {
@@ -783,12 +798,7 @@ func (d *disk) readQueryRecord(ctx context.Context, lsn uint64, q *Query) (Recor
 		return Record{}, 0, errWALReclaimed
 	}
 	s := d.segments[i]
-	off, err := s.offset(lsn)
-	if err != nil {
-		d.mu.RUnlock()
-		return Record{}, 0, err
-	}
-	f, err := os.Open(s.path)
+	f, off, err := s.openFrame(lsn)
 	d.mu.RUnlock()
 	if err != nil {
 		return Record{}, 0, err

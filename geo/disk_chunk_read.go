@@ -26,6 +26,11 @@ func (c *chunkDisk) verifyCoveredSegment(path string, first, end uint64) error {
 	}
 	defer view.Close()
 	data := view.Bytes()
+	// A crash during reclamation can leave a marker for a segment
+	// already covered in full by the durable native catalog.
+	if c.nativeFormat && first <= end && string(data) == walStreamMarker {
+		return nil
+	}
 	if first <= legacyEnd(c.catalog) {
 		data, first, err = c.verifyLegacyOverlap(data, first)
 		if err != nil {
@@ -123,12 +128,7 @@ func (c *chunkDisk) readQueryRecord(ctx context.Context, n uint64, q *Query) (Re
 	i := sort.Search(len(c.segments), func(i int) bool { return c.segments[i].first > n }) - 1
 	if (q == nil || !c.nativeFormat) && i >= 0 && n-c.segments[i].first < c.segments[i].count {
 		s := c.segments[i]
-		off, err := s.offset(n)
-		if err != nil {
-			c.mu.RUnlock()
-			return Record{}, 0, err
-		}
-		f, err := os.Open(s.path)
+		f, off, err := s.openFrame(n)
 		limit := s.bytes
 		c.mu.RUnlock()
 		if err != nil {

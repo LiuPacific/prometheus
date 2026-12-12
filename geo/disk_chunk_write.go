@@ -501,7 +501,7 @@ func (c *chunkDisk) publish(add []chunkPart, remove map[string]bool, counts map[
 		if c.metrics != nil {
 			c.metrics.walBytes.Sub(float64(s.bytes))
 		}
-		if err := errors.Join(s.locations.Close(), os.Remove(s.locations.Name()), os.Remove(s.path)); err != nil {
+		if err := errors.Join(s.locations.Close(), os.Remove(s.locations.Name()), s.removeFiles()); err != nil {
 			return err
 		}
 	}

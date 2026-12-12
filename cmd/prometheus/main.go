@@ -523,6 +523,8 @@ func main() {
 	geoDefaults := geo.DefaultStoreOptions()
 	serverOnlyFlag(a, "storage.geo.durability", "Acknowledge Geo writes after WAL sync (wal), or after publication in queryable memory (memory).").
 		Default(geoDefaults.Durability).EnumVar(&cfg.geoStoreOpts.Durability, "wal", "memory")
+	serverOnlyFlag(a, "storage.geo.wal-writers", "Geo WAL writers: 4 with double buffering or 1 for serial writes. Ignored in memory mode.").
+		Default(strconv.Itoa(geoDefaults.WALWriters)).IntVar(&cfg.geoStoreOpts.WALWriters)
 	serverOnlyFlag(a, "storage.geo.flush-interval", "Scheduling target for flushing unpersisted Geo observations to disk.").
 		Default(geoDefaults.FlushInterval.String()).DurationVar(&cfg.geoStoreOpts.FlushInterval)
 	serverOnlyFlag(a, "storage.geo.background-concurrency", "Maximum concurrent Geo memory and disk build tasks.").
@@ -754,6 +756,10 @@ func main() {
 		os.Exit(3)
 	}
 
+	if cfg.geoEnabled && cfg.geoStoreOpts.WALWriters != 1 && cfg.geoStoreOpts.WALWriters != 4 {
+		fmt.Fprintln(os.Stderr, "--storage.geo.wal-writers must be 1 or 4")
+		os.Exit(2)
+	}
 	if cfg.geoConfigFile != "" && !cfg.geoEnabled {
 		fmt.Fprintln(os.Stderr, "--geo.config.file requires --web.enable-geo-receiver")
 		os.Exit(2)

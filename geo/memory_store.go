@@ -57,7 +57,7 @@ type maintenanceResult struct {
 }
 
 func (s *Store) usedHeadBytes() int {
-	return s.workBytes + s.activeBytes + s.frozenBytes + s.hotBytes + int(s.retiredBytes.Load()+s.partBytes.Load())
+	return s.walReserved + s.workBytes + s.activeBytes + s.frozenBytes + s.hotBytes + int(s.retiredBytes.Load()+s.partBytes.Load())
 }
 
 // indexMu is held by callers of these reference-accounting methods. The part

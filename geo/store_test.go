@@ -110,7 +110,9 @@ func TestStoreAdmissionAndDurability(t *testing.T) {
 }
 
 func TestStoreGroupCommitAndConflicts(t *testing.T) {
-	s, err := Open(t.TempDir(), DefaultStoreOptions())
+	opts := DefaultStoreOptions()
+	opts.WALWriters = 1 // This fixture intercepts the serial append.
+	s, err := Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	log := s.log
@@ -164,6 +166,7 @@ func TestHTTPRequestsShareDurableGroup(t *testing.T) {
 			require.NoError(t, err)
 
 			opts := DefaultStoreOptions()
+			opts.WALWriters = 1 // Exercise the serial append interceptor.
 			// The target fits exactly two observations but only one full label definition.
 			// A long wait prevents the first request from opening a WAL group alone.
 			opts.GroupBytes = walRecordSize(first, true) + walRecordSize(second, false)
@@ -241,7 +244,9 @@ func TestHTTPRequestsShareDurableGroup(t *testing.T) {
 }
 
 func TestStoreSyncErrorStopsPublication(t *testing.T) {
-	s, err := Open(t.TempDir(), DefaultStoreOptions())
+	opts := DefaultStoreOptions()
+	opts.WALWriters = 1 // This fixture intercepts the serial append.
+	s, err := Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	failed := errors.New("WAL sync failed")
 	s.log = interceptAppend{s.log, func(uint64, []Record) error { return failed }}

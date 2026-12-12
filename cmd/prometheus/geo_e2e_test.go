@@ -132,11 +132,11 @@ func TestGeoWriteAndRecover(t *testing.T) {
 	req.Header.Set("Content-Encoding", "snappy")
 	require.NoError(t, req.Write(conn))
 	require.Eventually(t, func() bool {
-		files, err := os.ReadDir(filepath.Join(data, "wal"))
+		files, err := filepath.Glob(filepath.Join(data, "wal", "*.streams", "0"))
 		if err != nil || len(files) == 0 {
 			return false
 		}
-		f, err := files[0].Info()
+		f, err := os.Stat(files[0])
 		return err == nil && f.Size() > 0
 	}, 5*time.Second, 5*time.Millisecond)
 	require.NoError(t, conn.Close())

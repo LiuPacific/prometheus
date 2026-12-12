@@ -54,6 +54,9 @@ func (r Record) size() int { return len(r.Series) + len(r.Body) + r.nativeBytes(
 
 // StoreOptions specifies the byte budgets and maximum group commit delay.
 type StoreOptions struct {
+	// WALWriters selects serial (1) or double-buffered (4) WAL commits.
+	// A zero value preserves serial writes for callers using struct literals.
+	WALWriters                        int
 	QueueBytes, HeadBytes, GroupBytes int
 	GroupWait                         time.Duration
 	FlushInterval                     time.Duration
@@ -64,7 +67,7 @@ type StoreOptions struct {
 
 // DefaultStoreOptions returns the initial storage budgets.
 func DefaultStoreOptions() StoreOptions {
-	return StoreOptions{QueueBytes: 64 << 20, HeadBytes: 128 << 20, GroupBytes: 256 << 10, GroupWait: time.Millisecond, Durability: "wal", FlushInterval: 5 * time.Second, BackgroundConcurrency: 2}
+	return StoreOptions{WALWriters: walStreamCount, QueueBytes: 64 << 20, HeadBytes: 128 << 20, GroupBytes: 256 << 10, GroupWait: time.Millisecond, Durability: "wal", FlushInterval: 5 * time.Second, BackgroundConcurrency: 2}
 }
 
 type logBackend interface {
@@ -114,10 +117,12 @@ type seriesSummary struct {
 
 // Store serializes durable commits and publishes their sequence numbers to readers.
 type Store struct {
-	history historyQueue
-	opts    StoreOptions
-	log     logBackend
-	metrics *storeMetrics
+	pipeline    *walPipeline
+	walReserved int // Worst-case Head growth for dispatched WAL groups.
+	history     historyQueue
+	opts        StoreOptions
+	log         logBackend
+	metrics     *storeMetrics
 
 	mu           sync.Mutex
 	queues       [2][]*item
@@ -174,6 +179,12 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 	}
 	if opts.Durability != "memory" && opts.Durability != "wal" {
 		return nil, fmt.Errorf("unknown Geo durability %q", opts.Durability)
+	}
+	if opts.WALWriters == 0 {
+		opts.WALWriters = 1
+	}
+	if opts.WALWriters != 1 && opts.WALWriters != walStreamCount {
+		return nil, fmt.Errorf("Geo WAL writers must be 1 or %d", walStreamCount)
 	}
 	if opts.FlushInterval < 0 {
 		return nil, errors.New("negative Geo flush interval")
@@ -245,6 +256,9 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 		if err := opts.Registerer.Register(s.metrics.registry); err != nil {
 			return nil, errors.Join(err, d.close())
 		}
+	}
+	if opts.Durability == "wal" && opts.WALWriters == walStreamCount {
+		s.pipeline = newWALPipeline(d.disk)
 	}
 	go s.run()
 	return s, nil
@@ -446,6 +460,10 @@ type commitGroup struct {
 	oldest time.Time
 }
 
+func newCommitGroup() commitGroup {
+	return commitGroup{staged: make(map[observationID]int), newIDs: make(map[string]uint64)}
+}
+
 func (g *commitGroup) reset() {
 	clear(g.items)
 	g.items = g.items[:0]
@@ -515,9 +533,12 @@ func (s *Store) takeAvailable(g *commitGroup) (full, closing bool) {
 
 func (s *Store) run() {
 	defer close(s.done)
+	if s.pipeline != nil {
+		defer s.pipeline.close(s)
+	}
 	tick := time.NewTicker(min(s.opts.FlushInterval, 10*time.Millisecond))
 	defer tick.Stop()
-	group := commitGroup{staged: make(map[observationID]int), newIDs: make(map[string]uint64)}
+	group := newCommitGroup()
 	for {
 		select {
 		case res := <-s.history.results:
@@ -532,9 +553,16 @@ func (s *Store) run() {
 			s.startHistory()
 		}
 		s.startWork()
+		if s.pipeline != nil {
+			s.pipeline.retireReady(s)
+		}
 		start := len(group.items)
 		full, closing := s.takeAvailable(&group)
 		if len(group.items) == 0 {
+			if closing && s.pipeline.firstDone() != nil {
+				s.pipeline.drain(s)
+				continue
+			}
 			if closing && len(s.history.keys) == 0 {
 				if !s.maintenanceFailed && (s.active.length != 0 || s.ready.length != 0 || len(s.parts) != 0) {
 					s.draining = true
@@ -549,6 +577,7 @@ func (s *Store) run() {
 			}
 			select {
 			case <-s.wake:
+			case <-s.pipeline.firstDone():
 			case res := <-s.history.results:
 				s.receiveHistory(res)
 			case now := <-tick.C:
@@ -557,6 +586,9 @@ func (s *Store) run() {
 				s.finishWork(result)
 			}
 			continue
+		}
+		if s.pipeline != nil {
+			s.pipeline.beforeStage(s, group.items[start:])
 		}
 		s.mu.Lock()
 		err := s.failure
@@ -583,11 +615,16 @@ func (s *Store) run() {
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
+			case <-s.pipeline.firstDone():
 			case <-s.wake:
 			case result := <-s.maintenance:
 				s.finishWork(result)
 			}
 			timer.Stop()
+			continue
+		}
+		if s.pipeline != nil {
+			s.pipeline.submit(s, &group)
 			continue
 		}
 		s.publishGroup(&group)
@@ -647,7 +684,7 @@ func (s *Store) stage(g *commitGroup, start int) {
 		} else {
 			r.SeriesID = g.newIDs[r.Series]
 			if r.SeriesID == 0 {
-				r.SeriesID = s.last + uint64(len(g.fresh)) + 1
+				r.SeriesID = s.assignedLSN() + uint64(len(g.fresh)) + 1
 				g.newIDs[r.Series] = r.SeriesID
 			}
 		}
@@ -689,7 +726,7 @@ func (s *Store) stage(g *commitGroup, start int) {
 		}
 		i.fresh = true
 		g.staged[k] = len(g.fresh)
-		g.bytes += walRecordSize(r, r.SeriesID == s.last+uint64(len(g.fresh))+1)
+		g.bytes += walRecordSize(r, r.SeriesID == s.assignedLSN()+uint64(len(g.fresh))+1)
 		g.fresh = append(g.fresh, r)
 	}
 	clear(g.items[len(selected):])
@@ -787,7 +824,11 @@ func (s *Store) waitForHead(rows []Record, direct bool, deadline time.Time) (int
 
 func (s *Store) publish(fresh []Record, direct bool) error {
 	first := s.last + 1
-	if s.opts.Durability == "wal" {
+	if s.pipeline != nil {
+		if err := s.pipeline.appendAdmitted(s, fresh); err != nil {
+			return err
+		}
+	} else if s.opts.Durability == "wal" {
 		if err := s.log.appendGroup(first, fresh); err != nil {
 			return err
 		}
@@ -824,6 +865,12 @@ func (s *Store) publish(fresh []Record, direct bool) error {
 			s.metrics.flushed.Inc()
 		}
 	}
+	s.publishResident(fresh, direct)
+	return nil
+}
+
+func (s *Store) publishResident(fresh []Record, direct bool) {
+	first := s.last + 1
 	s.indexMu.Lock()
 	for n, r := range fresh {
 		lsn := first + uint64(n)
@@ -846,7 +893,6 @@ func (s *Store) publish(fresh []Record, direct bool) error {
 	s.indexMu.Unlock()
 	s.lastWrite = time.Now()
 	s.reportHead()
-	return nil
 }
 
 func (s *Store) observeConfirmed(group []*item) {

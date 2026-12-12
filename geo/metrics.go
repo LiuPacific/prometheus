@@ -17,6 +17,7 @@ type geometryMetrics struct {
 }
 
 type storeMetrics struct {
+	walWriterSyncs                                                *prometheus.CounterVec
 	hot                                                           prometheus.Gauge
 	registry                                                      *prometheus.Registry
 	point, scan                                                   geometryMetrics
@@ -67,6 +68,7 @@ func newStoreMetrics() *storeMetrics {
 		outputs.WithLabelValues(operation)
 	}
 	return &storeMetrics{
+		walWriterSyncs:         f.NewCounterVec(prometheus.CounterOpts{Name: "wal_writer_syncs_total", Help: "Successful Geo WAL data syncs by writer."}, []string{"writer"}),
 		partPublications:       publications,
 		partOutputs:            outputs,
 		storageStage:           f.NewHistogramVec(prometheus.HistogramOpts{Name: "storage_stage_duration_seconds", Help: "Wall time spent in an individual storage stage, by operation and stage. Concurrent observations may overlap.", Buckets: seconds}, []string{"operation", "stage"}),

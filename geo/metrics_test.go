@@ -75,7 +75,7 @@ func TestGeoMetricsMixedCommitAndRecovery(t *testing.T) {
 	group := geoMetric(t, reg, "wal_group_observations").GetHistogram()
 	require.Equal(t, uint64(1), group.GetSampleCount())
 	require.Equal(t, 3., group.GetSampleSum())
-	actual, err := os.Stat(filepath.Join(dir, "wal", walName(1)))
+	actual, err := os.Stat(walStreamPath(filepath.Join(dir, "wal", walName(1)), 0))
 	require.NoError(t, err)
 	require.Equal(t, float64(actual.Size()), geoMetric(t, reg, "wal_group_bytes").GetHistogram().GetSampleSum())
 	require.Equal(t, float64(actual.Size()), geoMetric(t, reg, "wal_uncheckpointed_bytes").GetGauge().GetValue())
@@ -148,6 +148,7 @@ func TestGeoMetricsRejectionsAndQueries(t *testing.T) {
 func TestGeoMetricsPendingSyncFailure(t *testing.T) {
 	rows := storageRecords(t)
 	opts := DefaultStoreOptions()
+	opts.WALWriters = 1 // Exercise the serial append interceptor.
 	reg := prometheus.NewPedanticRegistry()
 	opts.Registerer = reg
 	opts.QueueBytes = rows[1].size()
