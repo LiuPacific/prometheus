@@ -63,9 +63,10 @@ func (p *walPlan) add(first uint64, batch []Record) error {
 		return err
 	}
 	defs := 0
-	for j, r := range batch {
-		if r.SeriesID == first+uint64(j) {
-			defs += unsignedSize(uint64(len(r.Series))) + len(r.Series)
+	for j := range batch {
+		if batch[j].SeriesID == first+uint64(j) {
+			n := len(batch[j].Series)
+			defs += unsignedSize(uint64(n)) + n
 		}
 	}
 	size += columnWALHeader + columnWALFooter + 8 + defs
@@ -78,7 +79,8 @@ func (p *walPlan) add(first uint64, batch []Record) error {
 
 // The encoding block can stream a single large observation in pieces.
 type walBuffer struct {
-	refs                          int // Queued frames still using this block, protected by walLane.mu.
+	elastic                       bool // Only extra slots can be returned to the pool.
+	refs                          int  // Queued frames still using this block, protected by walLane.mu.
 	stats                         *bufferSyncStats
 	fit                           bool
 	saved                         int
@@ -88,7 +90,7 @@ type walBuffer struct {
 	sum                           uint32
 	checksumming                  bool
 	overflow, refills             prometheus.Counter
-	highWater                     prometheus.Gauge
+	highWater, capacity           prometheus.Gauge
 }
 
 // Only the writer advances synchronization counters. It can finish
@@ -103,7 +105,8 @@ func newWALBuffer(size, id, slot int, m *storeMetrics) walBuffer {
 	b := walBuffer{data: make([]byte, size)}
 	if m != nil {
 		a, c := strconv.Itoa(id), strconv.Itoa(slot)
-		m.slotCapacity.WithLabelValues(a, c).Set(float64(cap(b.data)))
+		b.capacity = m.slotCapacity.WithLabelValues(a, c)
+		b.capacity.Set(float64(cap(b.data)))
 		b.stats = &bufferSyncStats{capacity: size}
 		b.stats.frames = m.slotFrames.WithLabelValues(a, c)
 		b.stats.rows = m.slotRows.WithLabelValues(a, c)
@@ -195,15 +198,16 @@ func (b *walBuffer) encode(file io.Writer, plan walPlan, first, slot, storeID, s
 	if _, err := b.Write(h[:8]); err != nil {
 		return err
 	}
-	for i, r := range batch {
-		if r.SeriesID != n+uint64(i) {
+	for i := range batch {
+		if batch[i].SeriesID != n+uint64(i) {
 			continue
 		}
-		k := binary.PutUvarint(h[:], uint64(len(r.Series)))
+		name := batch[i].Series
+		k := binary.PutUvarint(h[:], uint64(len(name)))
 		if _, err := b.Write(h[:k]); err != nil {
 			return err
 		}
-		if _, err := b.Write(columnStringBytes(r.Series)); err != nil {
+		if _, err := b.Write(columnStringBytes(name)); err != nil {
 			return err
 		}
 	}

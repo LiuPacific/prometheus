@@ -25,7 +25,7 @@ func (b *ledger) cacheBlock(block *queueBlock) {
 	}
 	charge := idleBlockBytes(n)
 	a := b.accounts[queueStage]
-	if charge+b.blocks.bytes > a.limit/16 || charge > a.left() || charge > b.free() {
+	if charge+b.blocks.bytes > b.goal(queueStage)/16 || charge > b.goal(queueStage)-a.used() || charge > b.free() {
 		return
 	}
 	b.private(queueStage, charge)

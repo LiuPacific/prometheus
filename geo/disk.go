@@ -43,6 +43,22 @@ type disk struct {
 	afterDirectorySync  func(string, time.Duration)
 }
 
+// Charge each recovered dictionary entry before copying a borrowed
+// name into the permanent map. WAL and block preflight share this gate.
+func (b *ledger) recoverDefinition(n uint64, name string) error {
+	if b == nil || !b.recovering {
+		return nil
+	}
+	need := definitionBytes(name)
+	if b.take(metadataStage, need) {
+		return nil
+	}
+	b.mu.Lock()
+	have := min(b.room(metadataStage), b.longRoom(metadataStage))
+	b.mu.Unlock()
+	return fmt.Errorf("%w: Geo recovery metadata at LSN %d needs %d bytes, have %d (short by %d)", ErrSeriesLimit, n, need, have, max(0, need-have))
+}
+
 // Lock the directory itself. Opening an unknown, damaged or locked directory
 // must not create even a lock file or a scratch directory inside it.
 func openGeoDisk(dir string, o StoreOptions, budget *ledger, recoverRecord func(uint64, Record) error) (_ *chunkDisk, err error) {
@@ -62,6 +78,7 @@ func openGeoDisk(dir string, o StoreOptions, budget *ledger, recoverRecord func(
 	}
 	d := &disk{dir: dir, lock: lock, seriesNames: make(map[uint64]string)}
 	c := &chunkDisk{disk: d, budget: budget, workBytes: o.FlushWorkBytes, openFiles: o.FlushOpenFiles, durability: o.Durability}
+	c.parallelPartSync = o.FlushConcurrency > 1
 	defer func() {
 		if c.replaySource != nil {
 			c.replaySource.close()
@@ -112,6 +129,9 @@ func openGeoDisk(dir string, o StoreOptions, budget *ledger, recoverRecord func(
 			return fmt.Errorf("inconsistent Geo series identity at LSN %d", n)
 		}
 		if !ok {
+			if err := budget.recoverDefinition(n, r.Series); err != nil {
+				return err
+			}
 			// A disk label is borrowed from mmap only for this visit.
 			r.Series = strings.Clone(r.Series)
 			d.seriesNames[r.SeriesID] = r.Series

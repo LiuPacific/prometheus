@@ -183,25 +183,46 @@ func (b *stagedChunk) close() {
 	}
 }
 
+func (c *chunkDisk) syncPartFile(f *os.File) error {
+	started := time.Now()
+	err := f.Sync()
+	c.metrics.observeStorageStage("flush", "fsync", started)
+	return errors.Join(err, f.Close())
+}
+
+// The two immutable files have no ordering dependency on each other.
+// Join both syncs (including on failure) before syncing the directory.
+// The single publisher borrows only the two already admitted handles.
 func (b *stagedChunk) sync(c *chunkDisk) error {
 	if b.files[0] == nil {
 		return errors.New("closed staged Geo part")
 	}
-	defer b.close()
-	for i, f := range b.files {
-		if f == nil {
-			continue
+	index, columns := b.files[0], b.files[1]
+	b.files = [2]*os.File{}
+	var done chan error
+	if columns != nil && c.parallelPartSync {
+		done = make(chan error, 1)
+		go func() { done <- c.syncPartFile(columns) }()
+	}
+	err := c.syncPartFile(index)
+	if err == nil && c.afterSealStep != nil {
+		c.afterSealStep("part-index-synced")
+	}
+	if columns != nil {
+		switch {
+		case done != nil:
+			err = errors.Join(err, <-done)
+		case err == nil:
+			err = c.syncPartFile(columns)
+		default:
+			err = errors.Join(err, columns.Close())
 		}
-		started := time.Now()
-		err := f.Sync()
-		c.metrics.observeStorageStage("flush", "fsync", started)
-		b.files[i] = nil
-		if err = errors.Join(err, f.Close()); err != nil {
-			return err
+		if err == nil && c.afterSealStep != nil {
+			c.afterSealStep("part-columns-synced")
 		}
-		if c.afterSealStep != nil {
-			c.afterSealStep([2]string{"part-index-synced", "part-columns-synced"}[i])
-		}
+	}
+	if err != nil {
+		return err
 	}
 	if err := c.syncPartDirectory("flush", c.partDir(b.part)); err != nil {
 		return err

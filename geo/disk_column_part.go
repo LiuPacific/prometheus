@@ -5,6 +5,7 @@ package geo
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -80,7 +81,7 @@ func (v *mappedChunk) columnPage(ref diskPageRef, verify bool) ([]byte, error) {
 				return nil, err
 			}
 		}
-		m, err := v.mappings.open(filepath.Join(v.dir, columnFile(ref.segment)))
+		m, generation, err := v.mappings.openGeneration(filepath.Join(v.dir, columnFile(ref.segment)))
 		if err != nil {
 			return nil, err
 		}
@@ -88,7 +89,7 @@ func (v *mappedChunk) columnPage(ref diskPageRef, verify bool) ([]byte, error) {
 		if len(head) < 24 || string(head[:4]) != "GC28" || little.Uint64(head[4:]) != v.p.StoreID || little.Uint64(head[12:]) != ref.segment || little.Uint32(head[20:]) != crc32.Checksum(head[:20], checksums) {
 			return nil, errors.Join(errNativePart, v.mappings.release(m))
 		}
-		v.segmentID, v.segment = ref.segment, m
+		v.segmentID, v.segment, v.segmentGeneration = ref.segment, m, generation
 	}
 	b := v.segment.Bytes()
 	if ref.offset < 24 || ref.offset > uint64(len(b)) || ref.size > uint64(len(b))-ref.offset {
@@ -144,7 +145,7 @@ func (v *mappedChunk) borrowColumnRow(row nativePartRow) (Record, error) {
 	return r, nil
 }
 
-func (v *mappedChunk) projectColumnRow(row nativePartRow, q *Query) (Record, int, error) {
+func (v *mappedChunk) projectColumnRow(ctx context.Context, row nativePartRow, q *Query) (Record, int, error) {
 	ref := row.column
 	b, err := v.columnPage(ref.diskPageRef, false)
 	if err != nil {
@@ -159,18 +160,37 @@ func (v *mappedChunk) projectColumnRow(row nativePartRow, q *Query) (Record, int
 		}
 	}
 	var r Record
-	if pagedColumnScan(b) {
+	var read columnCacheRead
+	switch {
+	case pagedColumnScan(b):
 		r, err = readColumnScan(b, row, q)
-	} else {
+	case row.kind == pointBody && q != nil && q.archiveSeries != "" && q.view.s.budget != nil:
+		read.b, read.q = q.view.s.budget, q
+		read.page = columnBlockKey{store: v.p.StoreID, generation: v.segmentGeneration, page: ref.diskPageRef}
+		var rows []Record
+		rows, err = readColumnSlice(b, int(ref.index), int(ref.index)+1, columnReader{q: q, cache: &read})
+		if err == nil {
+			r = rows[0]
+		}
+	default:
 		r, err = decodeColumnRow(b, int(ref.index), q)
+	}
+	if err == nil {
+		err = checkColumnRecord(row, r)
+	}
+	if read.n != 0 {
+		read.finish(err == nil && ctx.Err() == nil && v.mappings.current(v.segment, v.segmentGeneration))
 	}
 	if err != nil {
 		return Record{}, 0, err
 	}
-	if err := checkColumnRecord(row, r); err != nil {
-		return Record{}, 0, err
+	// A query already owns its candidate key. Only reuse it after checking
+	// the mapped dictionary; a mismatch must still reach readCandidate.
+	if q != nil && q.archiveSeries != "" && string(row.series) == q.archiveSeries {
+		r.Series = q.archiveSeries
+	} else {
+		r.Series = string(row.series)
 	}
-	r.Series = string(row.series)
 	n, _ := r.nativeMemberCount()
 	return r, n, nil
 }

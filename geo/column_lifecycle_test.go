@@ -125,14 +125,14 @@ func TestColumnResultReservation(t *testing.T) {
 	q := NewQuery(View{}, nil, l)
 	g := q.geometry(nil, nil)
 	// All fields are absent on the first member.
-	a, err := g.materializeAttrs(v, 64)
+	a, err := g.materializeAttrs(v, 64, true)
 	require.NoError(t, err)
 	require.Nil(t, a)
 	require.Equal(t, 64, g.held)
 	v.slot = 1
 	// The error itself has a bounded cost, independent of the row width.
 	check := func() {
-		a, err = g.materializeAttrs(v, 64)
+		a, err = g.materializeAttrs(v, 64, true)
 	}
 	wide := testing.AllocsPerRun(5, check)
 	require.ErrorIs(t, err, ErrQueryLimit)

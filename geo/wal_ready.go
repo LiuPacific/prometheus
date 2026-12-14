@@ -23,7 +23,7 @@ func (i *item) waitStart(now time.Time) time.Time {
 // definition has been assigned for this group yet.
 func (s *Store) trySmallerGroup(g *commitGroup, checked *uint64) bool {
 	spare := s.budget.snapshot()[inflightStage].left()
-	if spare <= groupDescriptorBytes+walItemBytes+walFreshBytes {
+	if spare <= s.opts.walDescriptorBytes()+walItemBytes+walFreshBytes {
 		return false
 	}
 	s.mu.Lock()
@@ -64,7 +64,7 @@ func (s *Store) independentRow(g *commitGroup, spare int) *item {
 		if ss := s.summaries[r.Series]; ss != nil && (ss.pendingRows != 0 || r.Time <= ss.maxTime) {
 			return false
 		}
-		need := r.page.bytes + i.block.bytes + groupDescriptorBytes + walItemBytes + walFreshBytes
+		need := r.page.bytes + i.block.bytes + s.opts.walDescriptorBytes() + walItemBytes + walFreshBytes
 		if r.page.bytes+headBaseBytes+headRowBytes <= s.opts.ActiveHeadBytes {
 			need += headBaseBytes + headRowBytes
 		}

@@ -65,7 +65,7 @@ func (p *equalityPostings) fill(ctx context.Context, s *Store, label string) {
 	p.drop(s.budget)
 	slots := 1 << bits.Len(uint(n-1))
 	cost := n*int(unsafe.Sizeof(posting{})) + slots*int(unsafe.Sizeof((*posting)(nil))) + len(label) + 128
-	if cost > s.opts.MetadataBytes/16 || !s.budget.take(metadataStage, cost) {
+	if cost > s.opts.MetadataBytes/16 || !s.budget.takeNew(metadataStage, cost) {
 		return
 	}
 	p.bytes = cost

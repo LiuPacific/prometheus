@@ -68,6 +68,8 @@ func (s *Store) sealForPressure() {
 }
 
 func (s *Store) startWork() {
+	s.adjustQuotas(time.Now())
+	s.budget.trimRecent()
 	for range len(s.maintenance) {
 		s.finishWork(<-s.maintenance)
 	}
@@ -95,6 +97,7 @@ func (s *Store) startWork() {
 		}
 		s.budget.mu.Lock()
 		space := s.budget.accounts[partStage]
+		space.limit = s.budget.goal(partStage)
 		global := s.budget.free()
 		stalled := global < 0 || s.budget.pressureWaiters > 0
 		s.budget.mu.Unlock()
@@ -150,12 +153,17 @@ func (s *Store) startWork() {
 // has priority. An empty reason means no disk batch is due. Count only the
 // primary trigger once a worker and its workspace have actually been admitted.
 func (s *Store) flushReason(now time.Time, n int, space account, expired, pressure bool) string {
-	predict := s.flow.predict(now, s.opts, space.left())
+	o := s.opts
+	o.MemoryPartsBytes = space.limit
+	if o.autoPartFlush && s.budget != nil {
+		o.MemoryPartsFlushBytes = space.limit * 3 / 4
+	}
+	predict := s.flow.predict(now, o, space.left())
 	var reason string
 	switch {
 	case n >= s.opts.MemoryPartsMaxCount:
 		reason = "count"
-	case space.used() >= s.opts.MemoryPartsFlushBytes:
+	case space.used() >= o.MemoryPartsFlushBytes:
 		reason = "capacity"
 	case predict:
 		reason = "prediction"
@@ -163,7 +171,7 @@ func (s *Store) flushReason(now time.Time, n int, space account, expired, pressu
 	switch {
 	case reason != "":
 		s.reclaiming = true
-	case space.used() <= s.opts.MemoryPartsFlushBytes*2/3 && n <= s.opts.MemoryPartsTargetCount:
+	case space.used() <= o.MemoryPartsFlushBytes*2/3 && n <= s.opts.MemoryPartsTargetCount:
 		s.reclaiming = false
 	case s.reclaiming:
 		reason = "reclaim"

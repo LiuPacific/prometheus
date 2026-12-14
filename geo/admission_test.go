@@ -166,6 +166,7 @@ func TestRecoveryOfProgressHeadroom(t *testing.T) {
 				reg := prometheus.NewRegistry()
 				o.Registerer = reg
 				o.ActiveBufferBytes = 4 << 20
+				o.StageQuotas = map[string]StageQuota{"active-head": {MinBytes: 64 << 10}, "frozen-head": {MinBytes: 64 << 10}, "memory-parts": {MinBytes: 64 << 10}}
 				o.ActiveMaxAge, o.FlushInterval = time.Hour, time.Hour
 				o.DecodeWait = 2 * time.Second
 				s, err := Open(t.TempDir(), o)
@@ -202,19 +203,24 @@ func TestRecoveryOfProgressHeadroom(t *testing.T) {
 				b.mu.Lock()
 				b.dropScratch()
 				fill := meta - b.accounts[metadataStage].used()
-				room := b.free() - fill
 				b.mu.Unlock()
 				require.True(t, b.take(metadataStage, fill))
 				defer b.take(metadataStage, -fill)
-				const decoded = 48 << 20
-				require.True(t, b.take(decodeStage, decoded))
-				defer b.take(decodeStage, -decoded)
-				queued := room - decoded
-				if stage != "decode" && mode == "wal" {
-					require.Equal(t, (41<<20)+(896<<10)-(meta-(12<<20)), queued)
+				// Fill a different stage from the producer under test. An
+				// allocation inside its own floor does not consume free().
+				other := decodeStage
+				if stage == "decode" {
+					other = queueStage
+					require.True(t, b.take(decodeStage, b.floor[decodeStage]))
+					defer b.take(decodeStage, -b.floor[decodeStage])
 				}
-				require.True(t, b.take(queueStage, queued))
-				defer b.take(queueStage, -queued)
+				require.True(t, b.take(other, 48<<20))
+				defer b.take(other, -(48 << 20))
+				b.mu.Lock()
+				held := b.room(partStage)
+				b.mu.Unlock()
+				require.True(t, b.take(partStage, held))
+				defer b.take(partStage, -held)
 				require.False(t, b.take(metadataStage, 1))
 				if stage == "decode" {
 					h, err := NewReceiver(s, DefaultReceiverOptions())
@@ -233,7 +239,7 @@ func TestRecoveryOfProgressHeadroom(t *testing.T) {
 				require.Eventually(t, func() bool {
 					b.mu.Lock()
 					defer b.mu.Unlock()
-					return b.free() >= 0 && b.pressureWaiters == 0 && b.receipts == 0 && b.accounts[activeStage].held == 0 && b.accounts[frozenStage].held == 0 && b.accounts[partStage].held == 0
+					return b.free() >= 0 && b.pressureWaiters == 0 && b.receipts == 0 && b.accounts[activeStage].held == 0 && b.accounts[frozenStage].held == 0 && b.accounts[partStage].held == held
 				}, 2*time.Second, time.Millisecond)
 				require.Zero(t, geoMetric(t, reg, "write_receipts").GetGauge().GetValue())
 				require.Zero(t, geoMetric(t, reg, "memory_waiters").GetGauge().GetValue())

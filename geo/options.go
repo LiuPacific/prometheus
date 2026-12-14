@@ -6,6 +6,7 @@ package geo
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"syscall"
 	"time"
@@ -17,6 +18,17 @@ import (
 // StoreOptions configures independent limits. Omitted limits are derived once
 // at open. A zero GroupWait requests immediate dispatch of ready input.
 type StoreOptions struct {
+	// MemoryPolicy controls target changes. Defaults to adaptive.
+	MemoryPolicy string
+	// StageQuotas is keyed by StageBudgets names, for example "write-queue".
+	StageQuotas map[string]StageQuota
+	// WALBuffersBytes limits the sum of physical WAL buffers. Settings
+	// reports the usable limit in complete rounds across all writers.
+	WALBuffersBytes int
+	// RecoveryBytes limits the additional workspace during recovery.
+	RecoveryBytes                                                  int
+	floors, goals, limits                                          [stageCount]int
+	autoActiveBuffer, autoPartTarget, autoPartFlush, autoBuildWork bool
 	// MemoryBytes overrides MemoryPercent. MemoryBase selects either
 	// available memory at startup or the machine/container capacity.
 	MemoryBase               string
@@ -29,17 +41,28 @@ type StoreOptions struct {
 	DecodeWaiters            int
 	InputFragmentBytes       int
 	WALWriters               int
-	WALBuffers               int
-	WALBufferBytes           int
-	WALInflightBytes         int
-	WALInflightGroups        int
-	WALSyncBytes             int
-	WALSyncBatches           int
-	WALSegmentBytes          int
-	ActiveHeadBytes          int
-	FrozenHeadBytes          int
-	MemoryPartsBytes         int
-	// QueryCacheBytes bounds reusable columns and locators after Head handoff.
+	// WALBuffers is the initial and minimum count across all writers.
+	WALBuffers int
+	// WALMaxBuffers caps the physical block count, including WALBuffers.
+	// The adaptive policy may allocate complete rounds of one per writer.
+	WALMaxBuffers int
+	// WALBufferBytes is fixed for the lifetime of the store.
+	WALBufferBytes int
+	// WALPageWait enables single-writer WAL page batching when positive.
+	// The only batching timer then runs from dispatch of the first frame
+	// on a page. Zero keeps the frame path.
+	WALPageWait      time.Duration
+	WALInflightBytes int
+	// Page mode ignores the frame limits below. Their resolved values
+	// reflect the physical page pool for compatibility.
+	WALInflightGroups int
+	WALSyncBytes      int
+	WALSyncBatches    int
+	WALSegmentBytes   int
+	ActiveHeadBytes   int
+	FrozenHeadBytes   int
+	MemoryPartsBytes  int
+	// QueryCacheBytes bounds the on-demand cache of decoded archival columns.
 	// Zero disables retention unless QueryCachePercent is set.
 	QueryCacheBytes                                    int
 	QueryCachePercent                                  int
@@ -72,23 +95,27 @@ type StoreOptions struct {
 // DefaultStoreOptions leaves dependent defaults unset so a subsequent change
 // to MemoryBytes or Durability recomputes all automatic values.
 func DefaultStoreOptions() StoreOptions {
-	return StoreOptions{Durability: "wal", GroupWait: time.Millisecond, MemoryPercent: defaultMemoryPercent, MemoryBase: "available"}
+	return StoreOptions{MemoryPolicy: "adaptive", Durability: "wal", GroupWait: time.Millisecond, MemoryPercent: defaultMemoryPercent, MemoryBase: "available"}
 }
 
 const (
-	defaultMemoryPercent = 60
-	historyScratchBytes  = 64 << 10
-	historyBytes         = historyWorkers * historyScratchBytes
-	progressBytes        = 1 << 20
-	minimumInputBytes    = 64 << 10
-	initialSeriesBytes   = 1024
-	minOpenFiles         = 16
+	defaultMemoryPercent  = 60
+	quotaControlBytes     = 32 << 10
+	historyScratchBytes   = 64 << 10
+	historyBytes          = historyWorkers * historyScratchBytes
+	progressBytes         = 1 << 20
+	minimumInputBytes     = 64 << 10
+	initialSeriesBytes    = 1024
+	minOpenFiles          = 16
+	walBufferControlBytes = 512
+	walPageControlBytes   = 512
 )
 
 // Settings returns the resolved startup configuration.
 func (s *Store) Settings() StoreOptions {
 	opts := s.opts
 	opts.Registerer = nil
+	opts.StageQuotas = maps.Clone(opts.StageQuotas)
 	return opts
 }
 
@@ -139,7 +166,13 @@ func (o StoreOptions) groupCache() int { return min(o.MetadataBytes/16, 2<<20) }
 
 func (o StoreOptions) controlBytes() int {
 	// Coordinator, fixed maps, bounded worker channels and completion slots.
-	return (64 << 10) + requestBytes + o.groupCache() + o.BackgroundConcurrency*1024 + o.WALBuffers*512 + o.WALInflightGroups*walSlotControlBytes + o.mappingSlots*mappingControlBytes
+	scheduling := o.WALInflightGroups * walSlotControlBytes
+	if o.WALPageWait > 0 {
+		// Reserve page descriptors independently of their payload buffers.
+		// Each frame pays for its own metadata at admission.
+		scheduling = o.WALMaxBuffers * walPageControlBytes
+	}
+	return scheduling + (64 << 10) + quotaControlBytes + requestBytes + o.groupCache() + o.BackgroundConcurrency*1024 + o.WALMaxBuffers*walBufferControlBytes + o.mappingSlots*mappingControlBytes
 }
 
 func (o StoreOptions) minWork() int {
@@ -147,7 +180,7 @@ func (o StoreOptions) minWork() int {
 }
 
 func (o StoreOptions) minimumBytes() int {
-	return o.controlBytes() + cacheDirectoryBytes(o.QueryCacheBytes) + o.WALBufferBytes*o.WALBuffers + o.minWork() + o.InstallReserveBytes + progressBytes + minimumInputBytes + initialSeriesBytes
+	return max(o.onlineMinimum(), o.RecoveryMinimumBytes())
 }
 
 func (o StoreOptions) resolve(h hostLimits) (StoreOptions, error) {
@@ -158,8 +191,19 @@ func (o StoreOptions) resolve(h hostLimits) (StoreOptions, error) {
 	if o.Durability != "wal" && o.Durability != "memory" {
 		return empty, fmt.Errorf("unknown Geo durability %q", o.Durability)
 	}
+	if o.WALPageWait < 0 || o.WALPageWait > time.Second {
+		return empty, errors.New("configured Geo wal-page-wait must be between 0 and 1s")
+	}
+	if o.WALPageWait > 0 && (o.Durability != "wal" || o.WALWriters != 0 && o.WALWriters != 1) {
+		return empty, errors.New("configured Geo wal-page-wait requires WAL durability and a single writer")
+	}
 	if o.GroupWait < 0 || o.DecodeWait < 0 || o.ActiveMaxAge < 0 || o.FlushInterval < 0 {
 		return empty, errors.New("negative Geo duration")
+	}
+	if o.WALPageWait > 0 {
+		// Frame assembly drains its finite input snapshot without waiting
+		// for more rows. The page encoder owns the single batching deadline.
+		o.GroupWait = 0
 	}
 	if o.DecodeWait == 0 {
 		o.DecodeWait = 25 * time.Millisecond
@@ -217,9 +261,17 @@ func (o StoreOptions) resolve(h hostLimits) (StoreOptions, error) {
 	} else {
 		o.QueryCachePercent = 0
 	}
-	if o.QueryCacheBytes > 0 && o.QueryCacheBytes < cacheDirectoryBytes(o.QueryCacheBytes)+headBaseBytes+headRowBytes {
-		return empty, errors.New("configured Geo query cache cannot hold a locator page")
+	if o.QueryCacheBytes > 0 && o.QueryCacheBytes < max(256<<10, cacheDirectoryBytes(o.QueryCacheBytes)+1024) {
+		return empty, fmt.Errorf("configured Geo query-cache-bytes %d cannot hold the directory and a column (minimum %d)", o.QueryCacheBytes, max(256<<10, cacheDirectoryBytes(o.QueryCacheBytes)+1024))
 	}
+	if err := o.resolveQuotaInputs(); err != nil {
+		return empty, err
+	}
+	o.autoActiveBuffer = o.ActiveBufferBytes == 0
+	o.autoPartTarget = o.MemoryPartTargetBytes == 0
+	o.autoPartFlush = o.MemoryPartsFlushBytes == 0
+	o.autoBuildWork = o.BuildWorkBytes == 0
+	auto(&o.RecoveryBytes, t)
 	u := t / 32
 	auto(&o.DecodeBytes, 16*u)
 	auto(&o.WriteQueueBytes, 16*u)
@@ -292,41 +344,71 @@ func (o StoreOptions) resolve(h hostLimits) (StoreOptions, error) {
 	if suggested == 0 {
 		suggested = base
 	}
-	auto(&o.MemoryPartMaxBytes, min(p, 2*suggested))
+	auto(&o.MemoryPartMaxBytes, min(p, max(minimumPointPayload+partIndexSize(1, 1, 1), 2*suggested)))
 	auto(&o.MemoryPartTargetBytes, min(o.MemoryPartMaxBytes, base))
 	if o.MemoryPartMaxBytes < 1 || o.MemoryPartMaxBytes > p || o.MemoryPartTargetBytes > o.MemoryPartMaxBytes {
 		return empty, errors.New("configured Geo part limits require target <= maximum <= memory-parts-bytes")
 	}
 	if o.Durability == "memory" {
-		if o.WALWriters != 0 || o.WALBuffers != 0 || o.WALBufferBytes != 0 || o.WALInflightBytes != 0 || o.WALInflightGroups != 0 || o.WALSyncBytes != 0 || o.WALSyncBatches != 0 || o.WALSegmentBytes != 0 {
+		if o.WALBuffersBytes != 0 || o.WALWriters != 0 || o.WALBuffers != 0 || o.WALMaxBuffers != 0 || o.WALBufferBytes != 0 || o.WALInflightBytes != 0 || o.WALInflightGroups != 0 || o.WALSyncBytes != 0 || o.WALSyncBatches != 0 || o.WALSegmentBytes != 0 {
 			return empty, errors.New("explicit Geo WAL options cannot be used with memory durability")
 		}
 	} else {
 		auto(&o.WALWriters, 1)
 		auto(&o.WALBuffers, 4)
-		auto(&o.WALBufferBytes, 1<<20)
-		auto(&o.WALInflightBytes, 4*u)
-		auto(&o.WALInflightGroups, 8)
-		auto(&o.WALSegmentBytes, 64<<20)
-		if o.WALWriters < 1 || o.WALWriters > 2 || o.WALBuffers < o.WALWriters || o.WALBuffers%o.WALWriters != 0 || o.WALBuffers > o.MetadataBytes/512 || o.WALBufferBytes < 1 || o.WALBufferBytes > t/o.WALBuffers {
-			return empty, errors.New("configured Geo wal-buffers must divide evenly across 1 or 2 writers and fit memory-bytes")
+		if o.WALWriters < 1 || o.WALWriters > 2 || o.WALBuffers < o.WALWriters || o.WALBuffers%o.WALWriters != 0 || o.WALBuffers > o.MetadataBytes/walBufferControlBytes {
+			return empty, errors.New("configured Geo wal-buffers must divide evenly across 1 or 2 writers and fit metadata-bytes")
 		}
-		perLane := o.WALBuffers / o.WALWriters
-		auto(&o.WALSyncBatches, perLane)
-		auto(&o.WALSyncBytes, perLane*o.WALBufferBytes)
+		if o.WALMaxBuffers != 0 && (o.WALMaxBuffers < o.WALBuffers || o.WALMaxBuffers%o.WALWriters != 0 || o.WALMaxBuffers > o.MetadataBytes/walBufferControlBytes) {
+			return empty, errors.New("configured Geo wal-max-buffers must cover wal-buffers, divide evenly across writers and fit metadata-bytes")
+		}
+		if o.WALBufferBytes == 0 && o.WALBuffersBytes > 0 {
+			// Preserve the previous split of a total-only configuration.
+			o.WALBufferBytes = o.WALBuffersBytes / max(o.WALBuffers, o.WALMaxBuffers)
+		} else {
+			auto(&o.WALBufferBytes, 1<<20)
+		}
+		auto(&o.WALInflightBytes, 4*u)
+		auto(&o.WALSegmentBytes, 64<<20)
+		if o.WALBufferBytes < 1 || o.WALBufferBytes > t/o.WALBuffers {
+			return empty, errors.New("configured Geo wal-buffer-bytes must be positive and initial buffers must fit memory-bytes")
+		}
+		if o.WALBuffersBytes != 0 && o.WALBuffers*o.WALBufferBytes > o.WALBuffersBytes {
+			return empty, fmt.Errorf("configured Geo wal-buffers-bytes %d below physical buffers %d (short by %d bytes)", o.WALBuffersBytes, o.WALBuffers*o.WALBufferBytes, o.WALBuffers*o.WALBufferBytes-o.WALBuffersBytes)
+		}
+		// Charge the maximum control array at open. Only complete payload
+		// blocks allocated at runtime count against the elastic quota.
+		maxBlocks := min(t/o.WALBufferBytes, o.MetadataBytes/walBufferControlBytes)
+		if o.WALBuffersBytes != 0 {
+			maxBlocks = min(maxBlocks, o.WALBuffersBytes/o.WALBufferBytes)
+		}
+		maxBlocks -= maxBlocks % o.WALWriters
+		if o.WALMaxBuffers > maxBlocks {
+			return empty, fmt.Errorf("configured Geo wal-max-buffers %d exceeds the capacity of %d whole buffers", o.WALMaxBuffers, maxBlocks)
+		}
+		auto(&o.WALMaxBuffers, min(4*o.WALBuffers, maxBlocks))
+		o.WALBuffersBytes = o.WALMaxBuffers * o.WALBufferBytes
+		if o.WALPageWait > 0 {
+			if o.WALInflightGroups < 0 || o.WALSyncBatches < 0 || o.WALSyncBytes < 0 {
+				return empty, errors.New("negative Geo WAL inflight or sync limits")
+			}
+			// Keep a valid segment header without constraining the number
+			// of frames that can share a page or a sync.
+			o.WALInflightGroups = o.WALMaxBuffers
+			o.WALSyncBatches = o.WALMaxBuffers
+			o.WALSyncBytes = o.WALBuffersBytes
+		} else {
+			auto(&o.WALInflightGroups, 16)
+			perLane := o.WALBuffers / o.WALWriters
+			auto(&o.WALSyncBatches, perLane)
+			auto(&o.WALSyncBytes, perLane*o.WALBufferBytes)
+		}
 		if o.WALInflightGroups < 1 || o.WALInflightGroups > o.MetadataBytes/walSlotControlBytes || o.WALInflightBytes < 1 || o.WALInflightBytes > t || o.WALSyncBytes < 1 || o.WALSyncBatches < 1 || o.WALSegmentBytes < 1 {
 			return empty, errors.New("invalid Geo WAL inflight, segment or sync limits")
 		}
 	}
-	if o.MetadataBytes < o.controlBytes()+initialSeriesBytes {
-		return empty, fmt.Errorf("configured Geo metadata-bytes cannot cover control tables (%d) and one series", o.controlBytes())
+	if err := o.resolveQuotas(h.files); err != nil {
+		return empty, err
 	}
-	if o.minimumBytes() > t {
-		return empty, fmt.Errorf("configured Geo memory-bytes %d below minimum for one complete flush and write (%d)", t, o.minimumBytes())
-	}
-	// Idle read mappings are optional. Reserve their control records
-	// from the remaining metadata and total budgets, within the FD limit.
-	spare := min(o.MetadataBytes-o.controlBytes()-initialSeriesBytes, t-o.minimumBytes())
-	o.mappingSlots = min(maxMappingSlots, h.files/128, o.MetadataBytes/(256<<10), spare/mappingControlBytes)
 	return o, nil
 }

@@ -20,6 +20,7 @@ type decodeBacklog struct {
 
 type stageMetrics struct {
 	walPackedFrames, walPackedBytes         prometheus.Counter
+	walBusyPeak, walGrowBusy, walGrowFrom   prometheus.Gauge
 	catalogReused                           prometheus.Counter
 	walRowStorage                           *prometheus.CounterVec
 	catalogWrites, catalogBytes             *prometheus.CounterVec
@@ -48,9 +49,13 @@ func newStageMetrics(f promauto.Factory, seconds []float64) stageMetrics {
 		return f.NewHistogramVec(prometheus.HistogramOpts{Name: name, Help: help, Buckets: buckets}, []string{label})
 	}
 	states := f.NewGaugeVec(prometheus.GaugeOpts{Name: "head_observations", Help: "Visible observations in each independently admitted write stage."}, []string{"state"})
+	pool := f.NewGaugeVec(prometheus.GaugeOpts{Name: "wal_pool_blocks", Help: "Physical encoding blocks per writer. Peak busy is the highest occupancy on any lane. Growth samples refer to the lane that triggered the last expansion."}, []string{"kind"})
 	m := stageMetrics{
-		walPackedFrames:  f.NewCounter(prometheus.CounterOpts{Name: "wal_packed_frames_total", Help: "Successfully synced WAL frames copied into unused space in a preceding block."}),
-		walPackedBytes:   f.NewCounter(prometheus.CounterOpts{Name: "wal_packed_bytes_total", Help: "Encoded bytes of successfully synced frames copied into a preceding block."}),
+		walBusyPeak:      pool.WithLabelValues("peak_busy"),
+		walGrowBusy:      pool.WithLabelValues("busy_at_growth"),
+		walGrowFrom:      pool.WithLabelValues("before_growth"),
+		walPackedFrames:  f.NewCounter(prometheus.CounterOpts{Name: "wal_packed_frames_total", Help: "Successfully synced WAL frames sharing a block with a preceding frame."}),
+		walPackedBytes:   f.NewCounter(prometheus.CounterOpts{Name: "wal_packed_bytes_total", Help: "Encoded bytes of successfully synced frames sharing a block with a preceding frame."}),
 		syncedPending:    f.NewGauge(prometheus.GaugeOpts{Name: "wal_synced_pending_observations", Help: "Successfully synchronized WAL observations awaiting ordered visibility, including direct flushes."}),
 		syncedFailed:     f.NewCounter(prometheus.CounterOpts{Name: "wal_synced_failed_observations_total", Help: "Successfully synchronized WAL observations retired without visibility after a storage failure."}),
 		directDurable:    f.NewGauge(prometheus.GaugeOpts{Name: "flush_direct_pending_observations", Help: "Direct observations with a durable manifest, still outside the visible LSN. Included in WAL synced pending when applicable."}),
@@ -65,7 +70,7 @@ func newStageMetrics(f promauto.Factory, seconds []float64) stageMetrics {
 		decodeBlocked:    f.NewCounterVec(prometheus.CounterOpts{Name: "decode_rejections_total", Help: "HTTP decode capacity rejections by the resource or expansion step that failed."}, []string{"cause"}),
 		decoding:         &decodeBacklog{},
 		walOldest:        f.NewGauge(prometheus.GaugeOpts{Name: "wal_oldest_uncovered_seconds", Help: "Age since dispatch or publication of the oldest WAL observation awaiting durable Part coverage."}),
-		walReturn:        f.NewHistogram(prometheus.HistogramOpts{Name: "wal_buffer_return_to_publish_seconds", Help: "Delay from release of a WAL frame reference to publication of its group.", Buckets: seconds}),
+		walReturn:        f.NewHistogram(prometheus.HistogramOpts{Name: "wal_buffer_return_to_publish_seconds", Help: "Delay from completing the WAL write to publication. Page mode retains the block through ordered publication.", Buckets: seconds}),
 		walSegment:       hist("wal_segment_duration_seconds", "Duration of each WAL segment transition.", "operation", seconds),
 		inflightYields:   f.NewCounter(prometheus.CounterOpts{Name: "wal_inflight_yields_total", Help: "Independent groups dispatched while a larger head-of-line item awaits in-flight space."}),
 		activeRows:       states.WithLabelValues("active"), frozenRows: states.WithLabelValues("frozen"),
@@ -128,39 +133,37 @@ func (m *storeMetrics) observeDispatch(planned, retained, shared int) {
 }
 
 func (m *storeMetrics) observeLedger(b *ledger) {
+	m.registry.MustRegister(newColumnCacheCollector(b))
 	m.registry.MustRegister(&ledgerCollector{
 		ledger:       b,
-		cachePages:   prometheus.NewDesc("prometheus_geo_query_cache_pages", "Recent locator pages retained after Head handoff.", nil, nil),
-		cacheRows:    prometheus.NewDesc("prometheus_geo_query_cache_observations", "Published observations available from the recent query cache.", nil, nil),
-		cacheLookups: prometheus.NewDesc("prometheus_geo_query_cache_lookups_total", "Attempts to pin a cached payload by LSN.", []string{"result"}, nil),
-		cacheExact:   prometheus.NewDesc("prometheus_geo_query_cache_exact_total", "Exact series and timestamp matches within the query snapshot.", nil, nil),
-		cacheSkipped: prometheus.NewDesc("prometheus_geo_query_cache_skipped_pages_total", "Locator pages bypassing the enabled query cache.", nil, nil),
-		cacheEvicted: prometheus.NewDesc("prometheus_geo_query_cache_evicted_pages_total", "Locator pages evicted to free memory.", []string{"reason"}, nil),
+		changes:      prometheus.NewDesc("prometheus_geo_quota_changes_bytes_total", "Target bytes granted, returned or rolled back.", []string{"stage", "action"}, nil),
+		attempts:     prometheus.NewDesc("prometheus_geo_quota_checks_total", "Admission decisions and limiting resource.", []string{"stage", "kind"}, nil),
+		wait:         prometheus.NewDesc("prometheus_geo_quota_wait_seconds_total", "Union of intervals waiting for a stage target.", []string{"stage"}, nil),
 		guardEvents:  prometheus.NewDesc("prometheus_geo_memory_guard_uses_total", "Intervals during which Geo used protected admission or installation capacity.", nil, nil),
 		guardSeconds: prometheus.NewDesc("prometheus_geo_memory_guard_seconds_total", "Time spent using protected capacity, including an open interval.", nil, nil),
 		receipts:     prometheus.NewDesc("prometheus_geo_write_receipts", "Requests holding an acknowledgement slot during decoding or writing.", nil, nil),
 		stalls:       prometheus.NewDesc("prometheus_geo_memory_waiters", "Active decoder and queue admissions waiting for global space.", nil, nil),
 		released:     prometheus.NewDesc("prometheus_geo_memory_released_bytes_total", "Net decreases of owned bytes at completed ledger transactions, excluding transfers and returned reservations.", nil, nil),
 		stage:        prometheus.NewDesc("prometheus_geo_stage_memory_bytes", "Per-stage physical ownership, admission union, promises and peaks.", []string{"stage", "kind"}, nil),
+		blocks:       prometheus.NewDesc("prometheus_geo_stage_blocks", "Number of fixed-size blocks assigned to a stage, excluding its immutable byte remainder.", []string{"stage", "kind"}, nil),
 		total:        prometheus.NewDesc("prometheus_geo_memory_bytes", "GeoStore byte limit, physical memory, promises and protected capacity.", []string{"kind"}, nil),
 	})
 }
 
 type ledgerCollector struct {
-	cachePages, cacheRows, cacheLookups, cacheExact, cacheSkipped, cacheEvicted *prometheus.Desc
-	ledger                                                                      *ledger
-	guardEvents, guardSeconds, receipts, stalls                                 *prometheus.Desc
-	stage, total, released                                                      *prometheus.Desc
+	blocks                                      *prometheus.Desc
+	changes, attempts, wait                     *prometheus.Desc
+	ledger                                      *ledger
+	guardEvents, guardSeconds, receipts, stalls *prometheus.Desc
+	stage, total, released                      *prometheus.Desc
 }
 
 func (c *ledgerCollector) Describe(ch chan<- *prometheus.Desc) {
-	ch <- c.cachePages
-	ch <- c.cacheRows
-	ch <- c.cacheLookups
-	ch <- c.cacheExact
-	ch <- c.cacheSkipped
-	ch <- c.cacheEvicted
+	ch <- c.changes
+	ch <- c.attempts
+	ch <- c.wait
 	ch <- c.stage
+	ch <- c.blocks
 	ch <- c.total
 	ch <- c.released
 	ch <- c.guardEvents
@@ -172,8 +175,20 @@ func (c *ledgerCollector) Describe(ch chan<- *prometheus.Desc) {
 func (c *ledgerCollector) Collect(ch chan<- prometheus.Metric) {
 	b := c.ledger
 	b.mu.Lock()
-	pages, rows, cache := b.recent.order.length, b.recent.rows, b.recent.stats
 	accounts := b.accounts
+	floor, goals, samples := b.floor, b.goals, b.samples
+	var gap, moving, unit, base, count [stageCount]int
+	for s := stage(1); s < stageCount; s++ {
+		gap[s] = b.gap(s)
+		_, moving[s] = b.exposure(s)
+		unit[s], base[s], count[s] = b.blockSize(s), b.blockBase(s), b.blockCount(s)
+	}
+	if b.walBlockSize > 0 {
+		unit[bufferStage] = b.walBlockSize
+		count[bufferStage] = goals[bufferStage] / b.walBlockSize
+	}
+	overlap, progress, install, build := b.overlap, b.progressUsed, b.installUsed, b.buildLimit
+	now := time.Now()
 	idle, blocks, released := b.wires.bytes, b.blocks.bytes, b.released
 	limit, peak, charged, promised := b.limit, b.peak, b.charge(), b.total-b.overlap
 	elastic, guards := b.free(), b.progress+b.install
@@ -183,14 +198,6 @@ func (c *ledgerCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	receipts, waiters, retention := b.receipts, b.pressureWaiters, b.retentionRoom()
 	b.mu.Unlock()
-	ch <- prometheus.MustNewConstMetric(c.cachePages, prometheus.GaugeValue, float64(pages))
-	ch <- prometheus.MustNewConstMetric(c.cacheRows, prometheus.GaugeValue, float64(rows))
-	ch <- prometheus.MustNewConstMetric(c.cacheLookups, prometheus.CounterValue, float64(cache.hits), "hit")
-	ch <- prometheus.MustNewConstMetric(c.cacheLookups, prometheus.CounterValue, float64(cache.misses), "miss")
-	ch <- prometheus.MustNewConstMetric(c.cacheExact, prometheus.CounterValue, float64(cache.exact))
-	ch <- prometheus.MustNewConstMetric(c.cacheSkipped, prometheus.CounterValue, float64(cache.skipped))
-	ch <- prometheus.MustNewConstMetric(c.cacheEvicted, prometheus.CounterValue, float64(cache.evicted-cache.pressure), "capacity")
-	ch <- prometheus.MustNewConstMetric(c.cacheEvicted, prometheus.CounterValue, float64(cache.pressure), "pressure")
 	ch <- prometheus.MustNewConstMetric(c.guardEvents, prometheus.CounterValue, float64(guardEvents))
 	ch <- prometheus.MustNewConstMetric(c.guardSeconds, prometheus.CounterValue, guardElapsed.Seconds())
 	ch <- prometheus.MustNewConstMetric(c.receipts, prometheus.GaugeValue, float64(receipts))
@@ -200,13 +207,27 @@ func (c *ledgerCollector) Collect(ch chan<- prometheus.Metric) {
 	for s := stage(1); s < stageCount; s++ {
 		a := accounts[s]
 		owned += a.owned
-		values := [...]int{a.limit, a.owned, a.held, a.reserved, a.high, a.peak}
-		for k, name := range [...]string{"limit", "owned", "held", "reserved", "owned_peak", "admission_peak"} {
+		q := samples[s]
+		q.split(now)
+		ch <- prometheus.MustNewConstMetric(c.wait, prometheus.CounterValue, q.waitTotal.Seconds(), stageNames[s])
+		for k, v := range [...]uint64{q.grown, q.shrunk, q.rolled} {
+			ch <- prometheus.MustNewConstMetric(c.changes, prometheus.CounterValue, float64(v), stageNames[s], [...]string{"grow", "shrink", "rollback"}[k])
+		}
+		for k, v := range [...]uint64{q.attempts, q.blocked, q.hard, q.global, q.bypass} {
+			ch <- prometheus.MustNewConstMetric(c.attempts, prometheus.CounterValue, float64(v), stageNames[s], [...]string{"attempt", "target", "hard", "global", "bypass"}[k])
+		}
+		if unit[s] != 0 {
+			ch <- prometheus.MustNewConstMetric(c.blocks, prometheus.GaugeValue, float64(count[s]), stageNames[s], "target")
+			ch <- prometheus.MustNewConstMetric(c.stage, prometheus.GaugeValue, float64(unit[s]), stageNames[s], "block_size")
+			ch <- prometheus.MustNewConstMetric(c.stage, prometheus.GaugeValue, float64(base[s]), stageNames[s], "block_base")
+		}
+		values := [...]int{a.limit, a.owned, a.held, a.reserved, a.high, a.peak, floor[s], goals[s], moving[s], gap[s], q.pendingBytes(), max(0, a.used()-goals[s]), q.missing}
+		for k, name := range [...]string{"limit", "owned", "held", "reserved", "owned_peak", "admission_peak", "minimum", "target", "transfer", "deficit", "pending", "reclaim", "shortfall"} {
 			ch <- prometheus.MustNewConstMetric(c.stage, prometheus.GaugeValue, float64(values[k]), stageNames[s], name)
 		}
 	}
-	values := [...]int{limit, charged, owned, promised - owned, charged - promised, peak, max(0, elastic), guards, max(0, -elastic), b.base, idle, blocks, guardPeak, retention}
-	for k, name := range [...]string{"limit", "charged", "owned", "reserved", "protected", "peak", "elastic_free", "guard_limit", "guard_used", "system_limit", "decode_idle", "write_queue_idle", "guard_peak", "retention_free"} {
+	values := [...]int{limit, charged, owned, promised - owned, charged - promised, peak, max(0, elastic), guards, max(0, -elastic), b.base, idle, blocks, guardPeak, retention, overlap, progress, install, charged + guards - progress - install, build}
+	for k, name := range [...]string{"limit", "charged", "owned", "reserved", "protected", "peak", "elastic_free", "guard_limit", "guard_used", "system_limit", "decode_idle", "write_queue_idle", "guard_peak", "retention_free", "overlap", "progress_used", "install_used", "inclusive", "build_target"} {
 		ch <- prometheus.MustNewConstMetric(c.total, prometheus.GaugeValue, float64(values[k]), name)
 	}
 }
@@ -245,7 +266,7 @@ func (s *Store) observeBacklog() {
 	s.mu.Unlock()
 	// A queued row keeps its planning promise while staging, looking up
 	// a historical value, or awaiting the publication of a definition.
-	report("write_queue", accounts[queueStage].reserved/queuePlanBytes, accounts[queueStage].held, oldest)
+	report("write_queue", accounts[queueStage].reserved/s.opts.queueReservationBytes(), accounts[queueStage].held, oldest)
 	oldest = time.Time{}
 	// A sealed page can stay in A when F is full, even after dispatch
 	// to a worker. The append list alone no longer contains it.
@@ -285,7 +306,7 @@ func (s *Store) observeBacklog() {
 	var groups, bytes [2]int
 	if p := s.pipeline; p != nil {
 		for j := range p.count {
-			h := &p.ring[(p.head+j)%len(p.ring)]
+			h := p.at(j)
 			phase, begin, size := 0, h.dispatched, h.plan.bytes
 			select {
 			case <-h.done:
@@ -294,6 +315,15 @@ func (s *Store) observeBacklog() {
 			}
 			if age[phase].IsZero() || begin.Before(age[phase]) {
 				age[phase] = begin
+			}
+			if p.pages != nil {
+				for frame := h.next; frame != nil; frame = frame.next {
+					if phase == 0 {
+						size += frame.plan.bytes
+					} else {
+						size += frame.encoded
+					}
+				}
 			}
 			groups[phase]++
 			bytes[phase] += size
@@ -310,8 +340,8 @@ func (s *Store) observeBacklog() {
 				oldest = b.oldest
 			}
 		}
-		if p.count > 0 && (oldest.IsZero() || p.ring[p.head].dispatched.Before(oldest)) {
-			oldest = p.ring[p.head].dispatched
+		if p.count > 0 && (oldest.IsZero() || p.at(0).dispatched.Before(oldest)) {
+			oldest = p.at(0).dispatched
 		}
 		value := 0.0
 		if !oldest.IsZero() {

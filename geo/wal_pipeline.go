@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -22,10 +24,11 @@ type walSyncFile interface {
 	Sync() error
 }
 
-// One completion position per in-flight group. The physical encoder has a
-// shorter lifetime and can already be reused while this group awaits Sync.
+// A frame's encoding and publication metadata. In page mode all frames
+// in a page refer to one completion channel owned by the page.
 type walSlot struct {
-	offset, length                           int // Immutable byte range in a shared encoding block.
+	next                                     *walSlot // Next publication record in this page, nil in legacy mode.
+	offset, length                           int      // Immutable byte range in a shared encoding block.
 	stats                                    *bufferSyncStats
 	prepared                                 time.Time
 	encoded                                  int // Actual bytes, visible to the coordinator only after done.
@@ -43,14 +46,22 @@ type walSlot struct {
 }
 
 type walLane struct {
-	mu    sync.Mutex // Protects tail and reference counts, never held across I/O.
-	tail  *walBuffer
-	ready chan *walSlot
-	jobs  chan *walSlot
-	free  chan *walBuffer
+	// Only the coordinator borrows or trims blocks.
+	dormant []*walBuffer
+	mu      sync.Mutex // Protects tail and reference counts, never held across I/O.
+	tail    *walBuffer
+	ready   chan *walSlot
+	jobs    chan *walSlot
+	free    chan *walBuffer
 }
 
 type walPipeline struct {
+	pageWait                   time.Duration
+	pageMu                     sync.Mutex // Serializes tail appends with the timer callback.
+	open                       *walPage
+	pages                      []walPage
+	sealed                     chan *walPage
+	pool                       walBlockPool
 	rows                       walRowCache
 	disk                       *disk
 	writers                    []walLane
@@ -70,19 +81,32 @@ type walPipeline struct {
 
 func newWALPipeline(d *disk, o StoreOptions) *walPipeline {
 	p := &walPipeline{
-		rows: walRowCache{limit: o.groupCache() / 4},
-		disk: d, assigned: d.last,
+		pageWait: o.WALPageWait,
+		rows:     walRowCache{limit: o.groupCache() / 4},
+		disk:     d, assigned: d.last,
 		waiting: make(map[string][]*item), defining: make(map[string]bool),
 		segmentLimit: int64(o.WALSegmentBytes),
-		writers:      make([]walLane, o.WALWriters), ring: make([]walSlot, o.WALInflightGroups),
-		batches: o.WALSyncBatches, limit: o.WALSyncBytes,
+		writers:      make([]walLane, o.WALWriters),
+		batches:      o.WALSyncBatches, limit: o.WALSyncBytes,
 	}
 	perLane := o.WALBuffers / o.WALWriters
+	maxPerLane := max(perLane, o.WALMaxBuffers/o.WALWriters)
+	if p.pageWait > 0 {
+		p.pages = make([]walPage, maxPerLane)
+		p.sealed = make(chan *walPage, maxPerLane)
+	} else {
+		p.ring = make([]walSlot, o.WALInflightGroups)
+		maxPerLane = max(perLane, min(maxPerLane, len(p.ring)))
+	}
+	p.pool = walBlockPool{initial: perLane, count: perLane, size: o.WALBufferBytes}
 	for i := range p.writers {
 		w := &p.writers[i]
-		w.jobs = make(chan *walSlot, perLane)
-		w.ready = make(chan *walSlot, len(p.ring))
-		w.free = make(chan *walBuffer, perLane)
+		if p.pages == nil {
+			w.jobs = make(chan *walSlot, perLane)
+			w.ready = make(chan *walSlot, len(p.ring))
+		}
+		w.free = make(chan *walBuffer, maxPerLane)
+		w.dormant = make([]*walBuffer, 0, maxPerLane-perLane)
 		for j := range perLane {
 			buf := newWALBuffer(o.WALBufferBytes, i, j, d.metrics)
 			w.free <- &buf
@@ -95,6 +119,10 @@ func newWALPipeline(d *disk, o StoreOptions) *walPipeline {
 			m.writerBytes.WithLabelValues(key)
 			m.writerSeconds.WithLabelValues(key)
 			m.walFailures.WithLabelValues(key)
+		}
+		if p.pageWait > 0 {
+			p.workers.Go(p.runPageWriter)
+			continue
 		}
 		p.workers.Go(func() { p.runEncoder(i) })
 		p.workers.Go(func() { p.runWriter(i) })
@@ -204,7 +232,7 @@ func (p *walPipeline) runWriter(id int) {
 			slots[n] = h
 			n++
 			if failure == nil {
-				failure = p.write(h)
+				failure = p.write(h, h.length)
 			}
 			b := h.buffer
 			h.stats, h.buffer = b.stats, nil
@@ -223,22 +251,29 @@ func (p *walPipeline) runWriter(id int) {
 				break
 			}
 		}
-		if failure == nil {
-			failure = p.syncGroup(id, slots[:n])
-		}
-		completed := time.Now()
-		for _, h := range slots[:n] {
-			if failure != nil && p.disk.metrics != nil {
-				p.disk.metrics.walFailures.WithLabelValues(strconv.Itoa(id)).Inc()
-			}
-			h.err, h.completed = failure, completed
-			close(h.done)
-		}
-		clear(slots[:n])
+		failure = p.finishSync(id, slots[:n], failure)
 	}
 }
 
-func (p *walPipeline) write(h *walSlot) error {
+// Complete the entire prefix together. A failed write or sync poisons the
+// lane, including all later work, even if some bytes reached the file.
+func (p *walPipeline) finishSync(id int, slots []*walSlot, failure error) error {
+	if failure == nil {
+		failure = p.syncGroup(id, slots[0], slices.Values(slots))
+	}
+	completed := time.Now()
+	for _, h := range slots {
+		if failure != nil && p.disk.metrics != nil {
+			p.disk.metrics.walFailures.WithLabelValues(strconv.Itoa(id)).Inc()
+		}
+		h.err, h.completed = failure, completed
+		close(h.done)
+	}
+	clear(slots)
+	return failure
+}
+
+func (p *walPipeline) write(h *walSlot, length int) error {
 	started := time.Now()
 	if m := p.disk.metrics; m != nil {
 		m.writerWait.Observe(started.Sub(h.prepared).Seconds())
@@ -247,13 +282,13 @@ func (p *walPipeline) write(h *walSlot) error {
 	if h.err != nil {
 		return h.err
 	}
-	if h.length > 0 {
-		end := h.offset + h.length
+	if length > 0 {
+		end := h.offset + length
 		n, err := h.file.Write(h.buffer.data[h.offset:end:end])
 		if err != nil {
 			return err
 		}
-		if n != h.length {
+		if n != length {
 			return io.ErrShortWrite
 		}
 		h.encoded = n
@@ -273,24 +308,25 @@ func (p *walPipeline) write(h *walSlot) error {
 	return nil
 }
 
-func (p *walPipeline) syncGroup(id int, slots []*walSlot) error {
+func (p *walPipeline) syncGroup(id int, first *walSlot, slots iter.Seq[*walSlot]) error {
 	if p.beforeSync != nil {
-		if err := p.beforeSync(slots[0].first); err != nil {
+		if err := p.beforeSync(first.first); err != nil {
 			return err
 		}
 	}
 	start := time.Now()
-	err := slots[0].file.Sync()
+	err := first.file.Sync()
 	if m := p.disk.metrics; m != nil {
 		elapsed := time.Since(start).Seconds()
 		m.walSync.Observe(elapsed)
 		m.wait.WithLabelValues("wal_sync").Observe(elapsed)
 		m.writerSeconds.WithLabelValues(strconv.Itoa(id)).Add(elapsed)
 		if err == nil {
-			size, rows, distinct := 0, 0, 0
-			for _, h := range slots {
-				if h.stats.first != slots[0].first {
-					h.stats.first = slots[0].first
+			size, rows, distinct, frames := 0, 0, 0, 0
+			for h := range slots {
+				frames++
+				if h.stats.first != first.first {
+					h.stats.first = first.first
 					distinct++
 				}
 				size += h.encoded
@@ -304,7 +340,7 @@ func (p *walPipeline) syncGroup(id int, slots []*walSlot) error {
 					m.walPackedBytes.Add(float64(h.encoded))
 				}
 			}
-			m.synced(id, distinct, len(slots), size, rows)
+			m.synced(id, distinct, frames, size, rows)
 		}
 	}
 	return err
@@ -321,8 +357,12 @@ func (p *walPipeline) closeFiles() error {
 
 func (p *walPipeline) close(s *Store) {
 	p.drain(s)
-	for i := range p.writers {
-		close(p.writers[i].jobs)
+	if p.pages != nil {
+		close(p.sealed)
+	} else {
+		for i := range p.writers {
+			close(p.writers[i].jobs)
+		}
 	}
 	p.workers.Wait()
 	if err := p.closeFiles(); err != nil {
@@ -334,8 +374,9 @@ func (p *walPipeline) close(s *Store) {
 // publication keeps its original position, even across a segment boundary.
 func (p *walPipeline) openSegment(s *Store) error {
 	start := time.Now()
+	p.flushPage("rotation")
 	for j := range p.count {
-		h := &p.ring[(p.head+j)%len(p.ring)]
+		h := p.at(j)
 		if h.seg != p.segment {
 			continue
 		}
@@ -395,6 +436,9 @@ func (p *walPipeline) track(h *walSlot) {
 	for _, it := range h.items {
 		if !it.fresh {
 			continue
+		}
+		if it.batch.replayExtra > 0 {
+			it.batch.replaySegment = h.seg.number
 		}
 		r := &it.record
 		if it.summary == nil {
@@ -461,7 +505,24 @@ func (p *walPipeline) dispatch(s *Store, g *commitGroup) error {
 	w := &p.writers[lane]
 	start := time.Now()
 	var stall time.Time
-	for p.count == len(p.ring) || len(w.free) == 0 {
+	if p.pages != nil {
+		for !p.hasPageSpace(g.plan.bytes) {
+			p.retireReady(s)
+			if s.failure != nil {
+				return s.failure
+			}
+			if p.hasPageSpace(g.plan.bytes) {
+				break
+			}
+			if time.Since(g.items[0].waitStart(start)) >= time.Second {
+				return ErrBusy
+			}
+			since := time.Now()
+			s.advanceWork()
+			s.metrics.observeWait("wal_buffer", since)
+		}
+	}
+	for p.pages == nil && (p.count == len(p.ring) || len(w.free) == 0) {
 		p.retireReady(s)
 		if s.failure != nil {
 			return s.failure
@@ -492,7 +553,7 @@ func (p *walPipeline) dispatch(s *Store, g *commitGroup) error {
 		s.metrics.observeWait(resource, stall)
 		stall = time.Time{}
 	}
-	if s.metrics != nil {
+	if s.metrics != nil && p.pageWait == 0 {
 		s.metrics.freeWait.Observe(time.Since(start).Seconds())
 	}
 	plan, err := s.reservePrefix(g)
@@ -503,10 +564,19 @@ func (p *walPipeline) dispatch(s *Store, g *commitGroup) error {
 		s.complete(g.items, nil)
 		return nil
 	}
-	h := &p.ring[(p.head+p.count)%len(p.ring)]
+	var h *walSlot
+	var buf *walBuffer
+	var done chan struct{}
+	if p.pages != nil {
+		h = new(walSlot)
+	} else {
+		h = &p.ring[(p.head+p.count)%len(p.ring)]
+		buf = p.acquireBlock(s, lane)
+		done = make(chan struct{})
+	}
 	*h = walSlot{
 		first: p.assigned + 1, number: p.nextSlot, seg: p.segment, file: p.files[lane],
-		plan: g.plan, buffer: <-w.free, done: make(chan struct{}), source: plan,
+		plan: g.plan, buffer: buf, done: done, source: plan,
 		items: make([]*item, len(g.items)), dispatched: time.Now(),
 	}
 	planned := h.source.index + h.source.private
@@ -521,7 +591,6 @@ func (p *walPipeline) dispatch(s *Store, g *commitGroup) error {
 	p.nextSlot++
 	p.segmentBytes += int64(h.plan.bytes)
 	p.assigned += uint64(len(h.rows))
-	p.count++
 	if m := s.metrics; m != nil {
 		action := "copied"
 		if moved {
@@ -531,22 +600,27 @@ func (p *walPipeline) dispatch(s *Store, g *commitGroup) error {
 		m.dispatchDuration.Observe(h.dispatched.Sub(h.plan.sealed).Seconds())
 		m.observeDispatch(planned, h.source.index+h.source.private, h.source.retained)
 	}
-	w.jobs <- h
+	if p.pages != nil {
+		p.appendPage(s, h)
+	} else {
+		p.count++
+		w.jobs <- h
+	}
 	return nil
 }
 
 // Suppress an already-consumed notification while A is full. Maintenance
 // and new independent writes can still wake the loop.
 func (p *walPipeline) firstDone() <-chan struct{} {
-	if p == nil || p.count == 0 || !p.ring[p.head].blocked.IsZero() {
+	if p == nil || p.count == 0 || !p.at(0).blocked.IsZero() {
 		return nil
 	}
-	return p.ring[p.head].done
+	return p.at(0).done
 }
 
 func (p *walPipeline) retireReady(s *Store) {
 	for p.count != 0 {
-		h := &p.ring[p.head]
+		h := p.at(0)
 		select {
 		case <-h.done:
 		default:
@@ -599,20 +673,25 @@ func (p *walPipeline) retireReady(s *Store) {
 		}
 		p.untrack(s, h)
 		p.rows.put(h.rows)
-		s.budget.take(inflightStage, -h.source.index-h.source.private)
+		b := s.budget
+		b.mu.Lock()
+		b.movable[inflightStage] -= h.source.index
+		b.private(inflightStage, -h.source.index-h.source.private)
+		b.commit(inflightStage)
+		b.mu.Unlock()
 		s.complete(h.items, h.err)
-		*h = walSlot{}
 		if s.metrics != nil && p.count == 1 {
 			// The final group may be a direct publication with no
 			// background handoff to trigger a later sample.
 			s.metrics.lastObservation = time.Time{}
 		}
-		p.head = (p.head + 1) % len(p.ring)
-		p.count--
+		p.retireFrame()
+		*h = walSlot{}
 	}
 }
 
 func (p *walPipeline) drain(s *Store) {
+	p.flushPage("close")
 	for p.count > 0 {
 		p.retireReady(s)
 		if p.count > 0 {

@@ -385,16 +385,27 @@ func (it *ObservationIterator) loadCandidate(c observationCandidate, schema Metr
 		return Record{}, err
 	}
 	if !hot {
-		return q.readArchived(it.ctx, key.lsn, nil)
+		return q.readArchived(it.ctx, c.name, key.lsn, nil)
 	}
 	it.unpin = release
 	return record, nil
 }
 
-func (q *Query) readArchived(ctx context.Context, n uint64, source *mappedChunk) (Record, error) {
+func (q *Query) readArchived(ctx context.Context, series string, n uint64, source *mappedChunk) (Record, error) {
 	s := q.view.s
 	before := q.columnStats
+	// Enable cache admission only for a query under its file lease.
+	// Recovery, validation and historical comparisons also use column readers.
+	q.archiveSeries = series
 	record, _, err := s.log.readQueryRecord(ctx, n, q, source)
+	q.archiveSeries = ""
+	if err == nil && s.budget != nil {
+		if source != nil {
+			s.budget.recent.reads[2].Add(1)
+		} else {
+			s.budget.recent.reads[3].Add(1)
+		}
+	}
 	if m := s.metrics; m != nil && before != q.columnStats {
 		m.decodedColumns.Add(float64(q.columnStats.columns - before.columns))
 		m.decodedColumnBytes.Add(float64(q.columnStats.bytes - before.bytes))

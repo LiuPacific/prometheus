@@ -180,7 +180,7 @@ type decodeLease struct {
 // independently of request size, and never require permanently occupied J,
 // WAL buffers, pinned pages, or the protected flush channel to become available.
 func (b *ledger) decodeFootprint(compressed int) int {
-	ceiling := b.limit - b.directoryBytes() - b.minimumWork - b.progress - b.install - b.accounts[metadataStage].used() - b.accounts[bufferStage].used() - b.accounts[retiredStage].held - b.receiptCost()
+	ceiling := max(0, b.longRoom(metadataStage)-b.receiptCost()) + b.floor[decodeStage]
 	hint := min(64<<10+8*compressed, b.accounts[decodeStage].limit/4, b.limit/16, ceiling)
 	return max(compressed, hint)
 }
@@ -211,20 +211,19 @@ func (l *decodeLease) grow(n int) error {
 	if n > b.accounts[decodeStage].limit-l.bytes {
 		return ErrTooLarge
 	}
-	if l.promised == 0 {
-		if !b.take(decodeStage, n) {
-			return ErrBusy
-		}
-		l.bytes += n
-		return nil
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	take := min(l.promised, n)
-	if more := n - take; more > 0 && (more > b.free() || more > b.accounts[decodeStage].left()) {
-		b.reclaimRecent(more)
-		b.dropScratch()
-		if more > b.free() || more > b.accounts[decodeStage].left() {
+	if more := n - take; more > 0 {
+		if more > b.room(decodeStage) || b.accounts[decodeStage].used()+more > b.goal(decodeStage) {
+			b.reclaimRecent(more)
+			b.dropScratch()
+		}
+		if more > b.room(decodeStage) {
+			b.samples[decodeStage].global++
+			return ErrBusy
+		}
+		if !b.permit(decodeStage, more, b.accounts[decodeStage].used() == l.bytes+l.promised) {
 			return ErrBusy
 		}
 	}
@@ -283,6 +282,7 @@ func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions,
 		}
 		var space <-chan struct{}
 		var pressure bool
+		var waiting stage
 		if r.pending.Front() == entry && r.inflight < opts.DecodeConcurrency {
 			// Reserve the receipt and decoder atomically. Subscribe to
 			// frees under the same lock, including transfers after the
@@ -293,11 +293,28 @@ func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions,
 			// The hint is not a minimum admission size. A single request may
 			// still use all of D, and larger expansions take exact top-ups.
 			needed, receipt := b.decodeFootprint(reserved), b.receiptCost()
-			if needed > b.accounts[decodeStage].left() || needed+receipt > b.free() {
-				b.reclaimRecent(needed + receipt)
+			cost := func() int { return max(0, needed-b.gap(decodeStage)) + max(0, receipt-b.gap(metadataStage)) }
+			if needed > b.goal(decodeStage)-b.accounts[decodeStage].used() || cost() > b.free() {
+				b.reclaimRecent(cost())
 				b.dropScratch()
 			}
-			if needed <= b.accounts[decodeStage].left() && receipt <= b.accounts[metadataStage].left() && needed+receipt <= b.free() {
+			// At the minimum budget only the compressed body is mandatory.
+			if cost() > max(0, b.free()) && b.accounts[decodeStage].used() == 0 {
+				needed = reserved
+			}
+			pressure = cost() > max(0, b.free())
+			switch {
+			case pressure:
+				b.samples[decodeStage].global++
+			case receipt != 0 && !b.permit(metadataStage, receipt, false):
+				if receipt <= b.accounts[metadataStage].left() {
+					waiting = metadataStage
+				}
+			case !b.permit(decodeStage, needed, b.accounts[decodeStage].used() == 0):
+				if needed <= b.accounts[decodeStage].left() {
+					waiting = decodeStage
+				}
+			default:
 				b.private(decodeStage, reserved)
 				b.promise(decodeStage, needed-reserved)
 				b.claimReceipt()
@@ -306,7 +323,9 @@ func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions,
 				r.inflight++
 				return opts, decodeLease{b: b, bytes: reserved, promised: needed - reserved, receipt: true}, nil
 			}
-			pressure = needed+receipt > b.free() && needed <= b.accounts[decodeStage].left() && receipt <= b.accounts[metadataStage].left()
+			if waiting != noStage {
+				b.beginWait(waiting, time.Now())
+			}
 			space = b.spaceAvailable()
 			b.mu.Unlock()
 		}
@@ -318,6 +337,7 @@ func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions,
 				waiters = 4 * opts.DecodeConcurrency
 			}
 			if r.waiters >= waiters || reserved > r.limits.DecodeBytes-r.waitingBytes {
+				r.budget.endWait(waiting)
 				r.noteDecodePressure("waiting_limit")
 				return nil, decodeLease{}, ErrBusy
 			}
@@ -354,6 +374,7 @@ func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions,
 			r.noteDecodePressure("deadline")
 			err = ErrBusy
 		}
+		r.budget.endWait(waiting)
 		if pressure {
 			r.budget.waitForCapacity(-1)
 		}

@@ -229,8 +229,9 @@ func TestActiveAgeWhileFrozenIsFull(t *testing.T) {
 	o := testOptions("memory")
 	o.Registerer = reg
 	o.BackgroundConcurrency, o.FlushConcurrency = 1, 1
-	o.ActiveBufferBytes, o.FrozenHeadBytes = 1, 1
-	o.MemoryPartsBytes, o.MemoryPartTargetBytes, o.MemoryPartMaxBytes, o.MemoryPartsFlushBytes = 1, 1, 1, 1
+	o.ActiveBufferBytes, o.FrozenHeadBytes = 1, o.quotaMinimums()[frozenStage]
+	partLimit := o.quotaMinimums()[partStage]
+	o.MemoryPartsBytes, o.MemoryPartTargetBytes, o.MemoryPartMaxBytes, o.MemoryPartsFlushBytes = partLimit, 1, partLimit, 1
 	s, err := Open(t.TempDir(), o)
 	require.NoError(t, err)
 	defer s.Close()
@@ -323,7 +324,7 @@ func TestDirectDurableVisibility(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			o := testOptions(mode)
 			o.Registerer = prometheus.NewRegistry()
-			o.ActiveHeadBytes, o.ActiveBufferBytes = 1, 1
+			o.ActiveHeadBytes, o.ActiveBufferBytes = o.quotaMinimums()[activeStage], 1
 			s, err := Open(t.TempDir(), o)
 			require.NoError(t, err)
 			defer s.Close()

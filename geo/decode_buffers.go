@@ -69,7 +69,7 @@ func (l *decodeLease) recycle(data []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	c := &b.wires
-	if c.bytes+size > b.accounts[decodeStage].limit/16 || int(c.count[i]) >= len(c.slots[i]) || b.free() < 0 {
+	if c.bytes+size > b.goal(decodeStage)/16 || int(c.count[i]) >= len(c.slots[i]) || b.free() < 0 {
 		l.bytes -= size
 		b.private(decodeStage, -size)
 		b.commit(decodeStage)
@@ -127,7 +127,7 @@ func (buckets *decodeBuckets[T]) get(b *ledger, n int) *decodeArray[T] {
 // reference. Request rows have already been cleared during transfer.
 func (buckets *decodeBuckets[T]) put(b *ledger, a *decodeArray[T]) bool {
 	size := a.bytes()
-	if b.wires.bytes+size > b.accounts[decodeStage].limit/16 || size > b.accounts[decodeStage].left() || size > b.free() {
+	if b.wires.bytes+size > b.goal(decodeStage)/16 || size > b.goal(decodeStage)-b.accounts[decodeStage].used() || size > b.free() {
 		return false
 	}
 	n := len(a.rows)

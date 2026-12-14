@@ -168,8 +168,9 @@ func holdHeadThroughWAL(t *testing.T, writers, groups, segment int, direct *Reco
 	o.WALBufferBytes = 128
 	o.WALSegmentBytes = segment
 	o.WALWriters, o.WALBuffers, o.WALSyncBatches = writers, 4, 1
-	o.ActiveHeadBytes, o.ActiveBufferBytes, o.FrozenHeadBytes = 1024, 1, 1
-	o.MemoryPartsBytes, o.MemoryPartTargetBytes, o.MemoryPartMaxBytes, o.MemoryPartsFlushBytes = 1, 1, 1, 1
+	o.ActiveHeadBytes, o.ActiveBufferBytes, o.FrozenHeadBytes = 1024, 1, o.quotaMinimums()[frozenStage]
+	partLimit := o.quotaMinimums()[partStage]
+	o.MemoryPartsBytes, o.MemoryPartTargetBytes, o.MemoryPartMaxBytes, o.MemoryPartsFlushBytes = partLimit, 1, partLimit, 1
 	o.FlushConcurrency, o.BackgroundConcurrency = 1, 1
 	o.WALInflightGroups = groups
 	o.Registerer = prometheus.NewRegistry()
@@ -281,6 +282,78 @@ func TestWALSizeAndShortWrite(t *testing.T) {
 		require.NoError(t, buf.flush())
 		require.Equal(t, plan.bytes, dst.Len())
 		require.ErrorIs(t, buf.encode(&shortWAL{}, plan, 1, 0, 123, 1, 1, rows[:n]), io.ErrShortWrite)
+	}
+}
+
+func TestWALFitExactPrefix(t *testing.T) {
+	for seed := range uint64(4) {
+		rows := generatedColumnInputs(t, seed)
+		for i := range rows {
+			rows[i].Series = strconv.Itoa(i)
+		}
+		// Measure every valid prefix independently. Exercise both sides of
+		// each cut, including a streamed first row, sparse fields, partial
+		// pages, scans and a candidate with a previously measured prefix.
+		prefix := make([]walPlan, len(rows)+1)
+		for i := range rows {
+			require.NoError(t, prefix[i+1].add(1, rows[:i+1]))
+		}
+		for n := 1; n <= len(rows); n++ {
+			for _, delta := range []int{-1, 0, 1} {
+				want := n
+				if delta < 0 && n > 1 {
+					want--
+				}
+				for _, start := range []int{0, want / 2, want - 1} {
+					got, err := fitWAL(1, rows, prefix[start], prefix[n].bytes+delta)
+					require.NoError(t, err)
+					require.Equal(t, prefix[want], got)
+				}
+			}
+		}
+	}
+}
+
+func TestWALFitRejectsInvalidPlan(t *testing.T) {
+	row := testPoint("track", 1, 0)
+	row.SeriesID = 1
+	rows := []Record{row}
+	_, err := fitWAL(^uint64(0), rows, walPlan{}, 1024)
+	require.Error(t, err)
+	_, err = fitWAL(1, nil, walPlan{}, 1024)
+	require.Error(t, err)
+
+	// A plan measured for a known series cannot silently omit a new
+	// definition if its assigned first LSN has changed.
+	plan, err := fitWAL(2, rows, walPlan{}, 1024)
+	require.NoError(t, err)
+	buf := newWALBuffer(1024, 0, 0, nil)
+	require.Error(t, buf.encode(nil, plan, 1, 0, 123, 1, 1, rows))
+}
+
+func BenchmarkWALFitPoint(b *testing.B) {
+	rows := make([]Record, 18000)
+	for i := range rows {
+		r := testPoint("a", int64(i), 1)
+		r.SeriesID, r.CRS = 1, "EPSG:4326"
+		r.native.attrs = []nativeAttr{{name: "value", bits: uint64(i)}}
+		r.native.finishSizes()
+		rows[i] = r
+	}
+	require.NoError(b, packPointRows(rows, testOptions("wal"), nil))
+	for _, start := range []int{0, 16000} {
+		b.Run(strconv.Itoa(start), func(b *testing.B) {
+			var previous walPlan
+			if start > 0 {
+				require.NoError(b, previous.add(2, rows[:start]))
+			}
+			for b.Loop() {
+				plan, err := fitWAL(2, rows, previous, 1<<20)
+				if err != nil || plan.rows < start || plan.rows >= len(rows) {
+					b.Fatalf("unexpected plan %+v: %v", plan, err)
+				}
+			}
+		})
 	}
 }
 

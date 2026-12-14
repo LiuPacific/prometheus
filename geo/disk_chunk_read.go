@@ -24,7 +24,7 @@ func (c *chunkDisk) readQueryRecord(ctx context.Context, n uint64, q *Query, sou
 		if i < 0 {
 			return Record{}, 0, errNativePart
 		}
-		return source.readColumnRecord(i, q)
+		return source.readColumnRecord(ctx, i, q)
 	}
 	m, release := c.pinReadable()
 	defer release()
@@ -42,17 +42,17 @@ func (c *chunkDisk) readQueryRecord(ctx context.Context, n uint64, q *Query, sou
 			continue
 		}
 		defer v.close()
-		return v.readColumnRecord(i, q)
+		return v.readColumnRecord(ctx, i, q)
 	}
 	return Record{}, 0, fmt.Errorf("unknown Geo LSN %d", n)
 }
 
-func (v *mappedChunk) readColumnRecord(i int, q *Query) (Record, int, error) {
+func (v *mappedChunk) readColumnRecord(ctx context.Context, i int, q *Query) (Record, int, error) {
 	row, err := v.nativeRow(i, true)
 	if err != nil {
 		return Record{}, 0, err
 	}
-	return v.projectColumnRow(row, q)
+	return v.projectColumnRow(ctx, row, q)
 }
 
 func (c *chunkDisk) walkIndexes(ctx context.Context, through uint64, visit func(*keyIndex) error) error {
@@ -158,7 +158,7 @@ func (c *chunkDisk) latestBetween(ctx context.Context, series string, mint, maxt
 		}
 		best.blockKey = k
 		if k.time == maxt && q != nil {
-			best.exact, err = q.readArchived(ctx, k.lsn, idx.packed)
+			best.exact, err = q.readArchived(ctx, series, k.lsn, idx.packed)
 		}
 		return err
 	})

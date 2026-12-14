@@ -39,7 +39,7 @@ func (c *chunkDisk) stageReadable(parts []chunkPart) bool {
 	// Acquire R before handing off. With no room the caller simply keeps
 	// the original source readable until the catalog is durable.
 	bytes := int(unsafe.Sizeof(readableBatch{})) + len(parts)*(int(unsafe.Sizeof(chunkPart{}))+24) + 16
-	if !c.budget.take(retiredStage, bytes) {
+	if !c.budget.takeNew(retiredStage, bytes) {
 		return false
 	}
 	b := &readableBatch{parts: slices.Clone(parts), bytes: bytes}

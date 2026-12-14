@@ -23,6 +23,8 @@ type writeBatch struct {
 	queued               time.Time
 	err                  error
 	claims               *definitionClaim
+	replayExtra          int
+	replaySegment        uint64
 	prevWait, nextWait   *writeBatch
 	queuePrev, queueNext *writeBatch
 	inQueue              int
@@ -62,6 +64,15 @@ const (
 	blockBytes     = int(unsafe.Sizeof(queueBlock{}))
 )
 
+// A queued row may be dispatched as a frame on its own. The handoff
+// cannot rely on extra global credit for a page-mode frame descriptor.
+func (o *StoreOptions) queueReservationBytes() int {
+	if o.WALPageWait > 0 {
+		return max(queuePlanBytes, headBaseBytes+headRowBytes+o.walDescriptorBytes()+walItemBytes+walFreshBytes)
+	}
+	return queuePlanBytes
+}
+
 func definitionBytes(name string) int {
 	// Immutable label, parsed identity, ID dictionary and map growth slack.
 	return 2*len(name) + int(unsafe.Sizeof(seriesSummary{})) + 256
@@ -79,6 +90,11 @@ func (s *Store) claimDefinitions(rows []Record, batch *writeBatch) error {
 	s.indexMu.RLock()
 	defer s.indexMu.RUnlock()
 	s.requestSeq++
+	// One indivisible set of definitions may outgrow J's soft target.
+	// Under Store.mu no other producer can begin a competing set. The
+	// exception ends as soon as this batch's claims are released.
+	solo := len(s.definitions) == 0 && s.firstWait == nil
+	evicted := false
 	for i := range rows {
 		row := &rows[i]
 		if row.native.known != nil {
@@ -98,10 +114,13 @@ func (s *Store) claimDefinitions(rows []Record, batch *writeBatch) error {
 		if d == nil {
 			amount += pendingDefinitionBytes + definitionBytes(row.Series)
 		}
-		if !s.budget.take(metadataStage, amount) {
-			s.labels.clear()
-			s.postings.clear(s.budget)
-			if !s.budget.take(metadataStage, amount) {
+		if evicted || !s.budget.takeNew(metadataStage, amount) {
+			if !evicted {
+				s.labels.clear()
+				s.postings.clear(s.budget)
+				evicted = true
+			}
+			if !s.budget.claimDefinition(amount, solo) {
 				short := amount > s.budget.snapshot()[metadataStage].left()
 				s.releaseClaims(batch)
 				if short {
@@ -121,6 +140,27 @@ func (s *Store) claimDefinitions(rows []Record, batch *writeBatch) error {
 		batch.claims = &definitionClaim{definition: d, next: batch.claims}
 	}
 	return nil
+}
+
+// Called after dropping optional metadata. The hard, global and replay
+// checks apply to every new key, even to the sole active definition set.
+func (b *ledger) claimDefinition(n int, solo bool) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	const s = metadataStage
+	if n > b.longRoom(s) || n > b.room(s) {
+		return false
+	}
+	if need := b.accounts[s].used() + n - b.goal(s); need > 0 {
+		b.definitionPressure = true
+		b.samples[s].missing = max(b.samples[s].missing, need)
+	}
+	if !b.permit(s, n, solo) {
+		return false
+	}
+	b.private(s, n)
+	b.commit(s)
+	return true
 }
 
 // The caller holds mu and a read lock on the visible series dictionary.
@@ -145,6 +185,7 @@ func (s *Store) releaseClaims(batch *writeBatch) {
 }
 
 func (s *Store) finishRequest(batch *writeBatch) {
+	s.budget.releaseReplay(batch)
 	if batch.claims != nil {
 		s.indexMu.RLock()
 		s.releaseClaims(batch)
@@ -193,7 +234,12 @@ func (s *Store) beginRequest(records []Record, d *decodeLease) (*writeBatch, err
 		d.receipt = false
 	}
 	b := &writeBatch{done: make(chan error, 1), remaining: 1, queued: time.Now()}
+	if err := s.claimReplay(records, b); err != nil {
+		s.budget.releaseReceipt()
+		return nil, err
+	}
 	if err := s.claimDefinitions(records, b); err != nil {
+		s.budget.releaseReplay(b)
 		s.budget.releaseReceipt()
 		return nil, err
 	}
@@ -327,6 +373,12 @@ func inputBlockBytes(r *Record, n int) int {
 // Keep whole column pages in the input queue. Later stages may split them
 // without duplicating the payload or losing ownership of a backing array.
 func (s *Store) fragment(rows []Record) (n, physical, transfer int) {
+	return s.fitFragment(rows, s.opts.WriteQueueBytes, s.opts.WriteQueueBytes, 0)
+}
+
+// The first indivisible page always reaches the normal admission gate.
+// Only later pages need to fit both budgets without a progress loan.
+func (s *Store) fitFragment(rows []Record, queue, free, credit int) (n, physical, transfer int) {
 	target := s.opts.InputFragmentBytes
 	for n < len(rows) {
 		r := &rows[n]
@@ -336,10 +388,12 @@ func (s *Store) fragment(rows []Record) (n, physical, transfer int) {
 		}
 		block := inputBlockBytes(r, k)
 		held := block + r.page.bytes
-		if n != 0 && (physical+held > target || physical+held+(k+n)*queuePlanBytes > s.opts.WriteQueueBytes) {
+		charge := physical + held + (k+n)*s.opts.queueReservationBytes()
+		moved := transfer + held - blockBytes - k*queueRowBytes
+		if n != 0 && (physical+held > target || charge > queue || charge-min(moved, credit) > free) {
 			break
 		}
-		transfer += held - blockBytes - k*queueRowBytes
+		transfer = moved
 		n += k
 		physical += held
 	}
@@ -350,9 +404,10 @@ func (s *Store) fragment(rows []Record) (n, physical, transfer int) {
 // the protected progress allowance. Cancellation removes a waiter in O(1).
 // Yield after each fragment so large requests cannot monopolize admission.
 func (s *Store) transferFragment(ctx context.Context, batch *writeBatch, rows []Record, d *decodeLease) (int, error) {
-	n, size, transfer := s.fragment(rows)
+	full, bytes, moved := s.fragment(rows)
+	reservation := s.opts.queueReservationBytes()
 	if d == nil {
-		transfer = 0
+		moved = 0
 	}
 	var timer *time.Timer
 	var stopped error
@@ -371,43 +426,48 @@ func (s *Store) transferFragment(ctx context.Context, batch *writeBatch, rows []
 		}
 		front := s.firstWait == nil || s.firstWait == batch
 		var space <-chan struct{}
+		var waiting stage
 		if stopped == nil && front {
 			b := s.budget
 			b.mu.Lock()
-			charge := size + n*queuePlanBytes
-			canAdmit := func() bool {
-				return charge <= b.accounts[queueStage].left() && b.free() >= 0 && charge-transfer <= b.free()+b.progress
-			}
-			if charge-transfer > b.free() {
-				b.reclaimRecent(charge - transfer)
+			// Retry the entire candidate after a wake. Space released by
+			// a completed group may now admit several complete pages.
+			n, size, transfer := full, bytes, moved
+			charge := size + n*reservation
+			// Q's block, payload and planning reservation may all have to
+			// move on without a further allocation opportunity. A transfer
+			// out of D can only fund that cost above D's own floor.
+			cost := func() int { return charge - min(transfer, max(0, b.accounts[decodeStage].used()-b.floor[decodeStage])) }
+			if cost() > b.free() {
+				b.reclaimRecent(cost())
 				b.dropScratch()
-			} else if charge > b.accounts[queueStage].left() {
+			} else if b.accounts[queueStage].used()+charge > b.goal(queueStage) {
 				b.dropBlocks()
 			}
-			if n > 1 && (!canAdmit() || charge-transfer > b.free()) {
-				// Only the first complete page can borrow protection. A
-				// second borrower waits until that capacity is replenished.
-				// A smaller complete page may fit the queue right away.
-				count := 1
-				if page := rows[0].pointStorage(); page != nil {
-					count = len(page.x)
+			free := b.free()
+			a := b.accounts[queueStage]
+			room := b.goal(queueStage) - a.used()
+			if n > 1 && (charge > room || cost() > free) {
+				credit := min(transfer, max(0, b.accounts[decodeStage].used()-b.floor[decodeStage]))
+				n, size, transfer = s.fitFragment(rows[:full], room, free, credit)
+				if d == nil {
+					transfer = 0
 				}
-				if count < n {
-					n, size, transfer = s.fragment(rows[:count])
-					if d == nil {
-						transfer = 0
-					}
-					charge = size + n*queuePlanBytes
-				}
+				charge = size + n*reservation
 			}
-			if canAdmit() {
+			// An older queued or dispatched item may still own the
+			// predecessor for this key. Let it publish before lending K.
+			first := a.used() == 0 && b.accounts[inflightStage].used() == 0
+			ok := free >= 0 && (cost() <= free || first && cost() <= free+b.progress)
+			if ok && b.permit(queueStage, charge, a.used() == 0) {
 				if d != nil {
 					d.bytes -= transfer
 					b.private(decodeStage, -transfer)
 				}
-				b.promise(queueStage, n*queuePlanBytes)
+				b.promise(queueStage, n*reservation)
 				cached := b.reuseBlocks(rows[:n])
 				b.private(queueStage, size)
+				b.movable[queueStage] += size
 				b.commit(queueStage, decodeStage)
 				b.mu.Unlock()
 				s.enqueueRows(rows[:n], batch, cached)
@@ -419,8 +479,12 @@ func (s *Store) transferFragment(ctx context.Context, batch *writeBatch, rows []
 				s.signal()
 				return n, nil
 			}
-			if b.free() < 0 || charge-transfer > b.free()+b.progress {
+			if !ok {
+				b.samples[queueStage].global++
 				space = b.spaceAvailable()
+			} else if charge <= a.left() {
+				waiting = queueStage
+				b.beginWait(waiting, time.Now())
 			}
 			b.mu.Unlock()
 		}
@@ -460,6 +524,7 @@ func (s *Store) transferFragment(ctx context.Context, batch *writeBatch, rows []
 		case <-batch.wake:
 		case <-space:
 		}
+		s.budget.endWait(waiting)
 		if space != nil {
 			s.budget.waitForCapacity(-1)
 		}
@@ -632,7 +697,7 @@ func (s *Store) complete(items []*item, failure error) {
 	b.mu.Lock()
 	b.moveInput(items, from, noStage)
 	if from == queueStage && !items[0].planned {
-		b.promise(queueStage, -len(items)*queuePlanBytes)
+		b.promise(queueStage, -len(items)*s.opts.queueReservationBytes())
 	}
 	b.commit(from, queueStage, decodeStage)
 	b.mu.Unlock()

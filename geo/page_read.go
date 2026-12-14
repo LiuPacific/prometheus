@@ -16,24 +16,16 @@ func (s *Store) borrowResident(n uint64, q *Query, projection *columnProjection)
 	defer s.indexMu.RUnlock()
 	r, page, ok := s.headRecord(n)
 	b := s.budget
-	if !ok && s.opts.QueryCacheBytes != 0 {
-		// Pin the payload before releasing the cache lock. Losing this
-		// race, or lacking reader space, leaves the normal sources intact.
-		b.mu.Lock()
-		v := b.recent.lookup(n)
-		if v != nil && b.pinReadPage(v.page) {
-			r, page = v.borrowed(), v.page
-			b.recent.stats.hits++
-			b.mu.Unlock()
-			return r, func() { s.unpinReadPage(page) }, true, nil
-		}
-		b.recent.stats.misses++
-		b.mu.Unlock()
+	if ok && q != nil {
+		b.recent.reads[0].Add(1)
 	}
 	if !ok {
 		for _, part := range s.parts {
 			if i, found := part.part.findLSN(n); found {
 				r, page, ok = part.part.borrowed(i), part.part.rows[i].page, true
+				if q != nil {
+					b.recent.reads[1].Add(1)
+				}
 				break
 			}
 		}
@@ -64,10 +56,24 @@ func (s *Store) borrowResident(n uint64, q *Query, projection *columnProjection)
 
 // The caller holds the ledger lock throughout the lookup and pin.
 func (b *ledger) pinReadPage(page *memoryPage) bool {
-	if page.share.refs[retiredStage] == 0 && (page.bytes > b.accounts[retiredStage].left() || page.bytes > b.retentionRoom() || b.free() < 0) {
+	// Even another reader of the same page could keep the guard loan
+	// outstanding after the original reader exits. Copy the projection.
+	if b.progressUsed+b.installUsed != 0 {
 		return false
 	}
-	page.share.add(b, retiredStage, page.bytes, 1)
+	if page.share.refs[retiredStage] == 0 {
+		if page.bytes > b.longRoom(retiredStage) || !b.permit(retiredStage, page.bytes, false) {
+			return false
+		}
+		before := b.free()
+		page.share.add(b, retiredStage, page.bytes, 1)
+		if b.free() < min(0, before) {
+			page.share.drop(b, retiredStage, page.bytes, 1)
+			return false
+		}
+	} else {
+		page.share.add(b, retiredStage, page.bytes, 1)
+	}
 	b.commit(retiredStage)
 	return true
 }

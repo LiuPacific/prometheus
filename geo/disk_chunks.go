@@ -65,6 +65,7 @@ type chunkDisk struct {
 	workBytes         int
 	budget            *ledger
 	openFiles         int
+	parallelPartSync  bool
 	progress          *os.File
 	progressBase      uint64
 	durability        string
@@ -110,12 +111,12 @@ type mappedChunk struct {
 	mappings *queryMappings
 	columns  diskPageCache
 
-	p                     chunkPart
-	dir                   string
-	segmentID             uint64
-	segment               *fileutil.MmapFile
-	files                 [4]*fileutil.MmapFile
-	data, lsn, keys, dict []byte
+	p                            chunkPart
+	dir                          string
+	segmentID, segmentGeneration uint64
+	segment                      *fileutil.MmapFile
+	files                        [4]*fileutil.MmapFile
+	data, lsn, keys, dict        []byte
 }
 
 func mapChunk(dir string, p chunkPart) (*mappedChunk, error) {

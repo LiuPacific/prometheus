@@ -11,8 +11,8 @@ import (
 // to advance. Queue descriptors, labels and planning space are never charged
 // against the Active limit. A single oversize observation can bypass A.
 func (o StoreOptions) fitsInput(payload, block, n int) bool {
-	q := payload + block + n*queuePlanBytes
-	if q > o.WriteQueueBytes || q > o.MemoryBytes-o.minimumBytes()+progressBytes {
+	q := payload + block + n*o.queueReservationBytes()
+	if q > o.WriteQueueBytes || q > o.MemoryBytes-o.onlineMinimum()+progressBytes {
 		return false
 	}
 	first := headBaseBytes + headRowBytes
@@ -22,7 +22,7 @@ func (o StoreOptions) fitsInput(payload, block, n int) bool {
 		}
 		first = 0
 	}
-	return o.Durability != "wal" || payload+block+first+groupDescriptorBytes+walItemBytes+walFreshBytes <= o.WALInflightBytes
+	return o.Durability != "wal" || payload+block+first+o.walDescriptorBytes()+walItemBytes+walFreshBytes <= o.WALInflightBytes
 }
 
 func (o StoreOptions) fitsPointPage(p *memoryPage, n int) bool {
@@ -70,7 +70,7 @@ func packPointRows(rows []Record, o StoreOptions, reserve nativeReservation) err
 				break
 			}
 			extra := 128 + 384*(len(obs.attrs)+len(obs.point.attrs))
-			if work+extra+(n+1)*(queueRowBytes+queuePlanBytes) > o.WriteQueueBytes ||
+			if work+extra+(n+1)*(queueRowBytes+o.queueReservationBytes()) > o.WriteQueueBytes ||
 				work+extra+(n+1)*queueRowBytes > o.InputFragmentBytes {
 				break
 			}

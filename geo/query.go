@@ -38,14 +38,16 @@ func DefaultQueryLimits() QueryLimits {
 
 // Query evaluates sequential stages on one immutable snapshot with shared budgets.
 type Query struct {
-	projection  *columnProjection
-	columnStats columnReadStats
-	view        View
-	schemas     map[string]MetricSchema
-	left        QueryLimits
-	memoryMu    sync.Mutex
-	memoryLeft  int
-	readBuffers int
+	projection             *columnProjection
+	columnStats            columnReadStats
+	view                   View
+	schemas                map[string]MetricSchema
+	left                   QueryLimits
+	memoryMu               sync.Mutex
+	memoryLeft             int
+	readBuffers            int
+	archiveSeries          string
+	cacheItems, cacheBytes int
 }
 
 // NewQuery constructs a request-scoped execution context. Schemas are read-only.
@@ -286,7 +288,7 @@ func (q *Query) ReadProjected(ctx context.Context, matchers []*labels.Matcher, a
 
 // Measure just the present attributes before allocating any result storage.
 // Even a rejected wide projection must not expand the source into a row.
-func (g *GeometryResult) materializeAttrs(src attributeView, extra int) (Attributes, error) {
+func (g *GeometryResult) materializeAttrs(src attributeView, extra int, borrowed bool) (Attributes, error) {
 	n := 0
 	src.visit(func(a nativeAttr) {
 		extra += 128 + len(a.name) + len(a.text)
@@ -297,13 +299,17 @@ func (g *GeometryResult) materializeAttrs(src attributeView, extra int) (Attribu
 	}
 	out := make(Attributes, n)
 	src.visit(func(a nativeAttr) {
+		if borrowed {
+			a.name = strings.Clone(a.name)
+			a.text = strings.Clone(a.text)
+		}
 		v := Attribute{IsText: a.isText}
 		if a.isText {
-			v.Text = strings.Clone(a.text)
+			v.Text = a.text
 		} else {
 			v.Number = math.Float64frombits(a.bits)
 		}
-		out[strings.Clone(a.name)] = v
+		out[a.name] = v
 	})
 	return out, nil
 }

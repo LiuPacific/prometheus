@@ -177,6 +177,7 @@ func (c *chunkDisk) publish(add []chunkPart, remove map[string]bool) error {
 		c.metrics.catalogBytes.WithLabelValues(layout).Add(float64((m.Count - m.BaseCount) * catalogRowBytes * int64(catalogOrders)))
 	}
 	if m.Retired > old {
+		c.budget.retireReplay(m.Retired)
 		if err = c.retireSegments(old+1, m.Retired); err != nil {
 			c.catalogMu.Lock()
 			c.publishError = err

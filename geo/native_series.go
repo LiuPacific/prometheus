@@ -212,7 +212,7 @@ func v2SeriesKeys(b *v2.Batch, opts *ReceiverOptions, reserve nativeReservation)
 			shard.drop(cache.budget)
 			shard.entries = make(map[string][]seriesKey)
 		}
-		if !cache.budget.take(metadataStage, cost) {
+		if !cache.budget.takeNew(metadataStage, cost) {
 			return keys, nil
 		}
 		shard.entries[string(signature)] = keys

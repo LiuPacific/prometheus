@@ -1063,7 +1063,10 @@ func main() {
 			os.Exit(1)
 		}
 		cfg.web.GeoWriteHandler = geoSvc.withLifetime(geoSvc.receiver)
-		logger.Info("GeoStore recovered", "dir", cfg.geoStoragePath, "settings", geoFlags.effective(geoSvc.store.Settings()))
+		logger.Info("GeoStore recovered", "dir", cfg.geoStoragePath, "settings", geoFlags.effective(geoSvc.store.Settings()),
+			"auto-gomaxprocs", cfg.maxprocsEnable, "auto-gomemlimit", cfg.memlimitEnable, "auto-gomemlimit.ratio", cfg.memlimitRatio,
+			"gomaxprocs-env", os.Getenv("GOMAXPROCS") != "", "gomemlimit-env", os.Getenv("GOMEMLIMIT") != "",
+			"gomaxprocs", runtime.GOMAXPROCS(0), "gomemlimit-bytes", debug.SetMemoryLimit(-1))
 	}
 
 	if !agentMode {

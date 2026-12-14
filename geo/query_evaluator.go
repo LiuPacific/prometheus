@@ -100,14 +100,19 @@ func (p *PreparedSelection) Geometry() (_ *GeometryResult, retErr error) {
 		}
 
 		row := Observation{Labels: owned, Time: v.Time, CRS: v.CRS, Type: v.Type, Points: []QueryPoint{}}
-		rowAttrs, err := g.materializeAttrs(v.attributeView, len(v.CRS))
+		// A disk read already copied every selected string out of its
+		// mapping/cache lease. Only a pinned row can still borrow storage.
+		borrowed := p.iterator.unpin != nil
+		rowAttrs, err := g.materializeAttrs(v.attributeView, len(v.CRS), borrowed)
 		if err != nil {
 			return nil, err
 		}
-		row.CRS = strings.Clone(v.CRS)
+		if borrowed {
+			row.CRS = strings.Clone(v.CRS)
+		}
 		row.Attrs = rowAttrs
 		err = p.visitMatches(v, &row, func(point PointView) error {
-			attrs, err := g.materializeAttrs(point.attributeView, 64)
+			attrs, err := g.materializeAttrs(point.attributeView, 64, borrowed)
 			if err != nil {
 				return err
 			}

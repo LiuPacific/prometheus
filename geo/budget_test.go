@@ -66,12 +66,17 @@ func TestGlobalCeilingAndReservedWorkspace(t *testing.T) {
 	b := newLedger(o)
 	free := b.free()
 	for _, s := range []stage{decodeStage, queueStage, activeStage, partStage} {
-		size := min(b.free(), b.accounts[s].left())
+		size := b.room(s)
 		require.True(t, b.take(s, size))
 	}
 	require.Zero(t, b.free())
-	require.False(t, b.take(inflightStage, 1))
-	require.False(t, b.take(retiredStage, 1))
+	// Even with no discretionary bytes, the other stages can still use
+	// their floors and cannot take a single byte more.
+	for _, s := range []stage{inflightStage, retiredStage} {
+		require.True(t, b.take(s, b.floor[s]))
+		require.False(t, b.take(s, 1))
+		require.True(t, b.take(s, -b.floor[s]))
+	}
 	require.True(t, b.acquireWork(o.FlushWorkBytes, true))
 	require.False(t, b.acquireWork(o.FlushWorkBytes, true))
 	b.releaseWork(o.FlushWorkBytes)
@@ -215,6 +220,9 @@ func TestLedgerLaterWaiterPartialRelease(t *testing.T) {
 	for _, s := range []stage{activeStage, decodeStage, metadataStage} {
 		t.Run(stageNames[s], func(t *testing.T) {
 			b := newLedger(testOptions("wal"))
+			// Releasing an allocation below the floor never increases global
+			// headroom. Start at the floor so the first byte is fungible.
+			require.True(t, b.take(s, b.gap(s)))
 			// A request blocked by a different limit subscribed earlier.
 			b.mu.Lock()
 			first := b.spaceAvailable()
@@ -280,6 +288,8 @@ func TestPartDirectoryPreflight(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			o := testOptions(mode)
 			b := newLedger(o)
+			// This test exercises H independently of target sizing.
+			b.goals[partStage] = b.accounts[partStage].limit
 			s := &Store{budget: b}
 			base := b.snapshot()
 			free := b.free()
@@ -305,7 +315,7 @@ func TestPartDirectoryPreflight(t *testing.T) {
 				if k == partStage {
 					expect = installPartLimit
 				}
-				require.Equal(t, expect, s.reserveInstall(j, j.index, prepare))
+				require.Equal(t, expect, s.reserveInstall(j, prepare))
 				require.False(t, called)
 				require.Nil(t, j.pages)
 				b.accounts[k].limit = base[k].limit
@@ -313,12 +323,12 @@ func TestPartDirectoryPreflight(t *testing.T) {
 			// After the installation guard is in use, even one new index byte
 			// cannot displace the final progress reserve.
 			b.limit -= free + b.install
-			require.Equal(t, installGlobalLimit, s.reserveInstall(j, j.index-1, prepare))
+			require.Equal(t, installGlobalLimit, s.reserveInstall(j, prepare))
 			b.limit += free + b.install
 			require.False(t, called)
 			// A shared page over the Part limit by one byte is discovered
 			// after the index reservation. Both claims must be rolled back.
-			require.Equal(t, installPartLimit, s.reserveInstall(j, j.index, prepare))
+			require.Equal(t, installPartLimit, s.reserveInstall(j, prepare))
 			require.True(t, called)
 			require.Zero(t, pg.share.installing)
 			require.Zero(t, b.overlap)
@@ -327,7 +337,7 @@ func TestPartDirectoryPreflight(t *testing.T) {
 			require.Equal(t, base[workStage].used(), b.snapshot()[workStage].used())
 			require.Equal(t, base[partStage].used(), b.snapshot()[partStage].used())
 			pg.bytes--
-			require.Equal(t, installOK, s.reserveInstall(j, j.index, prepare))
+			require.Equal(t, installOK, s.reserveInstall(j, prepare))
 			require.Equal(t, 1, s.pendingParts)
 			require.Zero(t, b.snapshot()[partStage].left())
 			b.mu.Lock()
@@ -350,36 +360,31 @@ func TestRetainedDataPreservesInput(t *testing.T) {
 			o.MetadataBytes = 120 << 20
 			b := newLedger(o)
 			const size = 1024
-			require.Equal(t, o.MemoryBytes-o.MinimumBytes()+initialSeriesBytes, b.retentionRoom())
-			left := b.retentionRoom() - size
+			require.True(t, b.take(retiredStage, b.floor[retiredStage]))
+			left := b.longRoom(metadataStage) - size
 			require.True(t, b.take(metadataStage, left))
 			p := &memoryPage{bytes: size}
 			p.share.add(b, activeStage, size, 1)
 			b.commit(activeStage)
-			require.Equal(t, minimumInputBytes, b.free())
-			require.Equal(t, size, b.retentionRoom())
-			// Two readers reserve one underlying page.
+			require.Equal(t, size, b.free())
 			for range 2 {
-				p.share.add(b, retiredStage, size, 1)
-				b.commit(retiredStage)
+				require.True(t, b.pinReadPage(p))
 				require.Zero(t, b.retentionRoom())
-				require.Equal(t, minimumInputBytes, b.free())
+				require.Zero(t, b.free())
 			}
 			p.share.drop(b, activeStage, size, 1)
 			b.commit(activeStage, retiredStage)
 			require.False(t, b.take(metadataStage, 1))
 			require.False(t, b.take(retiredStage, 1))
 			require.True(t, b.tryReceipt())
-			require.True(t, b.tryReceipt())
-			require.Zero(t, b.retentionRoom())
-			b.releaseReceipt()
+			require.False(t, b.tryReceipt())
 			b.releaseReceipt()
 			r := testReceiver(nil)
 			r.limits, r.budget = o, b
 			require.NoError(t, r.ApplyOptions(DefaultReceiverOptions()))
 			_, l, err := r.acquire(t.Context(), 100)
 			require.NoError(t, err)
-			require.NoError(t, l.grow(minimumInputBytes-100))
+			require.NoError(t, l.grow(b.floor[decodeStage]-100))
 			require.ErrorIs(t, l.grow(1), ErrBusy)
 			l.release()
 			p.share.drop(b, retiredStage, size, 1)
@@ -390,7 +395,7 @@ func TestRetainedDataPreservesInput(t *testing.T) {
 			require.Equal(t, size, b.retentionRoom())
 			require.True(t, b.take(retiredStage, size))
 			require.Zero(t, b.retentionRoom())
-			require.True(t, b.take(retiredStage, -size))
+			require.True(t, b.take(retiredStage, -size-b.floor[retiredStage]))
 			require.True(t, b.take(metadataStage, -left))
 			require.Zero(t, b.receipts)
 			require.Equal(t, 0, b.guardPeak)
@@ -402,9 +407,25 @@ func TestRetainedDataPreservesInput(t *testing.T) {
 // of the same input page. Admission must count a page once even when the
 // first occurrence was a duplicate, or a preceding group still holds it.
 func TestInterleavedPublicationPlan(t *testing.T) {
-	for _, mode := range []string{"wal", "memory"} {
-		t.Run(mode, func(t *testing.T) {
-			o := testOptions(mode)
+	for _, name := range []string{"wal", "wal_page", "memory"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := StoreOptions{MemoryBytes: 128 << 20, Durability: name}
+			descriptor := groupDescriptorBytes
+			if name == "wal_page" {
+				cfg.Durability, cfg.WALPageWait = "wal", time.Millisecond
+				descriptor += walPageFrameBytes
+			}
+			o, err := cfg.resolve(detectLimits())
+			require.NoError(t, err)
+			mode := o.Durability
+			if name == "wal_page" {
+				// The worst case dispatches each queued row independently.
+				require.GreaterOrEqual(t, o.queueReservationBytes(), headBaseBytes+headRowBytes+descriptor+walFreshBytes+walItemBytes)
+				required := o.quotaMinimums()
+				require.GreaterOrEqual(t, required[queueStage], required[inflightStage])
+			} else {
+				require.Equal(t, queuePlanBytes, o.queueReservationBytes())
+			}
 			const payload = 4096
 			const block = 1024
 			s := &Store{opts: o}
@@ -428,7 +449,7 @@ func TestInterleavedPublicationPlan(t *testing.T) {
 					n--
 				}
 				index := headBaseBytes + n*headRowBytes
-				private := groupDescriptorBytes + n*walFreshBytes + len(g.items)*walItemBytes
+				private := descriptor + n*walFreshBytes + len(g.items)*walItemBytes
 				s.opts.ActiveHeadBytes = 2*payload + index
 				s.opts.WALInflightBytes = s.opts.ActiveHeadBytes + 2*block + private
 				s.budget = newLedger(s.opts)

@@ -164,7 +164,7 @@ type catalogReader struct {
 func (m chunkCatalog) openIndex() (catalogReader, error) {
 	const stride = int64(catalogOrders) * catalogRowBytes
 	if c := m.readCache; c != nil && len(c.entries) != 0 && m.Count <= int64(c.limit)/stride {
-		f, err := c.open(m.table())
+		f, err := c.openTable(m)
 		if err != nil {
 			return catalogReader{}, err
 		}

@@ -178,7 +178,7 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 	settings := flushSettings(opts)
 	s := &Store{
 		flush:  flushCoordinator{settings: settings},
-		budget: newLedger(opts), definitions: make(map[string]*definition),
+		budget: newRecoveryLedger(opts), definitions: make(map[string]*definition),
 		lateBuffers: make(map[int64]*writeBuffer), locations: make(map[uint64]*headPage),
 		opts: opts, summaries: make(map[string]*seriesSummary),
 		maintenance: make(chan maintenanceResult, opts.BackgroundConcurrency),
@@ -196,9 +196,6 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 		if prev := s.summaries[r.Series]; prev != nil && prev.id != r.SeriesID {
 			return fmt.Errorf("inconsistent Geo series ID at LSN %d: got %d, want %d", n, r.SeriesID, prev.id)
 		}
-		if s.summaries[r.Series] == nil && !s.budget.take(metadataStage, definitionBytes(r.Series)) {
-			return ErrSeriesLimit
-		}
 		s.updateSummary(n, r)
 		s.last = max(s.last, n)
 		w := geoWindow(r.Time)
@@ -210,6 +207,7 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.budget.online()
 	s.log, s.storage = d, d
 	d.lookupSeriesID = func(name string) uint64 {
 		s.indexMu.RLock()

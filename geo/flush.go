@@ -115,6 +115,8 @@ func (s *Store) startPublication() {
 }
 
 func (c *chunkDisk) syncFlushGroup(group []*flushBatch) error {
+	started := time.Now()
+	defer c.metrics.observeStorageStage("flush", "sync_group", started)
 	for _, b := range group {
 		for _, out := range b.chunks {
 			if err := out.sync(c); err != nil {
@@ -132,6 +134,8 @@ func (c *chunkDisk) syncFlushGroup(group []*flushBatch) error {
 }
 
 func (c *chunkDisk) publishFlushGroup(group []*flushBatch) error {
+	started := time.Now()
+	defer c.metrics.observeStorageStage("flush", "publish_group", started)
 	if c.afterSealStep != nil {
 		c.afterSealStep("flush-before-publish")
 	}
@@ -169,6 +173,7 @@ func (s *Store) finishFlush(result maintenanceResult) {
 		s.reportHead()
 		return
 	case publishParts:
+		completed := time.Now()
 		s.flush.publishing = false
 		s.flush.queue = slices.Delete(s.flush.queue, 0, len(j.group))
 		s.indexMu.Lock()
@@ -177,6 +182,8 @@ func (s *Store) finishFlush(result maintenanceResult) {
 			s.flush.files -= b.files
 			s.flush.metadata -= b.metadata
 			s.budget.mu.Lock()
+			work := &s.budget.samples[workStage]
+			work.age = max(work.age, completed.Sub(b.started))
 			s.budget.useWork(-b.metadata)
 			s.budget.commit(workStage)
 			s.budget.mu.Unlock()

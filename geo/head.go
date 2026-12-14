@@ -15,7 +15,7 @@ type residentRow struct {
 }
 
 // A location is part of a shared append page. The coordinator owns links
-// while in Head. The optional query cache can reuse them after retirement.
+// while in Head.
 // A builder reads the immutable value, never the links or the summary.
 type headRow struct {
 	value        memoryPartRow
@@ -43,9 +43,9 @@ type headPage struct {
 // A shared buffer owns consecutive pages for one routing class. Sealing a
 // buffer and changing index pages are independent operations.
 type writeBuffer struct {
-	first, last *headPage
-	born        time.Time
-	bytes, rows int
+	first, last         *headPage
+	born                time.Time
+	bytes, rows, target int
 }
 
 type pageList struct {
@@ -117,15 +117,6 @@ func (s *Store) latestCandidate(series string, at int64, through uint64) (blockK
 	}
 	if ss.latestLSN <= through && ss.maxTime <= at {
 		return blockKey{time: ss.maxTime, lsn: ss.latestLSN}, true
-	}
-	if s.opts.QueryCacheBytes != 0 {
-		b := s.budget
-		b.mu.Lock()
-		n := b.recent.exact(ss.id, at, through)
-		b.mu.Unlock()
-		if n != 0 {
-			return blockKey{time: at, lsn: n}, true
-		}
 	}
 	return blockKey{}, false
 }
@@ -215,7 +206,7 @@ func (s *Store) attachPage(c *headPage, now time.Time, rows []Record) {
 			s.lateBuffers[c.window] = b
 		}
 	}
-	if b.rows != 0 && b.bytes+c.charge+c.payload > s.bufferTarget() {
+	if b.rows != 0 && b.bytes+c.charge+c.payload > b.target {
 		s.seal(b, "capacity")
 	}
 	c.born, c.buffer, c.stage = now, b, activeStage
@@ -223,6 +214,7 @@ func (s *Store) attachPage(c *headPage, now time.Time, rows []Record) {
 		s.lateBuffers[c.window] = b
 	}
 	if b.rows == 0 {
+		b.target = s.opts.ActiveBufferBytes
 		b.born = now
 		b.first = c
 	} else {
@@ -266,12 +258,10 @@ func (s *Store) attachPage(c *headPage, now time.Time, rows []Record) {
 		}
 	}
 	s.last = c.first + uint64(len(c.rows)) - 1
-	if b.bytes >= s.bufferTarget() {
+	if b.bytes >= b.target {
 		s.seal(b, "capacity")
 	}
 }
-
-func (s *Store) bufferTarget() int { return s.opts.ActiveBufferBytes }
 
 // Each locator page owns a reference per run, not a bitmap or map per row.
 func (c *headPage) reference(b *ledger, add, drop stage) {
@@ -300,14 +290,22 @@ func (s *Store) freezePage(c *headPage) {
 	b := s.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	before := b.free()
+	base := b.accounts[frozenStage].held
 	c.reference(b, frozenStage, noStage)
-	if c.charge > b.accounts[frozenStage].left() {
+	if !b.allow(frozenStage, base, b.accounts[frozenStage].held-base+c.charge, false) {
 		c.reference(b, noStage, frozenStage)
 		return
 	}
 	c.reference(b, noStage, activeStage)
 	b.private(activeStage, -c.charge)
 	b.private(frozenStage, c.charge)
+	if b.free() < min(0, before) {
+		b.private(frozenStage, -c.charge)
+		b.private(activeStage, c.charge)
+		c.reference(b, activeStage, frozenStage)
+		return
+	}
 	b.commit(activeStage, frozenStage)
 	c.stage = frozenStage
 	s.activeRows -= len(c.rows)
@@ -409,9 +407,8 @@ func (s *Store) removeHeadPages(pages []*headPage) {
 		}
 		b := s.budget
 		b.private(c.stage, -c.charge)
-		target := b.retainRecent(c)
-		c.reference(b, target, c.stage)
-		c.stage = target
+		c.reference(b, noStage, c.stage)
+		c.stage = noStage
 	}
 }
 

@@ -35,6 +35,8 @@ func (s *Store) sealWAL(g *commitGroup, more, closing bool) (bool, error) {
 		return false, nil
 	case closing:
 		reason = "shutdown"
+	case s.opts.WALPageWait > 0:
+		reason = "page"
 	case delay <= 0:
 		reason = "deadline"
 	case s.pipeline.segmentBytes >= s.pipeline.segmentLimit:
@@ -70,7 +72,7 @@ func (s *Store) sealWAL(g *commitGroup, more, closing bool) (bool, error) {
 }
 
 // Uncompressed column lengths never decrease as rows are appended. Try the
-// whole candidate first, then bisect only the newly staged suffix. A single
+// whole candidate first, then search only the newly staged suffix. A single
 // oversized observation retains its own frame and streams through one buffer.
 func fitWAL(first uint64, rows []Record, previous walPlan, capacity int) (walPlan, error) {
 	var candidate walPlan
@@ -80,17 +82,26 @@ func fitWAL(first uint64, rows []Record, previous walPlan, capacity int) (walPla
 	if candidate.bytes <= capacity || len(rows) == 1 {
 		return candidate, nil
 	}
-	low, high := previous.end(), len(rows)
-	for low+1 < high {
-		mid := low + (high-low)/2
+	// Each probe measures the entire prefix, including previously fitted
+	// pages. Interpolate between exact byte counts for regular Point rows.
+	// Only an exact measurement can move a boundary. Limit speculative
+	// probes so a wide scan or late series definitions cannot turn the
+	// remaining search into a linear walk.
+	for probe := 0; previous.end()+1 < candidate.end(); probe++ {
+		span := candidate.end() - previous.end()
+		step := span / 2
+		if probe < 3 && previous.bytes < capacity {
+			fraction := float64(capacity-previous.bytes) / float64(candidate.bytes-previous.bytes)
+			step = max(1, min(span-1, int(fraction*float64(span))))
+		}
 		var part walPlan
-		if err := part.add(first, rows[:mid]); err != nil {
+		if err := part.add(first, rows[:previous.end()+step]); err != nil {
 			return walPlan{}, err
 		}
-		if part.bytes <= capacity || mid == 1 {
-			low, previous = mid, part
+		if part.bytes <= capacity || part.end() == 1 {
+			previous = part
 		} else {
-			high = mid
+			candidate = part
 		}
 	}
 	return previous, nil

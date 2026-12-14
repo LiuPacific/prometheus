@@ -11,15 +11,26 @@ import (
 
 const (
 	groupDescriptorBytes = 128
+	walPageFrameBytes    = 448
 	walItemBytes         = int(unsafe.Sizeof((*item)(nil)))
 	recordBytes          = int(unsafe.Sizeof(Record{}))
 	walFreshBytes        = recordBytes + 64
 )
 
+// Page mode allocates frame descriptors on admission. Frame mode prepays
+// the completion ring in the store's fixed metadata budget.
+func (o *StoreOptions) walDescriptorBytes() int {
+	if o.WALPageWait > 0 {
+		return groupDescriptorBytes + walPageFrameBytes
+	}
+	return groupDescriptorBytes
+}
+
 type publication struct {
 	pages                    []*headPage
 	index, private, retained int
 	direct                   bool
+	waiting                  stage
 }
 
 // The WAL admission calculation uses the *empty* Active limit. The current
@@ -30,11 +41,22 @@ func (s *Store) planPublication(g *commitGroup) (publication, int, int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	wal := s.pipeline != nil
-	a := b.accounts[activeStage].left()
+	base := b.accounts[activeStage].used()
 	if wal {
-		a = s.opts.ActiveHeadBytes
+		base = 0
 	}
-	free := b.accounts[inflightStage].left()
+	activeBudget := min(b.goal(activeStage), s.opts.ActiveHeadBytes, b.accounts[activeStage].limit) - base
+	inflight := b.accounts[inflightStage]
+	free := b.goal(inflightStage) - inflight.used()
+	var needA, needI int
+	defer func() {
+		if needA > 0 {
+			b.allow(activeStage, base, needA, base == 0 && needA > activeBudget && len(g.items) == 1)
+		}
+		if wal && needI > 0 {
+			b.permit(inflightStage, needI, inflight.used() == 0 && needI > free && len(g.items) == 1)
+		}
+	}()
 	first := s.assignedLSN() + 1
 	// A queue block owns exactly one input page. History results and
 	// deferred rows may interleave blocks. Use two distinct coordinator
@@ -52,7 +74,7 @@ func (s *Store) planPublication(g *commitGroup) (publication, int, int) {
 		if wal {
 			extra = walItemBytes
 			if j == 0 {
-				extra += groupDescriptorBytes
+				extra += s.opts.walDescriptorBytes()
 			}
 			if newPage && pg.selected != seen {
 				pg.selected = seen
@@ -83,15 +105,27 @@ func (s *Store) planPublication(g *commitGroup) (publication, int, int) {
 			direct = n == 0 && pg.bytes+index > s.opts.ActiveHeadBytes
 			if direct {
 				index = 0
-			} else if active+plan.index+index > a {
-				return plan, j, n
+			} else {
+				needA = active + plan.index + index
+				if needA > activeBudget && (j != 0 || base != 0) {
+					if needA <= b.accounts[activeStage].left() {
+						plan.waiting = activeStage
+					}
+					return plan, j, n
+				}
 			}
 			if wal {
 				extra += walFreshBytes
 			}
 		}
-		if wal && held+plan.private+plan.index+index+extra > free {
-			return plan, j, n
+		if wal {
+			needI = held + plan.private + plan.index + index + extra
+			if needI > free && (j != 0 || inflight.used() != 0 || needI > inflight.left()) {
+				if needI <= inflight.left() {
+					plan.waiting = inflightStage
+				}
+				return plan, j, n
+			}
 		}
 		if it.fresh {
 			n++
@@ -170,9 +204,10 @@ func (s *Store) reservePrefix(g *commitGroup) (publication, error) {
 			}
 			b := s.budget
 			b.mu.Lock()
-			b.promise(queueStage, -len(g.items)*queuePlanBytes)
+			b.promise(queueStage, -len(g.items)*s.opts.queueReservationBytes())
 			b.moveInput(g.items, queueStage, inflightStage)
 			b.private(inflightStage, plan.index+plan.private)
+			b.movable[inflightStage] += plan.index
 			b.commit(queueStage, inflightStage)
 			b.mu.Unlock()
 			for _, i := range g.items {
@@ -205,8 +240,9 @@ func (s *Store) reservePrefix(g *commitGroup) (publication, error) {
 			if before == 0 {
 				return publication{}, ErrTooLarge
 			}
+			head := s.pipeline.at(0)
 			s.pipeline.retireReady(s)
-			if before > s.pipeline.count {
+			if before > s.pipeline.count || head != s.pipeline.at(0) {
 				continue
 			}
 			if !g.items[0].yielded && s.trySmallerGroup(g, &checked) {
@@ -219,7 +255,13 @@ func (s *Store) reservePrefix(g *commitGroup) (publication, error) {
 		} else {
 			s.pressure = true
 		}
+		if plan.waiting != noStage {
+			s.budget.mu.Lock()
+			s.budget.beginWait(plan.waiting, time.Now())
+			s.budget.mu.Unlock()
+		}
 		s.advanceWork()
+		s.budget.endWait(plan.waiting)
 	}
 }
 
@@ -239,9 +281,10 @@ func (s *Store) takeActive(plan *publication, memory []*item) bool {
 		return false
 	}
 	if memory != nil {
-		b.promise(queueStage, -len(memory)*queuePlanBytes)
+		b.promise(queueStage, -len(memory)*s.opts.queueReservationBytes())
 		memory[0].planned = true
 	} else {
+		b.movable[inflightStage] -= plan.index
 		b.private(inflightStage, -plan.index)
 	}
 	b.private(activeStage, plan.index)

@@ -35,14 +35,14 @@ const (
 )
 
 type maintenanceJob struct {
-	batch                         *flushBatch
-	group                         []*flushBatch
-	kind                          maintenanceKind
-	chunks                        []*headPage
-	parts                         []*memoryPartState
-	window                        int64
-	work, index, bridge, incoming int
-	pages                         []*memoryPage
+	batch                 *flushBatch
+	group                 []*flushBatch
+	kind                  maintenanceKind
+	chunks                []*headPage
+	parts                 []*memoryPartState
+	window                int64
+	work, index, incoming int
+	pages                 []*memoryPage
 }
 type maintenanceResult struct {
 	outputs   []*stagedChunk
@@ -71,33 +71,34 @@ const (
 // Reserve both the complete workspace and the future index atomically,
 // then allocate outside the ledger lock. The exact shared pages are
 // claimed before dispatch and stay immutable until installation.
-func (s *Store) reserveInstall(j *maintenanceJob, source int, assemble func()) installBlock {
+func (s *Store) reserveInstall(j *maintenanceJob, assemble func()) installBlock {
 	b := s.budget
 	b.mu.Lock()
 	switch {
-	case j.index > b.accounts[partStage].left():
+	case !b.permit(partStage, j.index, false):
 		b.mu.Unlock()
 		return installPartLimit
-	case j.work > b.accounts[workStage].left():
+	case !b.permit(workStage, j.work, false):
 		b.mu.Unlock()
 		return installWorkLimit
 	}
-	j.bridge = max(0, j.index-source)
-	b.reclaimRecent(j.work + j.bridge)
-	if j.kind == mergeParts && j.work > b.free() {
-		b.mu.Unlock()
-		return installGlobalLimit
-	}
+	// The full output is already inside W. Exclude the duplicate P
+	// promise globally, and protect the loss of W's credit on install.
+	// Even if a source is released, its own floor may have to be refilled.
+	b.reclaimRecent(j.work)
+	beforeFree := b.free()
 	b.promise(partStage, j.index)
 	b.promise(workStage, j.work)
-	b.overlap += j.index - j.bridge
-	if b.charge()+b.progress > b.limit {
-		b.overlap -= j.index - j.bridge
+	b.overlap += j.index
+	short := max(0, -b.free()) - max(0, -beforeFree)
+	if short > 0 && (beforeFree < 0 || j.kind == mergeParts || short > j.index || short > b.install-b.installUsed || b.progressUsed > 0) {
+		b.overlap -= j.index
 		b.promise(workStage, -j.work)
 		b.promise(partStage, -j.index)
 		b.mu.Unlock()
 		return installGlobalLimit
 	}
+	b.installUsed += max(0, short)
 	b.commit(partStage, workStage)
 	b.mu.Unlock()
 
@@ -106,15 +107,26 @@ func (s *Store) reserveInstall(j *maintenanceJob, source int, assemble func()) i
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	before := b.accounts[partStage].held
+	beforeFree = b.free()
 	for _, p := range j.pages {
 		p.claimPart(b)
 	}
 	j.incoming = b.accounts[partStage].held - before
 	b.useWork(j.index)
-	if b.accounts[partStage].left() < 0 {
+	status := installOK
+	if !b.allow(partStage, before+b.accounts[partStage].reserved, j.incoming, false) {
+		status = installPartLimit
+	} else if more := max(0, -b.free()) - max(0, -beforeFree); more > 0 {
+		if j.kind == mergeParts || more > b.install-b.installUsed || b.progressUsed > 0 {
+			status = installGlobalLimit
+		} else {
+			b.installUsed += more
+		}
+	}
+	if status != installOK {
 		s.unreserveInstall(j)
 		b.commit(partStage, workStage)
-		return installPartLimit
+		return status
 	}
 	b.commit(partStage, workStage)
 	s.pendingParts++
@@ -126,7 +138,7 @@ func (s *Store) unreserveInstall(j *maintenanceJob) {
 	b.promise(partStage, -j.index)
 	b.useWork(-j.index)
 	b.promise(workStage, -j.work)
-	b.overlap -= j.index - j.bridge
+	b.overlap -= j.index
 	for _, p := range j.pages {
 		p.unclaimPart(b)
 	}
@@ -210,12 +222,13 @@ func (s *Store) startHeadBuild() installBlock {
 		return installPartLimit
 	}
 	j := &maintenanceJob{kind: buildHead, window: s.window}
-	rows, source, body := 0, 0, 0
+	rows, body := 0, 0
 	chunks, pages, windows := 0, 0, 0
 	var oldest time.Time
 	var lastWindow int64
 	s.planGeneration++
 	limit := "input"
+	target := s.opts.MemoryPartTargetBytes
 selectPages:
 	for c := s.ready.first; c != nil; c = c.next {
 		n := rows + len(c.rows)
@@ -236,12 +249,12 @@ selectPages:
 		index := partIndexSize(n, pageCount, runs)
 		work := 4096 + index + 8*n + 8*(chunks+1)
 		size := index + payload
-		target := s.opts.MemoryPartTargetBytes
+
 		switch {
 		case size > s.opts.MemoryPartMaxBytes:
 			limit = "part_size"
 			break selectPages
-		case work > s.opts.BuildWorkBytes:
+		case work > s.budget.buildLimit:
 			limit = "workspace"
 			break selectPages
 		case rows > 0 && size > target && size-target > target-(j.index+body):
@@ -252,7 +265,6 @@ selectPages:
 		pages, windows, lastWindow = pageCount, runs, c.window
 		j.work, j.index = work, index
 		rows, body = n, payload
-		source += c.charge
 		if oldest.IsZero() || c.born.Before(oldest) {
 			oldest = c.born
 		}
@@ -265,7 +277,7 @@ selectPages:
 		// This page needs the direct flush path.
 		return installWorkLimit
 	}
-	if blocked := s.reserveInstall(j, source, func() {
+	if blocked := s.reserveInstall(j, func() {
 		j.chunks = make([]*headPage, chunks)
 		j.pages = make([]*memoryPage, 0, pages)
 		c := s.ready.first
@@ -282,6 +294,10 @@ selectPages:
 		}
 	}); blocked != installOK {
 		return blocked
+	}
+	s.budget.buildCount++
+	if limit == "workspace" {
+		s.budget.truncated++
 	}
 	if s.metrics != nil {
 		s.metrics.partBuilds.WithLabelValues(limit).Inc()
@@ -334,7 +350,7 @@ func (s *Store) startMerge(available []*memoryPartState) bool {
 			}
 			index := p.indexBytes + memoryPartStateBytes
 			need := source + index + 4096 + 8*(rows+p.count()) + 48*(pages+len(p.pages)) + 160*(count+1)
-			if size+p.bytes+memoryPartStateBytes > s.opts.MemoryPartMaxBytes || need > s.opts.BuildWorkBytes {
+			if size+p.bytes+memoryPartStateBytes > s.opts.MemoryPartMaxBytes || need > s.budget.buildLimit {
 				break
 			}
 			count++
@@ -350,7 +366,7 @@ func (s *Store) startMerge(available []*memoryPartState) bool {
 		j := &maintenanceJob{kind: mergeParts, index: source, work: work}
 		// Busy inputs already hold all pages in P until the output has
 		// taken over. A second list of those pages serves no purpose.
-		if s.reserveInstall(j, source, func() {
+		if s.reserveInstall(j, func() {
 			j.parts = make([]*memoryPartState, 0, count)
 			for _, v := range available[i:] {
 				if eligible(v.part) {
@@ -400,6 +416,7 @@ func (s *Store) finishWork(result maintenanceResult) {
 		if job.index != 0 {
 			s.budget.mu.Lock()
 			s.unreserveInstall(job)
+			s.budget.commit(partStage, workStage)
 			s.budget.mu.Unlock()
 			s.pendingParts--
 		}

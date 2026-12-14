@@ -162,21 +162,27 @@ func TestQueryMappingPathReuse(t *testing.T) {
 	dir := t.TempDir()
 	path, next := filepath.Join(dir, "data"), filepath.Join(dir, "replacement")
 	require.NoError(t, os.WriteFile(path, []byte{1}, 0o600))
-	first, err := cache.open(path)
+	first, g1, err := cache.openGeneration(path)
 	require.NoError(t, err)
 	require.NoError(t, cache.retire(path))
 	require.NoError(t, os.WriteFile(next, []byte{2}, 0o600))
 	require.NoError(t, os.Rename(next, path))
-	second, err := cache.open(path)
+	second, g2, err := cache.openGeneration(path)
 	require.NoError(t, err)
 	require.NotSame(t, first, second)
+	require.NotZero(t, g1)
+	require.NotZero(t, g2)
+	require.NotEqual(t, g1, g2)
+	require.False(t, cache.current(first, g1))
+	require.True(t, cache.current(second, g2))
 	require.Equal(t, byte(1), first.Bytes()[0])
 	require.Equal(t, byte(2), second.Bytes()[0])
 	require.NoError(t, cache.release(first))
 	require.Equal(t, 1, cache.size)
-	again, err := cache.open(path)
+	again, g3, err := cache.openGeneration(path)
 	require.NoError(t, err)
 	require.Same(t, second, again)
+	require.Equal(t, g2, g3)
 	require.NoError(t, cache.retire(dir))
 	require.NoError(t, cache.release(again))
 	require.Equal(t, 1, cache.size)
@@ -220,4 +226,77 @@ func BenchmarkQueryMappingHit(b *testing.B) {
 			})
 		})
 	}
+}
+
+func TestQueryMappingGenerationBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	path, link := filepath.Join(dir, "original"), filepath.Join(dir, "merged")
+	require.NoError(t, os.WriteFile(path, []byte("immutable"), 0o600))
+	require.NoError(t, os.Link(path, link))
+	cache := queryMappings{entries: make([]queryMapping, 1), limit: 1024}
+	defer cache.retire("")
+	first, g1, err := cache.openGeneration(path)
+	require.NoError(t, err)
+	require.NotZero(t, g1)
+	private, gen, err := cache.openGeneration(link)
+	require.NoError(t, err)
+	require.Zero(t, gen)
+	require.NoError(t, cache.release(private))
+	require.NoError(t, cache.release(first))
+	second, g2, err := cache.openGeneration(link)
+	require.NoError(t, err)
+	require.NotEqual(t, g1, g2)
+	require.True(t, cache.current(second, g2))
+	require.NoError(t, cache.release(second))
+	remap, g3, err := cache.openGeneration(path)
+	require.NoError(t, err)
+	require.NotEqual(t, g1, g3)
+	require.NoError(t, cache.release(remap))
+	cache.generation = ^uint64(0)
+	bypass, gen, err := cache.openGeneration(link)
+	require.NoError(t, err)
+	require.Zero(t, gen)
+	require.False(t, cache.current(bypass, gen))
+	require.NoError(t, cache.release(bypass))
+}
+
+func TestQueryTableHintLifecycle(t *testing.T) {
+	cache := &queryMappings{entries: make([]queryMapping, 3), limit: 4096}
+	m := chunkCatalog{StoreID: 1, Generation: 2, Count: 1, readCache: cache, dir: t.TempDir()}
+	write := func(path string, value byte) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		buf := bytes.Repeat([]byte{value}, catalogRowBytes*int(catalogOrders))
+		require.NoError(t, os.WriteFile(path+".tmp", buf, 0o600))
+		require.NoError(t, os.Rename(path+".tmp", path))
+	}
+	check := func(c chunkCatalog, want byte) {
+		t.Helper()
+		r, err := c.openIndex()
+		require.NoError(t, err)
+		require.Equal(t, want, r.mapped.Bytes()[0])
+		require.NoError(t, r.close())
+	}
+	write(m.table(), 1)
+	reader, err := m.openIndex()
+	require.NoError(t, err)
+	check(m, 1)
+	require.NoError(t, cache.retire(m.table()))
+	write(m.table(), 2)
+	check(m, 2)
+	require.Equal(t, byte(1), reader.mapped.Bytes()[0])
+	require.NoError(t, reader.close())
+	for _, change := range []func(*chunkCatalog){
+		func(other *chunkCatalog) { other.Generation++ },
+		func(other *chunkCatalog) { other.StoreID++ },
+		func(other *chunkCatalog) { other.dir = t.TempDir() },
+		func(other *chunkCatalog) { other.path = filepath.Join(other.dir, "pending") },
+	} {
+		other := m
+		change(&other)
+		write(other.table(), 3)
+		check(other, 3)
+		check(m, 2)
+	}
+	require.NoError(t, cache.retire(""))
+	require.Zero(t, cache.size)
 }

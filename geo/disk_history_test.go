@@ -44,7 +44,7 @@ func TestHistoryWaiterAfterDirectPublication(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := DefaultStoreOptions()
 			// Fit the scan itself but not its Head metadata. Each request forms its own group.
-			opts.ActiveHeadBytes, opts.WALBufferBytes = late.size(), 1
+			opts.ActiveHeadBytes, opts.WALBufferBytes = max(late.size(), opts.quotaMinimums()[activeStage]), 1
 			s, err := Open(t.TempDir(), opts)
 			require.NoError(t, err)
 			probe := &writeHistoryProbes{logBackend: s.log}

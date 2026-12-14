@@ -94,7 +94,7 @@ func TestScheduledFlushTrigger(t *testing.T) {
 			case "age":
 				o.FlushInterval = 100 * time.Millisecond
 			case "sealed":
-				o.MemoryPartMaxBytes = 1
+				o.MemoryPartMaxBytes = o.quotaMinimums()[partStage]
 			}
 			s, err := Open(t.TempDir(), o)
 			require.NoError(t, err)

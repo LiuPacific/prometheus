@@ -100,7 +100,7 @@ func TestLowRetiredLimitKeepsReadSourceUntilDurable(t *testing.T) {
 	for _, mode := range []string{"wal", "memory"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := testOptions(mode)
-			cfg.RetiredBytes = 1
+			cfg.RetiredBytes = cfg.quotaMinimums()[retiredStage]
 			cfg.ActiveMaxAge, cfg.FlushInterval = time.Hour, time.Hour
 			s, err := Open(t.TempDir(), cfg)
 			require.NoError(t, err)
@@ -114,6 +114,9 @@ func TestLowRetiredLimitKeepsReadSourceUntilDurable(t *testing.T) {
 					<-gate
 				}
 			}
+			// An older reader is still borrowing the guaranteed slot.
+			require.True(t, s.budget.take(retiredStage, cfg.RetiredBytes))
+			defer s.budget.take(retiredStage, -cfg.RetiredBytes)
 			row := testPoint("a", 1, 3)
 			require.NoError(t, s.Write(t.Context(), []Record{row}))
 			wait := make(chan error, 1)
@@ -125,7 +128,7 @@ func TestLowRetiredLimitKeepsReadSourceUntilDurable(t *testing.T) {
 			}
 			accounts := s.budget.snapshot()
 			require.Positive(t, accounts[partStage].held)
-			require.Zero(t, accounts[retiredStage].held)
+			require.Equal(t, cfg.RetiredBytes, accounts[retiredStage].held)
 			q := NewQuery(s.Snapshot(), nil, QueryLimits{MaxBytes: 1})
 			_, _, _, err = s.borrowResident(1, q, nil)
 			require.ErrorIs(t, err, ErrQueryLimit)
@@ -151,7 +154,7 @@ func TestOversizeObservationUsesOneDirectPublication(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			o := testOptions(mode)
-			o.ActiveHeadBytes, o.ActiveBufferBytes = 1, 1
+			o.ActiveHeadBytes, o.ActiveBufferBytes = o.quotaMinimums()[activeStage], 1
 			o.FlushBatchBytes = 1
 			if mode == "wal" {
 				o.WALBufferBytes = 13

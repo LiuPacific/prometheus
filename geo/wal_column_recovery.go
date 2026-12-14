@@ -110,28 +110,16 @@ func (c *chunkDisk) readFrame(f walColumnFrame, missing uint64, visit replayVisi
 		for {
 			limits := QueryLimits{MaxBytes: math.MaxInt, MaxMembers: math.MaxInt}
 			allowance := c.workBytes / 2
-			// Shrink ranges first. An indivisible scan may be bigger than
-			// the flush worker's workspace. While opening, the foreground
-			// is stopped, so only that one scan can borrow unused T. Keep
-			// the largest reservation through preflight and replay.
 			if n == 1 && c.budget != nil {
-				allowance += c.replayExtra
-				if !c.replaying {
-					c.budget.mu.Lock()
-					allowance += max(0, c.budget.free())
-					c.budget.mu.Unlock()
+				if err := c.reserveReplay(page, start, f.first+uint64(start)); err != nil {
+					return err
 				}
+				allowance += c.replayExtra
 			}
 			q := &Query{memoryLeft: allowance, left: limits}
 			var err error
 			rows, err = readColumnRange(page, start, start+n, q, true)
 			if err == nil {
-				if extra := allowance - q.memoryLeft - c.workBytes/2; extra > c.replayExtra {
-					if c.replaying || !c.budget.take(recoveryStage, extra-c.replayExtra) {
-						return fmt.Errorf("insufficient Geo recovery memory at LSN %d", f.first+uint64(start))
-					}
-					c.replayExtra = extra
-				}
 				break
 			}
 			if !errors.Is(err, ErrQueryLimit) {
@@ -154,9 +142,18 @@ func (c *chunkDisk) readFrame(f walColumnFrame, missing uint64, visit replayVisi
 					return errColumnWAL
 				}
 				names = tail
-				r.Series = string(name)
-				if old := c.seriesNames[lsn]; old != "" && old != r.Series {
-					return errColumnWAL
+				if old := c.seriesNames[lsn]; old != "" {
+					if old != string(name) {
+						return errColumnWAL
+					}
+					r.Series = old
+				} else {
+					if missing == 0 {
+						if err := c.budget.recoverDefinition(lsn, borrowedHistoryText(name)); err != nil {
+							return err
+						}
+					}
+					r.Series = string(name)
 				}
 				if missing == 0 {
 					c.seriesNames[lsn] = r.Series

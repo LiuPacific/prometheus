@@ -25,7 +25,7 @@ func TestSharedBufferMixedSeriesAndHistoricalWindows(t *testing.T) {
 			opts := testOptions(mode)
 			opts.ActiveMaxAge, opts.FlushInterval = time.Hour, time.Hour
 			opts.ActiveBufferBytes = 8 << 20
-			opts.FrozenHeadBytes = 1
+			opts.FrozenHeadBytes = opts.quotaMinimums()[frozenStage]
 			opts.Registerer = prometheus.NewRegistry()
 			dir := t.TempDir()
 			s, err := Open(dir, opts)

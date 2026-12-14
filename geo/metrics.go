@@ -21,6 +21,8 @@ type storeMetrics struct {
 	stageMetrics
 	compactPublishing atomic.Bool
 	flushMetrics
+	pageSeals                                                                   *prometheus.CounterVec
+	pageFrames, pageFill, pageWait, syncPages                                   prometheus.Histogram
 	slotFill, freeWait, writerWait, dispatchDuration                            prometheus.Histogram
 	syncBuffers, syncEncoded, syncObservations                                  prometheus.Histogram
 	writerFrames, writerBytes, writerRows, writerSeconds                        *prometheus.CounterVec
@@ -82,6 +84,11 @@ func newStoreMetrics() *storeMetrics {
 	return &storeMetrics{
 		stageMetrics:        newStageMetrics(f, seconds),
 		flushMetrics:        newFlushMetrics(f, seconds),
+		pageWait:            f.NewHistogram(prometheus.HistogramOpts{Name: "wal_page_wait_seconds", Help: "Active waits for additional WAL frames on an open page.", Buckets: seconds}),
+		syncPages:           f.NewHistogram(prometheus.HistogramOpts{Name: "wal_sync_pages", Help: "Sealed pages per successful sync in WAL page mode, counting reuse of a physical block separately.", Buckets: []float64{1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128}}),
+		pageFrames:          f.NewHistogram(prometheus.HistogramOpts{Name: "wal_page_frames", Help: "Encoded frames per sealed WAL page, including streamed observations.", Buckets: []float64{1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 128, 256, 512, 1024}}),
+		pageFill:            f.NewHistogram(prometheus.HistogramOpts{Name: "wal_page_fill_ratio", Help: "Fraction of a sealed non-streaming WAL page occupied by encoded frames.", Buckets: []float64{.1, .25, .5, .75, .9, 1}}),
+		pageSeals:           f.NewCounterVec(prometheus.CounterOpts{Name: "wal_page_seals_total", Help: "Geo WAL pages sealed by trigger before writing."}, []string{"reason"}),
 		slotFill:            f.NewHistogram(prometheus.HistogramOpts{Name: "wal_slot_fill_ratio", Help: "Encoded bytes per fixed buffer capacity for each successfully synced non-streaming WAL slot.", Buckets: []float64{0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 1}}),
 		freeWait:            f.NewHistogram(prometheus.HistogramOpts{Name: "wal_free_slot_wait_seconds", Help: "Time blocked on the oldest slot when all WAL buffers are occupied.", Buckets: seconds}),
 		writerWait:          f.NewHistogram(prometheus.HistogramOpts{Name: "wal_writer_wait_seconds", Help: "Time a prepared WAL slot waits for the file writer.", Buckets: seconds}),

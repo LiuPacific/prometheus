@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -171,4 +172,36 @@ func checkPointSyncs(t *testing.T, mode string, k int) {
 	raw, err := json.Marshal(result)
 	require.NoError(t, err)
 	t.Logf("SYNC_SUMMARY %s", raw)
+}
+
+// Measure the wall time of two dirty file syncs plus the part directory.
+// Keep file creation, writing and cleanup outside the measured interval.
+func BenchmarkPackedPartSync(b *testing.B) {
+	d, err := openTestDisk(b.TempDir(), "wal", func(uint64, Record) error { return nil })
+	require.NoError(b, err)
+	defer d.close()
+	part := chunkPart{Name: "sync-bench"}
+	dir := d.partDir(part)
+	require.NoError(b, os.MkdirAll(dir, 0o700))
+	data := make([]byte, 3<<20)
+	for i := 0; i < len(data); i += 4096 {
+		data[i] = byte(i >> 12)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		out := &stagedChunk{part: part}
+		for i, size := range []int{len(data), len(data) / 2} {
+			f, err := os.Create(filepath.Join(dir, fmt.Sprintf("file-%d", i)))
+			require.NoError(b, err)
+			out.files[i] = f
+			_, err = f.Write(data[:size])
+			require.NoError(b, err)
+		}
+		b.StartTimer()
+		if err := out.sync(d); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

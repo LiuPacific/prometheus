@@ -42,6 +42,7 @@ func decodeColumnRow(raw []byte, index int, q *Query) (Record, error) {
 }
 
 type columnReader struct {
+	cache       *columnCacheRead
 	match       *historyComparison
 	validation  *columnValidation
 	q           *Query
@@ -104,14 +105,29 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 	count := min(through, n) - start
 	d.n, d.first = n, start
 	meta := raw[16:end]
+	size := 4 + 25*n
 	if packed {
-		size, err := snappy.DecodedLen(meta[4:])
-		if err != nil || size != 4+25*n {
+		decoded, err := snappy.DecodedLen(meta[4:])
+		if err != nil || decoded != size {
 			return nil, errColumnPage
 		}
 		if err = d.reserve(size); err != nil {
 			return nil, err
 		}
+	}
+	// Always validate the current extent and reserve the ordinary decode
+	// budget. A hit contains an independent, fully checked header with
+	// absolute timestamps, so only the selected rows need materialization.
+	var header columnLease
+	if d.cache != nil && raw[12] != 0 {
+		k := d.cache.page
+		k.flags, k.size, k.stored, k.checksum = raw[12], uint32(size), uint32(len(meta)), little.Uint32(raw[end:])
+		header = d.cache.acquire(k)
+	}
+	if header.slot != nil {
+		defer header.release(d.cache.b)
+		meta = header.slot.data
+	} else if packed {
 		var dst []byte
 		if match != nil {
 			if size > len(match.scratch.meta) {
@@ -122,7 +138,11 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 			var rowHeader [4 + 25*maxDiskPageRows]byte
 			dst = rowHeader[:size]
 		}
+		var err error
 		meta, err = snappy.Decode(dst, meta[4:])
+		if d.cache != nil {
+			d.cache.b.recent.stats[cacheHeader].add(blockSnappy, size)
+		}
 		if err != nil {
 			return nil, errColumnPage
 		}
@@ -132,18 +152,34 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 	if offsets.at(0) != 0 || d.m > len(raw)*64 || match != nil && (n > maxDiskPageRows || d.m > scanPageMembers || count != 1) {
 		return nil, errColumnPage
 	}
-	if err := d.reserve(320 * count); err != nil {
+	if err := d.reserve(replayRowBytes * count); err != nil {
 		return nil, err
 	}
-	if d.validation != nil {
+	switch {
+	case d.validation != nil:
 		if err := d.validation.init(n, d.m); err != nil {
 			return nil, err
 		}
-	} else {
+	case d.cache != nil && count == 1:
+		// The query returns one owned row. Keep its observation in the
+		// same allocation and leave multi-row replay storage unchanged.
+		one := new(struct {
+			rows        [1]Record
+			observation nativeObservation
+		})
+		d.rows = one.rows[:]
+		d.rows[0].native = &one.observation
+	default:
 		d.rows = make([]Record, count)
 	}
+	first, lastRow := 0, n
+	if header.slot != nil {
+		first, lastRow = start, start+count
+	} else if d.cache != nil && raw[12]&columnDelta != 0 {
+		d.cache.b.recent.stats[cacheHeader].add(blockDelta, 8*n)
+	}
 	prev := int64(0)
-	for i := range n {
+	for i := first; i < lastRow; i++ {
 		size := int(little.Uint32(meta[16*n+4*i:]))
 		shape := meta[20*n+i]
 		total := offsets.at(i+1) - offsets.at(i)
@@ -151,7 +187,7 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 			return nil, errColumnPage
 		}
 		ts := int64(little.Uint64(meta[8*n+8*i:]))
-		if raw[12]&columnDelta != 0 {
+		if header.slot == nil && raw[12]&columnDelta != 0 {
 			t := ts + prev
 			if ts > 0 && t < prev || ts < 0 && t > prev {
 				return nil, errColumnPage
@@ -178,13 +214,19 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 		r := &d.rows[i-d.first]
 		r.SeriesID = id
 		r.Time = ts
-		r.native = &nativeObservation{scan: shape == 2}
+		if r.native == nil {
+			r.native = &nativeObservation{}
+		}
+		r.native.scan = shape == 2
 		if match != nil {
 			match.same = match.same && match.want.scan == r.native.scan && match.first+total <= match.want.memberCount()
 		}
 		if shape == 2 {
 			r.native.columns = &memberColumns{count: total}
 		}
+	}
+	if header.fill != nil {
+		d.cache.copy(header.fill, meta)
 	}
 	rest := raw[end+4:]
 	var prevKind byte
@@ -205,6 +247,14 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 		prevKind, prevName = c.kind, c.name
 		if c.scope == columnX || c.scope == columnY {
 			haveXY++
+		}
+		if d.cache != nil && c.packed {
+			c.block = d.cache.page
+			c.block.ordinal, c.block.flags = uint32(i+1), rest[0]
+			c.block.descriptor = uint64(len(raw) - len(rest))
+			c.block.payload = uint64(len(raw) - len(tail) - len(c.data))
+			c.block.descriptorCRC = little.Uint32(raw[c.block.payload-4:])
+			c.block.size, c.block.stored, c.block.checksum = uint32(c.size), uint32(len(c.data)), c.sum
 		}
 		if err = d.consume(c, offsets); err != nil {
 			return nil, err
@@ -238,6 +288,7 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 }
 
 type columnDescriptor struct {
+	block                            columnBlockKey
 	width                            int
 	scale                            float64
 	kind, scope                      byte
@@ -459,6 +510,8 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 	// source. Keep temporary expansions separate from borrowed text: only
 	// a borrowed result may retain the descriptor's storage.
 	data := c.data
+	var scalar uint64
+	var haveScalar bool
 	if c.packed {
 		// Bounded replay requires direct indexing into the WAL mapping.
 		// Only disk pages may need to inflate an entire column.
@@ -468,9 +521,10 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 		if err := d.reserve(c.size); err != nil {
 			return err
 		}
-		var err error
+		n := len(c.data)
 		if c.snappyEncoded {
-			n, e := snappy.DecodedLen(c.data)
+			var e error
+			n, e = snappy.DecodedLen(c.data)
 			if e != nil || !c.decimal && n != c.size || c.decimal && (n <= len(c.data) || n >= c.size || n < 1+c.size/8) {
 				return errColumnPage
 			}
@@ -479,42 +533,70 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 					return err
 				}
 			}
-			var dst []byte
-			if d.match != nil {
-				if n > len(d.match.scratch.packed) {
-					return errColumnPage
-				}
-				dst = d.match.scratch.packed[:n]
-			}
-			if text && d.borrow {
-				c.data, err = snappy.Decode(dst, c.data)
-				data = c.data
-			} else {
-				buf := dst
-				if buf == nil && n <= 4096 {
-					var compressed [4096]byte
-					buf = compressed[:n]
-				}
-				data, err = snappy.Decode(buf, c.data)
-			}
-			if err != nil {
-				return errColumnPage
-			}
 		}
-		if c.decimal {
-			var dst []byte
-			if d.match != nil {
-				if c.size > len(d.match.scratch.numbers) {
+		var lease columnLease
+		if d.cache != nil {
+			pos := -1
+			if !text && hi == lo+1 && len(c.positions) == 0 && len(c.bitmap) == 0 {
+				pos = lo
+			}
+			lease = d.cache.lookup(c.block, pos)
+		}
+		switch {
+		case lease.scalar:
+			scalar, haveScalar = lease.number, true
+		case lease.slot != nil:
+			defer lease.release(d.cache.b)
+			data = lease.slot.data
+		default:
+			var err error
+			if c.snappyEncoded {
+				if d.cache != nil {
+					d.cache.b.recent.stats[cacheValue].add(blockSnappy, n)
+				}
+				var dst []byte
+				if d.match != nil {
+					if n > len(d.match.scratch.packed) {
+						return errColumnPage
+					}
+					dst = d.match.scratch.packed[:n]
+				}
+				if text && d.borrow {
+					c.data, err = snappy.Decode(dst, c.data)
+					data = c.data
+				} else {
+					buf := dst
+					if buf == nil && n <= 4096 {
+						var compressed [4096]byte
+						buf = compressed[:n]
+					}
+					data, err = snappy.Decode(buf, c.data)
+				}
+				if err != nil {
 					return errColumnPage
 				}
-				dst = d.match.scratch.numbers[:c.size]
-			} else if d.validation == nil && c.size <= 8*scanPageMembers {
-				var decimals [8 * scanPageMembers]byte
-				dst = decimals[:c.size]
 			}
-			data, err = readDecimalDeltas(dst, data, c.size, d.validation != nil)
-			if err != nil {
-				return errColumnPage
+			if c.decimal {
+				if d.cache != nil {
+					d.cache.b.recent.stats[cacheValue].add(blockDelta, c.size)
+				}
+				var dst []byte
+				if d.match != nil {
+					if c.size > len(d.match.scratch.numbers) {
+						return errColumnPage
+					}
+					dst = d.match.scratch.numbers[:c.size]
+				} else if d.validation == nil && c.size <= 8*scanPageMembers {
+					var decimals [8 * scanPageMembers]byte
+					dst = decimals[:c.size]
+				}
+				data, err = readDecimalDeltas(dst, data, c.size, d.validation != nil)
+				if err != nil {
+					return errColumnPage
+				}
+			}
+			if lease.fill != nil {
+				d.cache.copy(lease.fill, data)
 			}
 		}
 	}
@@ -523,10 +605,14 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 	}
 	if d.q != nil {
 		d.q.columnStats.columns++
-		d.q.columnStats.bytes += len(data)
+		if haveScalar {
+			d.q.columnStats.bytes += c.size
+		} else {
+			d.q.columnStats.bytes += len(data)
+		}
 	}
 	name := c.name
-	if !d.borrow {
+	if !d.borrow && name != "" {
 		if err := d.reserve(len(c.name)); err != nil {
 			return err
 		}
@@ -552,6 +638,8 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 		var str string
 		var value uint64
 		switch {
+		case haveScalar:
+			value = scalar
 		case text:
 			start, end := little.Uint32(c.offsets[k*4:]), little.Uint32(c.offsets[k*4+4:])
 			if d.borrow {
@@ -616,7 +704,7 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 			if len(*attrs) > 0 && (*attrs)[len(*attrs)-1].name >= name {
 				return errColumnPage
 			}
-			if err := d.reserve(96); err != nil {
+			if err := d.reserve(replayScalarBytes); err != nil {
 				return err
 			}
 			*attrs = append(*attrs, nativeAttr{name: name, bits: value, isText: text, text: str})
@@ -627,7 +715,7 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 			if len(*attrs) > 0 && (*attrs)[len(*attrs)-1].name >= name {
 				return errColumnPage
 			}
-			if err := d.reserve(352); err != nil {
+			if err := d.reserve(replayColumnBytes); err != nil {
 				return err
 			}
 			*attrs = append(*attrs, memoryAttributeColumn{name: name, isText: text})
@@ -641,7 +729,7 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 			sparse := c.count != d.m
 			if sparse {
 				length = c.rowValues(pos, k, offsets.at(row+1))
-				width = 48 // also covers sparse positions and the optional bitmap.
+				width = replaySparseBytes // also covers sparse positions and the optional bitmap.
 			}
 			if err := d.reserve(width * length); err != nil {
 				return err

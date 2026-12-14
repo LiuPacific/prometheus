@@ -217,11 +217,10 @@ func TestGeoQueryCacheHTTP(t *testing.T) {
 	}
 	scrape := func() string { return string(s.api.request(t, http.MethodGet, "/metrics", nil, nil, http.StatusOK)) }
 	s.write(t, 0, http.StatusNoContent)
-	s.check(t, 0)
 	deadline := time.Now().Add(10 * time.Second)
 	m := scrape()
-	for metric(m, "unflushed_bytes") != 0 || metric(m, "query_cache_observations") != 4 {
-		require.True(t, time.Now().Before(deadline), "expected all four observations in cache after flush")
+	for metric(m, "unflushed_bytes") != 0 {
+		require.True(t, time.Now().Before(deadline), "expected all four observations to be flushed")
 		time.Sleep(25 * time.Millisecond)
 		m = scrape()
 	}
@@ -229,10 +228,18 @@ func TestGeoQueryCacheHTTP(t *testing.T) {
 	total := metric(m, `memory_bytes{kind="limit"}`)
 	require.Equal(t, base/100*60+base%100*60/100, total)
 	t.Logf("effective available memory %d bytes, GeoStore budget %d bytes", base, total)
-	const key = `query_cache_lookups_total{result="hit"}`
-	before := metric(m, key)
+	const fills = `query_column_blocks_total{event="fill",kind="header"}`
+	const hits = `query_column_blocks_total{event="hit",kind="header"}`
+	require.Zero(t, metric(m, fills))
+	require.Zero(t, metric(m, hits))
+	// Only the Point query can populate the column cache. Its first
+	// lookup trains admission and its next one admits a verified header.
 	s.check(t, 0)
-	require.Greater(t, metric(scrape(), key), before)
+	s.check(t, 0)
+	m = scrape()
+	require.Positive(t, metric(m, fills))
+	s.check(t, 0)
+	require.Greater(t, metric(scrape(), hits), metric(m, hits))
 	s.write(t, 0, http.StatusNoContent)
 	s.write(t, 0, http.StatusBadRequest)
 	s.check(t, 0)

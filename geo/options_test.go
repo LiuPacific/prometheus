@@ -8,9 +8,66 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestWALPageWaitOptions(t *testing.T) {
+	h := hostLimits{memory: 8 << 30, files: 1024}
+	for _, cfg := range []StoreOptions{
+		{},
+		DefaultStoreOptions(),
+		{GroupWait: time.Millisecond, WALInflightGroups: 11, WALSyncBatches: 2, WALSyncBytes: 500},
+		{WALWriters: 2},
+		{Durability: "memory"},
+		{GroupWait: 3 * time.Millisecond, WALPageWait: 3 * time.Millisecond},
+		{GroupWait: time.Second, WALPageWait: 3 * time.Millisecond, WALMaxBuffers: 7, WALInflightGroups: 12},
+		{GroupWait: 3 * time.Millisecond, WALPageWait: 3 * time.Millisecond, WALSyncBatches: 2, WALSyncBytes: 500},
+		{WALPageWait: time.Millisecond, WALInflightGroups: math.MaxInt, WALSyncBatches: math.MaxInt, WALSyncBytes: math.MaxInt},
+		{WALWriters: 1, WALPageWait: time.Second},
+	} {
+		got, err := cfg.resolve(h)
+		require.NoError(t, err)
+		require.Equal(t, cfg.WALPageWait, got.WALPageWait)
+		if cfg.WALPageWait == 0 {
+			require.Equal(t, cfg.GroupWait, got.GroupWait)
+			if cfg.WALInflightGroups != 0 {
+				require.Equal(t, cfg.WALInflightGroups, got.WALInflightGroups)
+				require.Equal(t, cfg.WALSyncBatches, got.WALSyncBatches)
+				require.Equal(t, cfg.WALSyncBytes, got.WALSyncBytes)
+			}
+			continue
+		}
+		require.Zero(t, got.GroupWait)
+		require.Equal(t, got.WALMaxBuffers, got.WALInflightGroups)
+		require.Equal(t, got.WALMaxBuffers, got.WALSyncBatches)
+		require.Equal(t, got.WALMaxBuffers*got.WALBufferBytes, got.WALSyncBytes)
+		// Only the page pool affects fixed control storage in page mode.
+		other := got
+		other.WALInflightGroups++
+		require.Equal(t, got.controlBytes(), other.controlBytes())
+		other.WALMaxBuffers++
+		require.Equal(t, walBufferControlBytes+walPageControlBytes, other.controlBytes()-got.controlBytes())
+	}
+	for _, cfg := range []StoreOptions{
+		{WALPageWait: time.Millisecond, WALInflightGroups: -1},
+		{WALPageWait: time.Millisecond, WALSyncBytes: -1},
+		{WALPageWait: time.Millisecond, WALSyncBatches: -1},
+	} {
+		_, err := cfg.resolve(h)
+		require.ErrorContains(t, err, "negative Geo WAL")
+	}
+	for _, cfg := range []StoreOptions{
+		{WALPageWait: -time.Nanosecond},
+		{WALPageWait: time.Second + time.Nanosecond},
+		{WALPageWait: time.Millisecond, Durability: "memory"},
+		{WALPageWait: time.Millisecond, WALWriters: 2},
+	} {
+		_, err := cfg.resolve(h)
+		require.ErrorContains(t, err, "wal-page-wait")
+	}
+}
 
 func TestGeoMemoryPolicy(t *testing.T) {
 	const gib = 1 << 30
@@ -105,14 +162,15 @@ func TestIndependentStageDefaults(t *testing.T) {
 	opts := StoreOptions{MemoryBytes: 256 << 20}
 	a, err := opts.resolve(h)
 	require.NoError(t, err)
-	require.Equal(t, 4<<20, a.MemoryPartTargetBytes)
+	require.Equal(t, 1<<20, a.MemoryPartTargetBytes)
+	require.Equal(t, a.goals[partStage]/(2*a.MemoryPartsTargetCount), a.MemoryPartTargetBytes)
 	require.Equal(t, 8<<20, a.MemoryPartMaxBytes)
 	opts.MemoryPartsBytes = 64 << 20
 	opts.ActiveHeadBytes = 120 << 20
 	opts.FrozenHeadBytes = 130 << 20
 	b, err := opts.resolve(h)
 	require.NoError(t, err)
-	require.Equal(t, 2<<20, b.MemoryPartTargetBytes)
+	require.Equal(t, a.MemoryPartTargetBytes, b.MemoryPartTargetBytes, "same target within different hard limits")
 	require.Equal(t, 4<<20, b.MemoryPartMaxBytes)
 	require.Equal(t, a.FlushBatchBytes, b.FlushBatchBytes)
 	require.Equal(t, a.FlushWorkBytes, b.FlushWorkBytes)
