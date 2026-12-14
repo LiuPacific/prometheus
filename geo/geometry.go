@@ -11,7 +11,6 @@ import (
 
 	"github.com/prometheus/common/model"
 
-	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/schema"
 )
@@ -69,7 +68,7 @@ func (q *Query) project(ctx context.Context, g *GeometryResult, field string, ma
 			if len(row.Points) != 1 || row.Type != "Point" {
 				return nil, fmt.Errorf("%w: expected one Point in %s", ErrQuery, row.Labels)
 			}
-			if row.Points[0].Attrs[field] != nil {
+			if _, present := row.Points[0].Attrs[field]; present {
 				capacity++
 			}
 			if capacity > maxSamples {
@@ -88,15 +87,14 @@ func (q *Query) project(ctx context.Context, g *GeometryResult, field string, ma
 		}
 		value := float64(len(o.Points))
 		if field != "" {
-			a := o.Points[0].Attrs[field]
-			if a == nil {
+			a, ok := o.Points[0].Attrs[field]
+			if !ok {
 				continue
 			}
-			number, ok := a.GetValue().(*writepb.Attribute_Number)
-			if !ok {
+			if a.IsText {
 				return nil, fmt.Errorf("%w: %s.%s is not numeric", ErrQuery, o.Labels, field)
 			}
-			value = number.Number
+			value = a.Number
 		}
 		if err := out.add(ctx, o.Labels, value); err != nil {
 			return nil, err

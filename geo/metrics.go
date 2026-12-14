@@ -8,6 +8,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"go.uber.org/atomic"
 )
 
 type geometryMetrics struct {
@@ -17,25 +18,35 @@ type geometryMetrics struct {
 }
 
 type storeMetrics struct {
-	walWriterSyncs                                                *prometheus.CounterVec
-	hot                                                           prometheus.Gauge
-	registry                                                      *prometheus.Registry
-	point, scan                                                   geometryMetrics
-	newMembers, duplicateMembers                                  prometheus.Counter
-	work, highWater, summaryBytes, pending, windowsPending        prometheus.Gauge
-	flushed, compacted                                            prometheus.Counter
-	active, frozen, walBytes, recovery                            prometheus.Gauge
-	checkpointSpill                                               prometheus.Gauge
-	streamedRows, spilledPages                                    prometheus.Counter
-	historySpill, historyScratch, oldestUnflushed, unflushedBytes prometheus.Gauge
-	walSync, groupBytes, groupObservations, checkpoint            prometheus.Histogram
-	rejected                                                      *prometheus.CounterVec
-	queries                                                       *prometheus.HistogramVec
-	queryObservations, queryMembers                               *prometheus.CounterVec
-	storageStage                                                  *prometheus.HistogramVec
-	memoryParts, memoryPartBytes, memoryPartRetiredBytes, workers prometheus.Gauge
-	memoryMerges                                                  prometheus.Counter
-	partPublications, partOutputs                                 *prometheus.CounterVec
+	stageMetrics
+	compactPublishing atomic.Bool
+	flushMetrics
+	slotFill, freeWait, writerWait, dispatchDuration                            prometheus.Histogram
+	syncBuffers, syncEncoded, syncObservations                                  prometheus.Histogram
+	writerFrames, writerBytes, writerRows, writerSeconds                        *prometheus.CounterVec
+	decodedColumns, decodedColumnBytes, decodedColumnValues, skippedColumns     prometheus.Counter
+	slotCapacity, slotPeak                                                      *prometheus.GaugeVec
+	slotRows                                                                    *prometheus.CounterVec
+	slotFrames, slotBytes, slotOverflow, slotRefills, syncTriggers, walFailures *prometheus.CounterVec
+	syncFrames, walWrite, walWait, walPredecessor, walPublish                   prometheus.Histogram
+	walWriterSyncs                                                              *prometheus.CounterVec
+	registry                                                                    *prometheus.Registry
+	point, scan                                                                 geometryMetrics
+	newMembers, duplicateMembers                                                prometheus.Counter
+	work, summaryBytes, pending, windowsPending                                 prometheus.Gauge
+	flushed, compacted                                                          prometheus.Counter
+	active, frozen, walBytes, recovery                                          prometheus.Gauge
+	checkpointSpill                                                             prometheus.Gauge
+	streamedRows, spilledPages                                                  prometheus.Counter
+	historySpill, historyScratch, oldestUnflushed, unflushedBytes               prometheus.Gauge
+	walSync, groupBytes, groupObservations, checkpoint                          prometheus.Histogram
+	rejected                                                                    *prometheus.CounterVec
+	queries                                                                     *prometheus.HistogramVec
+	queryObservations, queryMembers                                             *prometheus.CounterVec
+	storageStage                                                                *prometheus.HistogramVec
+	memoryParts, memoryPartBytes, workers                                       prometheus.Gauge
+	memoryMerges                                                                prometheus.Counter
+	partPublications, partOutputs                                               *prometheus.CounterVec
 }
 
 func newStoreMetrics() *storeMetrics {
@@ -44,7 +55,7 @@ func newStoreMetrics() *storeMetrics {
 	seconds := prometheus.ExponentialBuckets(0.0000625, 2, 19)
 	observations := f.NewCounterVec(prometheus.CounterOpts{Name: "write_observations_total", Help: "Published observations and confirmed identical observations, including individually committed items in partially acknowledged requests."}, []string{"geometry", "result"})
 	members := f.NewCounterVec(prometheus.CounterOpts{Name: "write_scan_members_total", Help: "Members of new or confirmed identical MultiPoint observations. Empty scans contribute zero."}, []string{"result"})
-	queue := f.NewGaugeVec(prometheus.GaugeOpts{Name: "write_queue_bytes", Help: "GeoStore admission bytes held by queued and in-flight observations."}, []string{"geometry"})
+	queue := f.NewGaugeVec(prometheus.GaugeOpts{Name: "write_queue_bytes", Help: "Logical Geo input bytes waiting for dispatch."}, []string{"geometry"})
 	wait := f.NewHistogramVec(prometheus.HistogramOpts{Name: "write_queue_wait_seconds", Help: "Time from admission to group selection, per dequeued observation.", Buckets: seconds}, []string{"geometry"})
 	visibility := f.NewHistogramVec(prometheus.HistogramOpts{Name: "write_visibility_duration_seconds", Help: "Time from admission to publication or confirmation of an already visible observation.", Buckets: seconds}, []string{"geometry"})
 	geometry := func(kind string) geometryMetrics {
@@ -56,9 +67,9 @@ func newStoreMetrics() *storeMetrics {
 			visibility:      visibility.WithLabelValues(kind),
 		}
 	}
-	head := f.NewGaugeVec(prometheus.GaugeOpts{Name: "head_bytes", Help: "GeoStore accounted Head bytes by checkpoint state."}, []string{"state"})
+	head := f.NewGaugeVec(prometheus.GaugeOpts{Name: "head_bytes", Help: "Active or frozen memory held by each Head stage."}, []string{"state"})
 	rejected := f.NewCounterVec(prometheus.CounterOpts{Name: "write_rejected_requests_total", Help: "Geo write requests rejected by the receiver or store, by reason."}, []string{"reason"})
-	for _, reason := range []string{"method", "media_type", "bad_data", "decode_busy", "store_busy", "too_large", "conflict", "canceled", "storage"} {
+	for _, reason := range []string{"method", "media_type", "bad_data", "decode_busy", "store_busy", "series_limit", "too_large", "conflict", "canceled", "storage"} {
 		rejected.WithLabelValues(reason)
 	}
 	publications := f.NewCounterVec(prometheus.CounterOpts{Name: "part_publications_total", Help: "Successful disk part publication batches by operation."}, []string{"operation"})
@@ -67,48 +78,77 @@ func newStoreMetrics() *storeMetrics {
 		publications.WithLabelValues(operation)
 		outputs.WithLabelValues(operation)
 	}
+	slotLabels := []string{"writer", "slot"}
 	return &storeMetrics{
-		walWriterSyncs:         f.NewCounterVec(prometheus.CounterOpts{Name: "wal_writer_syncs_total", Help: "Successful Geo WAL data syncs by writer."}, []string{"writer"}),
-		partPublications:       publications,
-		partOutputs:            outputs,
-		storageStage:           f.NewHistogramVec(prometheus.HistogramOpts{Name: "storage_stage_duration_seconds", Help: "Wall time spent in an individual storage stage, by operation and stage. Concurrent observations may overlap.", Buckets: seconds}, []string{"operation", "stage"}),
-		memoryParts:            f.NewGauge(prometheus.GaugeOpts{Name: "memory_parts", Help: "Immutable memory parts available to queries or background maintenance."}),
-		memoryPartBytes:        f.NewGauge(prometheus.GaugeOpts{Name: "memory_part_bytes", Help: "Accounted unique geometry-page and index bytes held by live memory parts or pinned readers."}),
-		memoryPartRetiredBytes: f.NewGauge(prometheus.GaugeOpts{Name: "memory_part_retired_bytes", Help: "Conservative diagnostic bytes retained by readers after part retirement. Already included in memory_part_bytes; do not add."}),
-		workers:                f.NewGauge(prometheus.GaugeOpts{Name: "storage_workers", Help: "Active background storage tasks."}),
-		memoryMerges:           f.NewCounter(prometheus.CounterOpts{Name: "memory_part_merges_total", Help: "Completed immutable memory part merges."}),
-		hot:                    head.WithLabelValues("cached"),
-		registry:               reg,
-		point:                  geometry("point"),
-		scan:                   geometry("multipoint"),
-		newMembers:             members.WithLabelValues("new"),
-		duplicateMembers:       members.WithLabelValues("duplicate"),
-		active:                 head.WithLabelValues("active"),
-		frozen:                 head.WithLabelValues("frozen"),
-		work:                   head.WithLabelValues("work"),
-		highWater:              f.NewGauge(prometheus.GaugeOpts{Name: "head_high_water_bytes", Help: "Peak accounted Head bytes including background work reservations."}),
-		summaryBytes:           f.NewGauge(prometheus.GaugeOpts{Name: "series_summary_bytes", Help: "Estimated persistent series summary and label bytes, outside the Head."}),
-		pending:                f.NewGauge(prometheus.GaugeOpts{Name: "head_chunks_pending", Help: "Frozen per-series chunks waiting for or undergoing publication."}),
-		checkpointSpill:        f.NewGauge(prometheus.GaugeOpts{Name: "checkpoint_spill_bytes", Help: "Current file-backed scratch bytes for oversized native scan page encoding."}),
-		streamedRows:           f.NewCounter(prometheus.CounterOpts{Name: "checkpoint_streamed_row_bytes_total", Help: "Native row bytes emitted directly without a row-sized heap buffer."}),
-		spilledPages:           f.NewCounter(prometheus.CounterOpts{Name: "checkpoint_spill_bytes_total", Help: "File-backed raw and worst-case compressed bytes reserved for oversized native scan pages."}),
-		historySpill:           f.NewGauge(prometheus.GaugeOpts{Name: "history_scan_spill_bytes", Help: "File-backed decoded scan page bytes held by current cold comparisons."}),
-		historyScratch:         f.NewGauge(prometheus.GaugeOpts{Name: "history_scratch_active_bytes", Help: "Part of the Head work reservation held by active historical duplicate checks."}),
-		oldestUnflushed:        f.NewGauge(prometheus.GaugeOpts{Name: "oldest_unflushed_timestamp_seconds", Help: "Unix time of the oldest resident page awaiting durable publication, or zero when all pages are durable."}),
-		unflushedBytes:         f.NewGauge(prometheus.GaugeOpts{Name: "unflushed_bytes", Help: "Accounted Head bytes for observations awaiting durable part publication."}),
-		windowsPending:         f.NewGauge(prometheus.GaugeOpts{Name: "windows_pending", Help: "Published old windows awaiting compaction."}),
-		flushed:                f.NewCounter(prometheus.CounterOpts{Name: "head_chunks_flushed_total", Help: "Per-series chunks durably published."}),
-		compacted:              f.NewCounter(prometheus.CounterOpts{Name: "window_compactions_total", Help: "Completed old-window compaction publications."}),
-		walBytes:               f.NewGauge(prometheus.GaugeOpts{Name: "wal_uncheckpointed_bytes", Help: "Durable WAL frame bytes not yet covered by a published checkpoint."}),
-		recovery:               f.NewGauge(prometheus.GaugeOpts{Name: "recovery_duration_seconds", Help: "Seconds spent opening and recovering GeoStore, including checkpointing the recovered WAL prefix."}),
-		walSync:                f.NewHistogram(prometheus.HistogramOpts{Name: "wal_sync_duration_seconds", Help: "Time spent in the WAL file sync operation, once per attempted group sync.", Buckets: seconds}),
-		groupBytes:             f.NewHistogram(prometheus.HistogramOpts{Name: "wal_group_bytes", Help: "Actual WAL frame bytes per successfully synced group.", Buckets: prometheus.ExponentialBuckets(64, 2, 19)}),
-		groupObservations:      f.NewHistogram(prometheus.HistogramOpts{Name: "wal_group_observations", Help: "New observations per successfully synced WAL group.", Buckets: prometheus.ExponentialBuckets(1, 2, 15)}),
-		checkpoint:             f.NewHistogram(prometheus.HistogramOpts{Name: "checkpoint_duration_seconds", Help: "Time spent building, validating and publishing a checkpoint and reclaiming its WAL.", Buckets: seconds}),
-		rejected:               rejected,
-		queries:                f.NewHistogramVec(prometheus.HistogramOpts{Name: "query_duration_seconds", Help: "Time spent reading geometry from a request snapshot.", Buckets: seconds}, []string{"kind", "result"}),
-		queryObservations:      f.NewCounterVec(prometheus.CounterOpts{Name: "query_observations_total", Help: "Observation candidates charged to Geo query budgets."}, []string{"kind"}),
-		queryMembers:           f.NewCounterVec(prometheus.CounterOpts{Name: "query_members_total", Help: "Member visits charged to Geo query budgets."}, []string{"kind"}),
+		stageMetrics:        newStageMetrics(f, seconds),
+		flushMetrics:        newFlushMetrics(f, seconds),
+		slotFill:            f.NewHistogram(prometheus.HistogramOpts{Name: "wal_slot_fill_ratio", Help: "Encoded bytes per fixed buffer capacity for each successfully synced non-streaming WAL slot.", Buckets: []float64{0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 1}}),
+		freeWait:            f.NewHistogram(prometheus.HistogramOpts{Name: "wal_free_slot_wait_seconds", Help: "Time blocked on the oldest slot when all WAL buffers are occupied.", Buckets: seconds}),
+		writerWait:          f.NewHistogram(prometheus.HistogramOpts{Name: "wal_writer_wait_seconds", Help: "Time a prepared WAL slot waits for the file writer.", Buckets: seconds}),
+		dispatchDuration:    f.NewHistogram(prometheus.HistogramOpts{Name: "wal_dispatch_duration_seconds", Help: "Time from sealing a WAL slot to dispatch, including encoding and admission.", Buckets: seconds}),
+		syncBuffers:         f.NewHistogram(prometheus.HistogramOpts{Name: "wal_sync_buffers", Help: "Distinct physical encoding buffers used per successful Geo WAL sync.", Buckets: []float64{1, 2, 3, 4}}),
+		syncEncoded:         f.NewHistogram(prometheus.HistogramOpts{Name: "wal_sync_encoded_bytes", Help: "Encoded bytes per successful Geo WAL sync.", Buckets: prometheus.ExponentialBuckets(64, 2, 19)}),
+		syncObservations:    f.NewHistogram(prometheus.HistogramOpts{Name: "wal_sync_observations", Help: "New observations per successful Geo WAL sync.", Buckets: prometheus.ExponentialBuckets(1, 2, 16)}),
+		writerFrames:        f.NewCounterVec(prometheus.CounterOpts{Name: "wal_writer_sync_frames_total", Help: "Frames synced successfully per WAL writer."}, []string{"writer"}),
+		writerRows:          f.NewCounterVec(prometheus.CounterOpts{Name: "wal_writer_sync_observations_total", Help: "Observations synced successfully per WAL writer."}, []string{"writer"}),
+		writerBytes:         f.NewCounterVec(prometheus.CounterOpts{Name: "wal_writer_sync_bytes_total", Help: "Encoded bytes synced successfully per WAL writer."}, []string{"writer"}),
+		writerSeconds:       f.NewCounterVec(prometheus.CounterOpts{Name: "wal_writer_sync_seconds_total", Help: "Time spent in file sync per WAL writer."}, []string{"writer"}),
+		slotCapacity:        f.NewGaugeVec(prometheus.GaugeOpts{Name: "wal_slot_capacity_bytes", Help: "Allocated bytes in each fixed Geo WAL encoder buffer."}, slotLabels),
+		slotPeak:            f.NewGaugeVec(prometheus.GaugeOpts{Name: "wal_slot_peak_used_bytes", Help: "Peak occupied bytes in each Geo WAL encoder buffer."}, slotLabels),
+		slotFrames:          f.NewCounterVec(prometheus.CounterOpts{Name: "wal_slot_frames_total", Help: "Column frames successfully synced by each Geo WAL slot."}, slotLabels),
+		slotRows:            f.NewCounterVec(prometheus.CounterOpts{Name: "wal_slot_observations_total", Help: "Observations successfully synced by each Geo WAL slot."}, slotLabels),
+		slotBytes:           f.NewCounterVec(prometheus.CounterOpts{Name: "wal_slot_encoded_bytes_total", Help: "Encoded bytes successfully synced by each Geo WAL slot."}, slotLabels),
+		slotOverflow:        f.NewCounterVec(prometheus.CounterOpts{Name: "wal_slot_overflow_total", Help: "Frames larger than the fixed Geo WAL slot capacity and encoded incrementally."}, slotLabels),
+		slotRefills:         f.NewCounterVec(prometheus.CounterOpts{Name: "wal_slot_refills_total", Help: "Geo WAL buffer refills before a slot completes, including multi-frame writes."}, slotLabels),
+		walFailures:         f.NewCounterVec(prometheus.CounterOpts{Name: "wal_writer_failures_total", Help: "Geo WAL appends or syncs failing by writer."}, []string{"writer"}),
+		syncTriggers:        f.NewCounterVec(prometheus.CounterOpts{Name: "wal_sync_trigger_total", Help: "Successfully synced Geo WAL slots by reason for closing the slot."}, []string{"reason"}),
+		syncFrames:          f.NewHistogram(prometheus.HistogramOpts{Name: "wal_sync_frames", Help: "Column frames per successful Geo WAL sync, including block reuse.", Buckets: []float64{1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128}}),
+		walWrite:            f.NewHistogram(prometheus.HistogramOpts{Name: "wal_write_duration_seconds", Help: "Writing Geo WAL frames, including streamed input and excluding sync.", Buckets: seconds}),
+		walWait:             f.NewHistogram(prometheus.HistogramOpts{Name: "wal_batch_wait_seconds", Help: "Active waiting for additional observations in a Geo WAL slot.", Buckets: seconds}),
+		walPredecessor:      f.NewHistogram(prometheus.HistogramOpts{Name: "wal_predecessor_wait_seconds", Help: "Wait for ordered retirement after sync, excluding Active capacity and publication.", Buckets: seconds}),
+		walPublish:          f.NewHistogram(prometheus.HistogramOpts{Name: "wal_publish_duration_seconds", Help: "Time publishing admitted Geo WAL observations to readers.", Buckets: seconds}),
+		walWriterSyncs:      f.NewCounterVec(prometheus.CounterOpts{Name: "wal_writer_syncs_total", Help: "Successful Geo WAL data syncs by writer."}, []string{"writer"}),
+		partPublications:    publications,
+		partOutputs:         outputs,
+		storageStage:        f.NewHistogramVec(prometheus.HistogramOpts{Name: "storage_stage_duration_seconds", Help: "Wall time spent in an individual storage stage, by operation and stage. Concurrent observations may overlap.", Buckets: seconds}, []string{"operation", "stage"}),
+		memoryParts:         f.NewGauge(prometheus.GaugeOpts{Name: "memory_parts", Help: "Immutable memory parts available to queries or background maintenance."}),
+		memoryPartBytes:     f.NewGauge(prometheus.GaugeOpts{Name: "memory_part_bytes", Help: "Bytes owned by installed memory parts."}),
+		workers:             f.NewGauge(prometheus.GaugeOpts{Name: "storage_workers", Help: "Active background storage tasks."}),
+		memoryMerges:        f.NewCounter(prometheus.CounterOpts{Name: "memory_part_merges_total", Help: "Completed immutable memory part merges."}),
+		registry:            reg,
+		point:               geometry("point"),
+		scan:                geometry("multipoint"),
+		newMembers:          members.WithLabelValues("new"),
+		duplicateMembers:    members.WithLabelValues("duplicate"),
+		active:              head.WithLabelValues("active"),
+		frozen:              head.WithLabelValues("frozen"),
+		work:                f.NewGauge(prometheus.GaugeOpts{Name: "background_committed_bytes", Help: "Committed Geo background workspace."}),
+		summaryBytes:        f.NewGauge(prometheus.GaugeOpts{Name: "series_summary_bytes", Help: "Estimated persistent series summary and label bytes, outside the Head."}),
+		pending:             f.NewGauge(prometheus.GaugeOpts{Name: "locator_pages_pending", Help: "Locator pages waiting for or undergoing publication."}),
+		checkpointSpill:     f.NewGauge(prometheus.GaugeOpts{Name: "checkpoint_spill_bytes", Help: "Current file-backed scratch bytes for oversized native scan page encoding."}),
+		streamedRows:        f.NewCounter(prometheus.CounterOpts{Name: "checkpoint_streamed_row_bytes_total", Help: "Native row bytes emitted directly without a row-sized heap buffer."}),
+		spilledPages:        f.NewCounter(prometheus.CounterOpts{Name: "checkpoint_spill_bytes_total", Help: "File-backed raw and worst-case compressed bytes reserved for oversized native scan pages."}),
+		historySpill:        f.NewGauge(prometheus.GaugeOpts{Name: "history_scan_spill_bytes", Help: "File-backed decoded scan page bytes held by current cold comparisons."}),
+		historyScratch:      f.NewGauge(prometheus.GaugeOpts{Name: "history_scratch_active_bytes", Help: "Part of the background workspace held by active historical duplicate checks."}),
+		oldestUnflushed:     f.NewGauge(prometheus.GaugeOpts{Name: "oldest_unflushed_timestamp_seconds", Help: "Unix time of the oldest resident page awaiting durable publication, or zero when all pages are durable."}),
+		unflushedBytes:      f.NewGauge(prometheus.GaugeOpts{Name: "unflushed_bytes", Help: "Accounted Head bytes for observations awaiting durable part publication."}),
+		windowsPending:      f.NewGauge(prometheus.GaugeOpts{Name: "windows_pending", Help: "Published old windows awaiting compaction."}),
+		flushed:             f.NewCounter(prometheus.CounterOpts{Name: "locator_pages_flushed_total", Help: "Locator pages durably published."}),
+		compacted:           f.NewCounter(prometheus.CounterOpts{Name: "window_compactions_total", Help: "Completed old-window compaction publications."}),
+		walBytes:            f.NewGauge(prometheus.GaugeOpts{Name: "wal_retained_bytes", Help: "Complete WAL frame bytes written in segments not yet retired, including frames awaiting synchronization."}),
+		recovery:            f.NewGauge(prometheus.GaugeOpts{Name: "recovery_duration_seconds", Help: "Seconds spent opening and recovering GeoStore, including checkpointing the recovered WAL prefix."}),
+		walSync:             f.NewHistogram(prometheus.HistogramOpts{Name: "wal_sync_duration_seconds", Help: "Time spent in the WAL file sync operation, once per attempted group sync.", Buckets: seconds}),
+		groupBytes:          f.NewHistogram(prometheus.HistogramOpts{Name: "wal_group_bytes", Help: "Actual WAL frame bytes per successfully synced group.", Buckets: prometheus.ExponentialBuckets(64, 2, 19)}),
+		groupObservations:   f.NewHistogram(prometheus.HistogramOpts{Name: "wal_group_observations", Help: "New observations per successfully synced WAL group.", Buckets: prometheus.ExponentialBuckets(1, 2, 15)}),
+		checkpoint:          f.NewHistogram(prometheus.HistogramOpts{Name: "checkpoint_duration_seconds", Help: "Time spent building, validating and publishing a checkpoint and reclaiming its WAL.", Buckets: seconds}),
+		rejected:            rejected,
+		queries:             f.NewHistogramVec(prometheus.HistogramOpts{Name: "query_duration_seconds", Help: "Time spent reading geometry from a request snapshot.", Buckets: seconds}, []string{"kind", "result"}),
+		decodedColumns:      f.NewCounter(prometheus.CounterOpts{Name: "query_decoded_columns_total", Help: "Disk column payloads decoded by Geo observations."}),
+		decodedColumnBytes:  f.NewCounter(prometheus.CounterOpts{Name: "query_decoded_column_bytes_total", Help: "Uncompressed bytes of selected Geo disk column payloads, including neighboring values."}),
+		decodedColumnValues: f.NewCounter(prometheus.CounterOpts{Name: "query_decoded_column_values_total", Help: "Stored scalar and text values visited by Geo column reads."}),
+		skippedColumns:      f.NewCounter(prometheus.CounterOpts{Name: "query_skipped_columns_total", Help: "Geo disk column payloads skipped by projection."}),
+		queryObservations:   f.NewCounterVec(prometheus.CounterOpts{Name: "query_observations_total", Help: "Observation candidates charged to Geo query budgets."}, []string{"kind"}),
+		queryMembers:        f.NewCounterVec(prometheus.CounterOpts{Name: "query_members_total", Help: "Member visits charged to Geo query budgets."}, []string{"kind"}),
 	}
 }
 
@@ -118,6 +158,9 @@ func (m *storeMetrics) observeStorageStage(operation, stage string, start time.T
 
 func (m *storeMetrics) observeStorageStageDuration(operation, stage string, elapsed time.Duration) {
 	if m != nil {
+		if operation == "publish" && stage == "fsync" && m.compactPublishing.Load() {
+			operation = "compact_publish"
+		}
 		m.storageStage.WithLabelValues(operation, stage).Observe(elapsed.Seconds())
 	}
 }
@@ -127,28 +170,6 @@ func (m *storeMetrics) observePartPublication(operation string, outputs int) {
 		m.partPublications.WithLabelValues(operation).Inc()
 		m.partOutputs.WithLabelValues(operation).Add(float64(outputs))
 	}
-}
-
-// The receiver validated this payload. Locating a MultiPoint skips its wire
-// bytes in constant time, so queue admission never walks the member array.
-func (m *storeMetrics) inputGeometry(body []byte) (*geometryMetrics, []byte) {
-	g := &m.point
-	var points []byte
-	_ = visitMessages(body, 4, func(scan []byte) error {
-		g, points = &m.scan, scan
-		return nil
-	})
-	return g, points
-}
-
-// Count length-delimited member messages without materializing coordinates or attributes.
-func countInputMembers(points []byte) float64 {
-	var n int
-	_ = visitMessages(points, 1, func([]byte) error {
-		n++
-		return nil
-	})
-	return float64(n)
 }
 
 func (m *storeMetrics) observeQuery(kind string, start time.Time, before, after QueryLimits, err error) {

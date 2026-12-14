@@ -4,7 +4,6 @@
 package geo
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,21 +14,25 @@ import (
 
 func TestNativeScanSegmentsAcrossCompaction(t *testing.T) {
 	dir := t.TempDir()
-	d, err := openStoreDisk(dir, 1<<20, "memory", func(uint64, Record) error { return nil })
+	d, err := openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
 	require.NoError(t, err)
 	point := nativePoint{x: 1, y: 2, attrs: []nativeAttr{{name: "a", bits: 0x7ff8000000000001}}}
-	scan := Record{SeriesID: 1, Series: "scan", Time: 1, CRS: "WGS84", native: &nativeObservation{scan: true, members: []nativePoint{point, point}, attrs: []nativeAttr{{name: "kind", isText: true, text: ""}}}}
+	scan := Record{SeriesID: 1, Series: "scan", Time: 1, CRS: "WGS84", native: &nativeObservation{scan: true, columns: new(memberColumns), attrs: []nativeAttr{{name: "kind", isText: true, text: ""}}}}
+	for range 2 {
+		require.NoError(t, scan.native.columns.add(point, nil))
+	}
 	for i := range scanPageMembers * 2 {
 		p := point
 		p.x = float64(i)
-		scan.native.members = append(scan.native.members, p)
+		require.NoError(t, scan.native.columns.add(p, nil))
 	}
+	scan.native.columns.finish()
 	latest := scan
 	latest.Time = 2
-	latest.native = &nativeObservation{scan: true}
+	latest.native = &nativeObservation{scan: true, columns: new(memberColumns)}
 	location := Record{SeriesID: 3, Series: "location", Time: 3, native: &nativeObservation{point: point}}
 	rows := []residentRow{{1, scan}, {2, latest}, {3, location}}
-	for i := range pointRun + 1 {
+	for i := range memoryPointPageRows + 1 {
 		r := location
 		r.Time += int64(i + 1)
 		r.native = &nativeObservation{point: nativePoint{x: float64(i), y: -float64(i)}}
@@ -42,7 +45,7 @@ func TestNativeScanSegmentsAcrossCompaction(t *testing.T) {
 		require.NoError(t, e)
 		small = p
 	}
-	file := filepath.Join(d.partDir(small), scanFile(1))
+	file := filepath.Join(d.partDir(small), columnFile(1))
 	previous, err := os.Stat(file)
 	require.NoError(t, err)
 	did, err := d.compactWindow(1)
@@ -54,7 +57,7 @@ func TestNativeScanSegmentsAcrossCompaction(t *testing.T) {
 		base = p
 	}
 	require.Equal(t, "base", base.Kind)
-	next, err := os.Stat(filepath.Join(d.partDir(base), scanFile(1)))
+	next, err := os.Stat(filepath.Join(d.partDir(base), columnFile(1)))
 	require.NoError(t, err)
 	require.True(t, os.SameFile(previous, next), "index compaction rewrote the scan segment")
 	require.FileExists(t, file)
@@ -62,101 +65,22 @@ func TestNativeScanSegmentsAcrossCompaction(t *testing.T) {
 	require.NoDirExists(t, d.partDir(small))
 	require.NoError(t, d.close())
 	observed := map[uint64]Record{}
-	d, err = openStoreDisk(dir, 1<<20, "wal", func(n uint64, r Record) error { observed[n] = r; return nil })
+	d, err = openTestDisk(dir, "wal", func(n uint64, r Record) error { observed[n] = r; return nil })
 	require.NoError(t, err)
 	for _, row := range rows {
 		n, r := row.lsn, row.record
-		body, err := recordBody(r)
-		require.NoError(t, err)
-		require.Equal(t, body, observed[n].Body)
+		require.Equal(t, r.Series, observed[n].Series)
+		require.Equal(t, r.Time, observed[n].Time)
 		q := NewQuery(View{}, nil, DefaultQueryLimits())
-		got, _, err := d.readQueryRecord(t.Context(), n, q)
+		got, _, err := d.readQueryRecord(t.Context(), n, q, nil)
 		require.NoError(t, err)
 		require.NotNil(t, got.native)
 		require.True(t, recordsEqual(r, got))
 	}
 	require.NoError(t, d.close())
-	require.NoError(t, os.Remove(filepath.Join(d.partDir(base), scanFile(1))))
-	_, err = openStoreDisk(dir, 1<<20, "memory", func(uint64, Record) error { return nil })
+	require.NoError(t, os.Remove(filepath.Join(d.partDir(base), columnFile(1))))
+	_, err = openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
 	require.Error(t, err)
-}
-
-func TestNativeCompactionConvertsLegacyCanonicalGeometry(t *testing.T) {
-	noop := func(uint64, Record) error { return nil }
-	dir := t.TempDir()
-	legacy, err := openChunkDisk(dir, 1<<20, noop)
-	require.NoError(t, err)
-	rows := storageRecords(t)
-	extra := func(i int, name string) Record {
-		r := rows[i]
-		r.SeriesID, r.Series = uint64(len(rows)+1), name
-		return r
-	}
-	// A parseable geometry containing an unrecognised wire field must keep
-	// its original bytes for exact retransmission comparison.
-	unknown := extra(1, "unknown-wire-field")
-	unknown.Body = append(bytes.Clone(unknown.Body), 0x78, 0x01)
-	rows = append(rows, unknown)
-	require.NoError(t, legacy.appendGroup(1, rows))
-	require.NoError(t, legacy.rotate(4))
-	require.NoError(t, legacy.flushChunks([]diskChunk{{0, []uint64{1, 2, 3, 4}}}, 1))
-	require.NoError(t, legacy.close())
-
-	d, err := openStoreDisk(dir, 1<<20, "memory", noop)
-	require.NoError(t, err)
-	opaque := extra(1, "opaque-canonical-scan")
-	rows = append(rows, opaque)
-	alreadyNative := extra(1, "already-native-scan")
-	rows = append(rows, alreadyNative)
-	alreadyNative.native, err = nativeFromBody(alreadyNative.Body)
-	require.NoError(t, err)
-	alreadyNative.Body = nil
-	require.NoError(t, d.flushResident([]residentRow{{5, opaque}, {6, alreadyNative}}, 1))
-	did, err := d.compactWindow(1)
-	require.NoError(t, err)
-	require.True(t, did)
-	for d.pendingWindows(1) != 0 {
-		did, err = d.compactWindow(1)
-		require.NoError(t, err)
-		require.True(t, did)
-	}
-	for i, kind := range []byte{pointBody, scanBody, scanBody, opaqueBody, scanBody, scanBody} {
-		part, index := diskPartForLSN(t, d, uint64(i+1))
-		v, err := mapChunk(d.partDir(part), part)
-		require.NoError(t, err)
-		r, err := v.nativeRow(index, true)
-		require.NoError(t, err)
-		require.Equal(t, kind, r.kind)
-		v.close()
-	}
-	migratedPart, _ := diskPartForLSN(t, d, 2)
-	nativePart, _ := diskPartForLSN(t, d, 6)
-	migrated, err := os.Stat(filepath.Join(d.partDir(migratedPart), scanFile(2)))
-	require.NoError(t, err)
-	original, err := os.Stat(filepath.Join(d.partDir(nativePart), scanFile(6)))
-	require.NoError(t, err)
-
-	delta := extra(0, "new-point")
-	rows = append(rows, delta)
-	require.NoError(t, d.flushResident([]residentRow{{7, delta}}, 1))
-	did, err = d.compactWindow(1)
-	require.NoError(t, err)
-	require.True(t, did)
-	for id, old := range map[uint64]os.FileInfo{2: migrated, 6: original} {
-		part, _ := diskPartForLSN(t, d, id)
-		now, err := os.Stat(filepath.Join(d.partDir(part), scanFile(id)))
-		require.NoError(t, err)
-		require.True(t, os.SameFile(old, now))
-	}
-	require.NoError(t, d.close())
-	d, err = openStoreDisk(dir, 1<<20, "wal", noop)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, d.close()) }()
-	for i, expected := range rows {
-		r, err := d.readRecord(uint64(i + 1))
-		require.NoError(t, err)
-		require.Equal(t, expected, r)
-	}
 }
 
 // Measure native scan output over two generations of backfill and compaction.
@@ -164,14 +88,14 @@ func TestNativeCompactionConvertsLegacyCanonicalGeometry(t *testing.T) {
 // counted, so the filesystem exposes every completed output of each step.
 func TestNativeScanCompactionOutputBytes(t *testing.T) {
 	dir := t.TempDir()
-	d, err := openStoreDisk(dir, 1<<20, "memory", func(uint64, Record) error { return nil })
+	d, err := openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, d.close()) })
 	members := make([]nativePoint, 128)
 	for i := range members {
 		members[i] = nativePoint{x: float64(i), y: -float64(i)}
 	}
-	o := &nativeObservation{scan: true, members: members}
+	o := &nativeObservation{scan: true, columns: testColumns(members...)}
 	o.finishSizes()
 	size := func(path string) int64 {
 		info, err := os.Stat(path)
@@ -197,7 +121,7 @@ func TestNativeScanCompactionOutputBytes(t *testing.T) {
 			for _, f := range files {
 				info, err := f.Info()
 				require.NoError(t, err)
-				if !strings.HasPrefix(f.Name(), "scans-") {
+				if !strings.HasPrefix(f.Name(), "columns-") {
 					indexes += info.Size()
 					continue
 				}

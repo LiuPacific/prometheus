@@ -10,8 +10,8 @@ import (
 
 // visitSeries streams visible labels and avoids allocating an unbounded list
 // before the query can apply its limits. Labels may repeat across blocks.
-func (d *disk) visitSeries(ctx context.Context, through uint64, visit func(string) error) error {
-	return d.walkKeyIndexes(ctx, through, func(index *keyIndex) error {
+func (d *chunkDisk) visitSeries(ctx context.Context, through uint64, visit func(string) error) error {
+	return d.walkIndexes(ctx, through, func(index *keyIndex) error {
 		// Most short series use a single buffered pass. Once a long run is
 		// known to be visible, seek directly to the next label set.
 		for pos := uint64(0); pos < index.count; {
@@ -41,7 +41,7 @@ func (d *disk) visitSeries(ctx context.Context, through uint64, visit func(strin
 				return visitErr
 			}
 			if skip {
-				pos, err = index.lowerBound(ctx, blockKey{series: previous + "\x00", time: math.MinInt64})
+				pos, _, err = index.lowerBound(ctx, blockKey{series: previous + "\x00", time: math.MinInt64})
 				if err != nil {
 					return err
 				}
@@ -51,53 +51,8 @@ func (d *disk) visitSeries(ctx context.Context, through uint64, visit func(strin
 	})
 }
 
-// latestKey visits the newest observation visible in each sealed index at maxt.
-func (d *disk) latestKey(ctx context.Context, series string, maxt int64, through uint64, inspect func() error, visit func(blockKey)) error {
-	return d.walkKeyIndexes(ctx, through, func(index *keyIndex) error {
-		i, err := index.lowerBound(ctx, blockKey{series: series, time: maxt})
-		if err != nil {
-			return err
-		}
-		if i < index.count {
-			if err := inspect(); err != nil {
-				return err
-			}
-			key, err := index.at(i)
-			if err != nil {
-				return err
-			}
-			if key.series == series && key.time == maxt {
-				i++
-			}
-		}
-		for i > 0 {
-			if err := inspect(); err != nil {
-				return err
-			}
-			i--
-			key, err := index.at(i)
-			if err != nil {
-				return err
-			}
-			if key.series != series {
-				break
-			}
-			if key.lsn <= through {
-				visit(key)
-				return nil
-			}
-		}
-		return nil
-	})
-}
-
-func (q *Query) latest(ctx context.Context, series string, maxt int64) (blockKey, bool, error) {
-	var best blockKey
-	visit := func(k blockKey) {
-		if best.lsn == 0 || k.time > best.time {
-			best = k
-		}
-	}
+func (q *Query) latest(ctx context.Context, series string, maxt int64) (latestMatch, error) {
+	var best latestMatch
 	inspect := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -106,32 +61,35 @@ func (q *Query) latest(ctx context.Context, series string, maxt int64) (blockKey
 	}
 	if k, ok := q.view.s.latestCandidate(series, maxt, q.view.lsn); ok {
 		if err := inspect(); err != nil {
-			return blockKey{}, false, err
+			return latestMatch{}, err
 		}
-		return k, true, nil
+		return latestMatch{blockKey: k}, nil
 	}
 	err := q.view.visitHead(ctx, series, math.MinInt64, math.MaxInt64, func(ts int64, n uint64) error {
 		if err := inspect(); err != nil {
 			return err
 		}
-		if ts <= maxt {
-			visit(blockKey{time: ts, lsn: n})
+		if ts <= maxt && (best.lsn == 0 || ts > best.time) {
+			best.blockKey = blockKey{time: ts, lsn: n}
 		}
 		return nil
 	})
 	if err != nil {
-		return blockKey{}, false, err
+		return latestMatch{}, err
 	}
 	if best.lsn != 0 && best.time == maxt {
-		return best, true, nil
+		return best, nil
 	}
-	// Sealed windows may already own keys above the WAL recycling frontier.
-	if best.lsn == 0 {
-		err = q.view.s.log.latestKey(ctx, series, maxt, q.view.lsn, inspect, visit)
-	} else {
-		err = q.view.s.storage.latestKeyAfter(ctx, series, best.time, maxt, q.view.lsn, inspect, visit)
+	// Sealed windows can already own keys above the WAL recycling frontier.
+	mint := int64(math.MinInt64)
+	if best.lsn != 0 {
+		mint = best.time + 1
 	}
-	return best, best.lsn != 0, err
+	disk, err := q.view.s.storage.latestBetween(ctx, series, mint, maxt, q.view.lsn, inspect, q)
+	if disk.lsn != 0 {
+		best = disk
+	}
+	return best, err
 }
 
 // The first durable LSN of a series remains its identity across all windows.
@@ -144,7 +102,11 @@ func (v View) visitSeriesSummaries(ctx context.Context, visit func(string, *seri
 	s := v.s
 	s.indexMu.RLock()
 	defer s.indexMu.RUnlock()
-	for name, summary := range s.summaries {
+	return v.scanSummaries(ctx, visit)
+}
+
+func (v View) scanSummaries(ctx context.Context, visit func(string, *seriesSummary) error) error {
+	for name, summary := range v.s.summaries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

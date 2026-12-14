@@ -9,11 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 )
 
 func parallelDiskRows() []residentRow {
@@ -23,7 +23,7 @@ func parallelDiskRows() []residentRow {
 		o := &nativeObservation{point: nativePoint{x: float64(n), y: -float64(n)}}
 		if i%2 == 0 {
 			o.scan = true
-			o.members = []nativePoint{o.point, o.point}
+			o.columns = testColumns(o.point, o.point)
 		}
 		o.finishSizes()
 		rows[i] = residentRow{n, Record{SeriesID: n, Series: fmt.Sprintf("series-%d", n), Time: int64(n), native: o}}
@@ -45,7 +45,7 @@ func checkParallelRows(t *testing.T, d *chunkDisk, rows []residentRow) {
 	t.Helper()
 	for _, row := range rows {
 		q := NewQuery(View{}, nil, DefaultQueryLimits())
-		got, _, err := d.readQueryRecord(t.Context(), row.lsn, q)
+		got, _, err := d.readQueryRecord(t.Context(), row.lsn, q, nil)
 		require.NoError(t, err)
 		require.True(t, recordsEqual(row.record, got), "LSN %d changed", row.lsn)
 	}
@@ -55,7 +55,7 @@ func TestNativeParallelFlushPublishesLatestCatalog(t *testing.T) {
 	for _, mode := range []string{"memory", "wal"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
-			d, err := openStoreDisk(dir, 1<<20, mode, func(uint64, Record) error { return nil })
+			d, err := openTestDisk(dir, mode, func(uint64, Record) error { return nil })
 			require.NoError(t, err)
 			d.metrics = newStoreMetrics()
 			rows := parallelDiskRows()
@@ -64,8 +64,8 @@ func TestNativeParallelFlushPublishesLatestCatalog(t *testing.T) {
 				for i := range rows {
 					records[i] = rows[i].record
 				}
-				require.NoError(t, d.appendGroup(1, records))
-				require.NoError(t, d.rotate(4))
+				require.NoError(t, appendTestWAL(d, 1, records))
+				require.NoError(t, sealTestWAL(d))
 			}
 			entered, release := make(chan struct{}), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(release) })
@@ -95,7 +95,7 @@ func TestNativeParallelFlushPublishesLatestCatalog(t *testing.T) {
 			checkParallelRows(t, d, rows)
 			if mode == "wal" {
 				require.EqualValues(t, 4, d.sealedLSN())
-				require.Len(t, d.segments, 1)
+				require.EqualValues(t, 2, d.catalog.Tail)
 			}
 			families, err := d.metrics.registry.Gather()
 			require.NoError(t, err)
@@ -112,12 +112,12 @@ func TestNativeParallelFlushPublishesLatestCatalog(t *testing.T) {
 					}
 				}
 			}
-			for _, stage := range []string{"sort", "encode", "validate", "fsync", "wait", "catalog", "install"} {
+			for _, stage := range []string{"encode", "validate", "fsync", "wait", "catalog", "install"} {
 				require.True(t, stages[stage], "missing stage %s", stage)
 			}
 			require.NoError(t, d.close())
 			recovered := 0
-			d, err = openStoreDisk(dir, 1<<20, mode, func(uint64, Record) error { recovered++; return nil })
+			d, err = openTestDisk(dir, mode, func(uint64, Record) error { recovered++; return nil })
 			require.NoError(t, err)
 			require.Equal(t, len(rows), recovered)
 			checkParallelRows(t, d, rows)
@@ -129,7 +129,7 @@ func TestNativeParallelFlushPublishesLatestCatalog(t *testing.T) {
 func TestNativeCompactionKeepsPinnedInputsAndConcurrentFlush(t *testing.T) {
 	for _, replace := range []bool{false, true} {
 		t.Run(fmt.Sprintf("replace-input-%t", replace), func(t *testing.T) {
-			d, err := openStoreDisk(t.TempDir(), 1<<20, "memory", func(uint64, Record) error { return nil })
+			d, err := openTestDisk(t.TempDir(), "memory", func(uint64, Record) error { return nil })
 			require.NoError(t, err)
 			rows := parallelDiskRows()
 			require.NoError(t, d.flushResident(rows[:2], 1))
@@ -143,7 +143,7 @@ func TestNativeCompactionKeepsPinnedInputsAndConcurrentFlush(t *testing.T) {
 			defer resume()
 			var finished atomic.Int32
 			d.afterSealStep = func(step string) {
-				if step == "block-renamed" && finished.Add(1) == 1 {
+				if step == "block-synced" && finished.Add(1) == 1 {
 					close(entered)
 					<-release
 				}
@@ -163,10 +163,10 @@ func TestNativeCompactionKeepsPinnedInputsAndConcurrentFlush(t *testing.T) {
 			}
 			go func() {
 				if replace {
-					p, err := d.writeResidentPart(rows[:2], 0, 1)
+					p, err := testBuiltPart(d, rows[:2], 1)
 					if err == nil {
 						d.sealMu.Lock()
-						err = d.publish([]chunkPart{p}, map[string]bool{original.Name: true}, nil)
+						err = d.publish([]chunkPart{p}, map[string]bool{original.Name: true})
 						d.sealMu.Unlock()
 					}
 					if err != nil {
@@ -196,7 +196,7 @@ func TestNativeCompactionKeepsPinnedInputsAndConcurrentFlush(t *testing.T) {
 
 func TestNativeBuilderRechecksPublicationFailure(t *testing.T) {
 	dir := t.TempDir()
-	d, err := openStoreDisk(dir, 1<<20, "memory", func(uint64, Record) error { return nil })
+	d, err := openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
 	require.NoError(t, err)
 	entered, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
@@ -230,7 +230,7 @@ func TestNativeBuilderRechecksPublicationFailure(t *testing.T) {
 	require.Zero(t, d.catalog.Count)
 	require.NoError(t, d.close())
 	recovered := 0
-	d, err = openStoreDisk(dir, 1<<20, "memory", func(uint64, Record) error { recovered++; return nil })
+	d, err = openTestDisk(dir, "memory", func(uint64, Record) error { recovered++; return nil })
 	require.NoError(t, err)
 	require.Zero(t, recovered, "a complete but unpublished part is not durable data")
 	files, err := os.ReadDir(filepath.Join(dir, "blocks"))

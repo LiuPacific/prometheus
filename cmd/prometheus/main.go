@@ -520,24 +520,7 @@ func main() {
 		StringVar(&cfg.geoConfigFile)
 	serverOnlyFlag(a, "storage.geo.path", "Independent data directory for the Geo receiver.").
 		Default("geo-data/").StringVar(&cfg.geoStoragePath)
-	geoDefaults := geo.DefaultStoreOptions()
-	serverOnlyFlag(a, "storage.geo.durability", "Acknowledge Geo writes after WAL sync (wal), or after publication in queryable memory (memory).").
-		Default(geoDefaults.Durability).EnumVar(&cfg.geoStoreOpts.Durability, "wal", "memory")
-	serverOnlyFlag(a, "storage.geo.wal-writers", "Geo WAL writers: 4 with double buffering or 1 for serial writes. Ignored in memory mode.").
-		Default(strconv.Itoa(geoDefaults.WALWriters)).IntVar(&cfg.geoStoreOpts.WALWriters)
-	serverOnlyFlag(a, "storage.geo.flush-interval", "Scheduling target for flushing unpersisted Geo observations to disk.").
-		Default(geoDefaults.FlushInterval.String()).DurationVar(&cfg.geoStoreOpts.FlushInterval)
-	serverOnlyFlag(a, "storage.geo.background-concurrency", "Maximum concurrent Geo memory and disk build tasks.").
-		Default(strconv.Itoa(geoDefaults.BackgroundConcurrency)).IntVar(&cfg.geoStoreOpts.BackgroundConcurrency)
-	serverOnlyFlag(a, "storage.geo.queue-bytes", "Byte capacity of the Geo write queue.").
-		Default(strconv.Itoa(geoDefaults.QueueBytes)).IntVar(&cfg.geoStoreOpts.QueueBytes)
-	serverOnlyFlag(a, "storage.geo.head-bytes", "Byte budget for the GeoStore in-memory head.").
-		Default(strconv.Itoa(geoDefaults.HeadBytes)).IntVar(&cfg.geoStoreOpts.HeadBytes)
-	serverOnlyFlag(a, "storage.geo.group-bytes", "Target byte size of a Geo WAL group commit.").
-		Default(strconv.Itoa(geoDefaults.GroupBytes)).IntVar(&cfg.geoStoreOpts.GroupBytes)
-	serverOnlyFlag(a, "storage.geo.group-wait", "Maximum time to wait for additional Geo writes in a group commit.").
-		Default(geoDefaults.GroupWait.String()).DurationVar(&cfg.geoStoreOpts.GroupWait)
-
+	geoFlags := registerGeoFlags(a, &cfg.geoStoreOpts)
 	serverOnlyFlag(a, "storage.tsdb.min-block-duration", "Minimum duration of a data block before being persisted. For use in testing.").
 		Hidden().Default("2h").SetValue(&cfg.tsdb.MinBlockDuration)
 
@@ -756,8 +739,8 @@ func main() {
 		os.Exit(3)
 	}
 
-	if cfg.geoEnabled && cfg.geoStoreOpts.WALWriters != 1 && cfg.geoStoreOpts.WALWriters != 4 {
-		fmt.Fprintln(os.Stderr, "--storage.geo.wal-writers must be 1 or 4")
+	if err := geoFlags.check(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	if cfg.geoConfigFile != "" && !cfg.geoEnabled {
@@ -1080,7 +1063,7 @@ func main() {
 			os.Exit(1)
 		}
 		cfg.web.GeoWriteHandler = geoSvc.withLifetime(geoSvc.receiver)
-		logger.Info("GeoStore recovered", "dir", cfg.geoStoragePath)
+		logger.Info("GeoStore recovered", "dir", cfg.geoStoragePath, "settings", geoFlags.effective(geoSvc.store.Settings()))
 	}
 
 	if !agentMode {

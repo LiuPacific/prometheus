@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/util/testutil"
 )
 
@@ -122,11 +122,11 @@ func TestGeoRulesNotifyHTTP(t *testing.T) {
 	api := openGeoTestAPI(t, cfg, dir)
 	labels := map[string]string{"__name__": "fire_hotspots", "region": "forest_17", "source": "satellite_a"}
 	writeScan := func(at time.Time, n int) {
-		var points []*writepb.Point
+		var points []*geotest.Point
 		for i := range n {
-			points = append(points, &writepb.Point{X: proto.Float64(float64(i)), Y: proto.Float64(31.23), Attrs: map[string]*writepb.Attribute{"confidence": {Value: &writepb.Attribute_Number{Number: .95}}}})
+			points = append(points, &geotest.Point{X: proto.Float64(float64(i)), Y: proto.Float64(31.23), Attrs: map[string]*geotest.Attribute{"confidence": {Value: &geotest.NumberValue{Number: .95}}}})
 		}
-		api.writeGeo(t, &writepb.Series{Labels: labels, Observations: []*writepb.Observation{{TimestampMs: proto.Int64(at.UnixMilli()), Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: points}}}}})
+		api.writeGeo(t, &geotest.Series{Labels: labels, Observations: []*geotest.Observation{{TimestampMs: proto.Int64(at.UnixMilli()), Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{Points: points}}}}})
 	}
 	first := time.Now().UTC().Truncate(time.Millisecond)
 	writeScan(first, 4)

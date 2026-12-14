@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/geo/geotest"
 )
 
 // Count historical index lookups while forwarding them to the real disk backend.
@@ -34,10 +34,10 @@ func (p *writeHistoryProbes) sealedSeriesID(series string, end uint64) (uint64, 
 	return p.logBackend.sealedSeriesID(series, end)
 }
 
-func postStoreObservations(t *testing.T, h *Receiver, series *writepb.Series, status int) {
+func postStoreObservations(t *testing.T, h *Receiver, series *geotest.Series, status int) {
 	t.Helper()
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, receiverPost(t, &writepb.Request{Series: []*writepb.Series{series}}))
+	h.ServeHTTP(w, receiverPost(t, &geotest.Request{Series: []*geotest.Series{series}}))
 	require.Equal(t, status, w.Code, w.Body.String())
 	if status == http.StatusNoContent {
 		require.Equal(t, strconv.Itoa(len(series.Observations)), w.Header().Get(AcknowledgedHeader))
@@ -47,12 +47,12 @@ func postStoreObservations(t *testing.T, h *Receiver, series *writepb.Series, st
 	}
 }
 
-func vehicleSeries(ts int64, x float64) *writepb.Series {
-	return &writepb.Series{
+func vehicleSeries(ts int64, x float64) *geotest.Series {
+	return &geotest.Series{
 		Labels: map[string]string{"__name__": "vehicle_position", "vehicle": "A"},
-		Observations: []*writepb.Observation{{
+		Observations: []*geotest.Observation{{
 			TimestampMs: proto.Int64(ts),
-			Geometry:    &writepb.Observation_Point{Point: &writepb.Point{X: proto.Float64(x), Y: proto.Float64(0)}},
+			Geometry:    &geotest.PointGeometry{Point: &geotest.Point{X: proto.Float64(x), Y: proto.Float64(0)}},
 		}},
 	}
 }
@@ -64,19 +64,19 @@ func TestOrderedWriteSkipsHistory(t *testing.T) {
 		t.Run(fmt.Sprintf("%d_blocks", blocks), func(t *testing.T) {
 			cfg, _ := receiverFixture()
 			seed := vehicleSeries(-10, 7)
-			// Upgrade a 009 directory with this series present only in immutable blocks.
+			// Reopen the current store with this series present only in immutable blocks.
 			dir := t.TempDir()
-			d, err := openDisk(dir, func(uint64, Record) error { return nil })
+			d, err := openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
 			require.NoError(t, err)
 			for i := range blocks {
 				point := vehicleSeries(int64(i-10), 7)
 				row, err := observationRecord(vehicleLabels, cfg.Metrics["vehicle_position"], point.Observations[0])
 				require.NoError(t, err)
 				row.SeriesID = 1
-				require.NoError(t, d.appendGroup(uint64(i+1), []Record{row}))
-				require.NoError(t, d.seal(uint64(i+1)))
+
+				require.NoError(t, d.flushResident([]residentRow{{uint64(i + 1), row}}, 0))
 			}
-			cuts := len(d.cuts)
+			cuts := int(d.catalog.Count)
 			require.Equal(t, blocks, cuts)
 			require.NoError(t, d.close())
 			s, err := Open(dir, DefaultStoreOptions())
@@ -101,9 +101,7 @@ func TestOrderedWriteSkipsHistory(t *testing.T) {
 			require.Equal(t, int64(1), rows[len(rows)-1].Time)
 			for _, r := range rows {
 				require.Equal(t, uint64(1), r.SeriesID)
-				var obs writepb.Observation
-				require.NoError(t, proto.Unmarshal(r.Body, &obs))
-				require.True(t, proto.Equal(vehicleSeries(r.Time, 7).Observations[0], &obs))
+				checkObservation(t, r, vehicleSeries(r.Time, 7).Observations[0])
 			}
 		})
 	}
@@ -121,7 +119,7 @@ func TestLateScanWrites(t *testing.T) {
 			series := payload.Series[0]
 			full, empty := series.Observations[0], series.Observations[1]
 			points := full.GetMultipoint().Points
-			points[1] = proto.CloneOf(points[1])
+			points[1] = geotest.Clone(full).GetMultipoint().Points[1]
 			points[1].X = proto.Float64(7)
 			h, err := NewReceiver(s, cfg)
 			require.NoError(t, err)
@@ -142,29 +140,29 @@ func TestLateScanWrites(t *testing.T) {
 			cfg.Metrics["fire_hotspots"] = schema
 			require.NoError(t, h.ApplyOptions(cfg))
 			postStoreObservations(t, h, series, http.StatusNoContent) // Includes the empty scan at the maximum time.
-			for _, change := range []func(*writepb.Observation){
-				func(o *writepb.Observation) {
+			for _, change := range []func(*geotest.Observation){
+				func(o *geotest.Observation) {
 					p := o.GetMultipoint().Points
 					p[0], p[1] = p[1], p[0]
 				},
-				func(o *writepb.Observation) { delete(o.GetMultipoint().Points[0].Attrs, "cluster_id") },
-				func(o *writepb.Observation) { delete(o.Attrs, "state") },
-				func(o *writepb.Observation) { o.TimestampMs = empty.TimestampMs },
+				func(o *geotest.Observation) { delete(o.GetMultipoint().Points[0].Attrs, "cluster_id") },
+				func(o *geotest.Observation) { delete(o.Attrs, "state") },
+				func(o *geotest.Observation) { o.TimestampMs = empty.TimestampMs },
 			} {
-				conflict := proto.CloneOf(full)
+				conflict := geotest.Clone(full)
 				change(conflict)
-				series.Observations = []*writepb.Observation{conflict}
+				series.Observations = []*geotest.Observation{conflict}
 				postStoreObservations(t, h, series, http.StatusBadRequest)
 			}
 
 			series.Observations = nil
 			for _, ts := range []int64{3, 2, -2, 2} {
-				obs := proto.CloneOf(full)
+				obs := geotest.Clone(full)
 				obs.TimestampMs = proto.Int64(ts)
 				series.Observations = append(series.Observations, obs)
 			}
 			postStoreObservations(t, h, series, http.StatusNoContent)
-			other := proto.CloneOf(series)
+			other := geotest.CloneSeries(series)
 			other.Labels["region"] = "forest_18"
 			postStoreObservations(t, h, other, http.StatusNoContent)
 			view := s.Snapshot()
@@ -181,14 +179,12 @@ func TestLateScanWrites(t *testing.T) {
 				r := rows[i]
 				require.Equal(t, ts, r.Time)
 				require.Equal(t, uint64(1), r.SeriesID)
-				want := proto.CloneOf(full)
+				want := geotest.Clone(full)
 				want.TimestampMs = proto.Int64(ts)
 				if ts == 1 {
 					want = empty
 				}
-				var obs writepb.Observation
-				require.NoError(t, proto.Unmarshal(r.Body, &obs))
-				require.True(t, proto.Equal(want, &obs))
+				checkObservation(t, r, want)
 				if ts == 0 || ts == 1 {
 					require.Equal(t, "OGC:CRS84", r.CRS)
 				} else {
@@ -221,7 +217,7 @@ func TestConcurrentPointWritesChooseOneValue(t *testing.T) {
 	done := make(chan result, clients)
 	for i := range clients {
 		x := float64(i % 2)
-		req := receiverPost(t, &writepb.Request{Series: []*writepb.Series{vehicleSeries(0, x)}})
+		req := receiverPost(t, &geotest.Request{Series: []*geotest.Series{vehicleSeries(0, x)}})
 		go func() {
 			<-start
 			w := httptest.NewRecorder()
@@ -237,10 +233,9 @@ func TestConcurrentPointWritesChooseOneValue(t *testing.T) {
 	rows, err := s.Snapshot().Range(t.Context(), vehicleLabels, 0, 0)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
-	var stored writepb.Observation
-	require.NoError(t, proto.Unmarshal(rows[0].Body, &stored))
+	stored := rows[0].native.memberAt(0, nil)
 	for _, r := range replies {
-		if r.x == stored.GetPoint().GetX() {
+		if r.x == stored.x {
 			require.Equal(t, http.StatusNoContent, r.w.Code)
 			require.Equal(t, "1", r.w.Header().Get(AcknowledgedHeader))
 		} else {

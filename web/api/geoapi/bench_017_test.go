@@ -20,8 +20,8 @@ import (
 
 	"github.com/prometheus/prometheus/geo"
 	"github.com/prometheus/prometheus/geo/expr"
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/geo/queryservice"
-	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 )
@@ -52,28 +52,28 @@ func BenchmarkFireFilterCount(b *testing.B) {
 				}
 				receiver, err := geo.NewReceiver(store, opts)
 				require.NoError(b, err)
-				points := make([]*writepb.Point, n)
+				points := make([]*geotest.Point, n)
 				for i := range points {
 					confidence := 0.6
 					if i%2 == 0 {
 						confidence = 0.95
 					}
-					points[i] = &writepb.Point{
+					points[i] = &geotest.Point{
 						X: proto.Float64(float64(i % 180)), Y: proto.Float64(10),
-						Attrs: map[string]*writepb.Attribute{"confidence": {Value: &writepb.Attribute_Number{Number: confidence}}},
+						Attrs: map[string]*geotest.Attribute{"confidence": {Value: &geotest.NumberValue{Number: confidence}}},
 					}
 				}
-				scan := &writepb.Observation{
+				scan := &geotest.Observation{
 					TimestampMs: proto.Int64(at.UnixMilli()),
-					Geometry:    &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: points}},
+					Geometry:    &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{Points: points}},
 				}
-				wire, err := proto.Marshal(&writepb.Request{Series: []*writepb.Series{{
+				wire, err := geotest.Marshal(&geotest.Request{Series: []*geotest.Series{{
 					Labels:       map[string]string{"__name__": "fire_hotspots", "region": "forest"},
-					Observations: []*writepb.Observation{scan},
+					Observations: []*geotest.Observation{scan},
 				}}})
 				require.NoError(b, err)
 				request := httptest.NewRequestWithContext(b.Context(), http.MethodPost, "/api/geo/v1/write", bytes.NewReader(snappy.Encode(nil, wire)))
-				request.Header.Set("Content-Type", "application/x-protobuf; proto=geoprometheus.write.v1.Request")
+				request.Header.Set("Content-Type", "application/x-protobuf; proto=geoprometheus.write.v2.Request")
 				request.Header.Set("Content-Encoding", "snappy")
 				writeResponse := httptest.NewRecorder()
 				receiver.ServeHTTP(writeResponse, request)

@@ -18,7 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/prompb"
 )
 
@@ -96,18 +96,18 @@ func newHybridTestAPI(t *testing.T) geoTestAPI {
 	return api
 }
 
-func numericAttr(n float64) *writepb.Attribute {
-	return &writepb.Attribute{Value: &writepb.Attribute_Number{Number: n}}
+func numericAttr(n float64) *geotest.Attribute {
+	return &geotest.Attribute{Value: &geotest.NumberValue{Number: n}}
 }
 
-func stringAttr(s string) *writepb.Attribute {
-	return &writepb.Attribute{Value: &writepb.Attribute_Text{Text: s}}
+func stringAttr(s string) *geotest.Attribute {
+	return &geotest.Attribute{Value: &geotest.TextValue{Text: s}}
 }
 
-func carObservation(id string, at time.Time, x, y float64, attrs map[string]*writepb.Attribute) *writepb.Series {
-	p := &writepb.Point{X: &x, Y: &y, Attrs: attrs}
-	return &writepb.Series{Labels: map[string]string{"__name__": "car_location", "car_id": id}, Observations: []*writepb.Observation{{
-		TimestampMs: proto.Int64(at.UnixMilli()), Attrs: map[string]*writepb.Attribute{"quality": stringAttr("good")}, Geometry: &writepb.Observation_Point{Point: p},
+func carObservation(id string, at time.Time, x, y float64, attrs map[string]*geotest.Attribute) *geotest.Series {
+	p := &geotest.Point{X: &x, Y: &y, Attrs: attrs}
+	return &geotest.Series{Labels: map[string]string{"__name__": "car_location", "car_id": id}, Observations: []*geotest.Observation{{
+		TimestampMs: proto.Int64(at.UnixMilli()), Attrs: map[string]*geotest.Attribute{"quality": stringAttr("good")}, Geometry: &geotest.PointGeometry{Point: p},
 	}}}
 }
 
@@ -120,18 +120,18 @@ func TestGeoQueryHTTP(t *testing.T) {
 	t.Run("dynamic confidence and mixed PromQL", func(t *testing.T) {
 		api := newHybridTestAPI(t)
 		fireLabels := map[string]string{"__name__": "fire_hotspots", "region": "forest_17", "source": "satellite_a"}
-		scan := func(when time.Time, pts ...*writepb.Point) *writepb.Series {
-			return &writepb.Series{Labels: fireLabels, Observations: []*writepb.Observation{{
-				TimestampMs: proto.Int64(when.UnixMilli()), Attrs: map[string]*writepb.Attribute{"quality": stringAttr("good")},
-				Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: pts}},
+		scan := func(when time.Time, pts ...*geotest.Point) *geotest.Series {
+			return &geotest.Series{Labels: fireLabels, Observations: []*geotest.Observation{{
+				TimestampMs: proto.Int64(when.UnixMilli()), Attrs: map[string]*geotest.Attribute{"quality": stringAttr("good")},
+				Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{Points: pts}},
 			}}}
 		}
-		point := func(x float64, conf *float64, class string) *writepb.Point {
-			attrs := map[string]*writepb.Attribute{"class": stringAttr(class)}
+		point := func(x float64, conf *float64, class string) *geotest.Point {
+			attrs := map[string]*geotest.Attribute{"class": stringAttr(class)}
 			if conf != nil {
 				attrs["confidence"] = numericAttr(*conf)
 			}
-			return &writepb.Point{X: &x, Y: proto.Float64(2), Attrs: attrs}
+			return &geotest.Point{X: &x, Y: proto.Float64(2), Attrs: attrs}
 		}
 		api.writeGeo(t, scan(at, point(1, proto.Float64(.96), "hot"), point(3, proto.Float64(.81), "warm")))
 		t1, t2 := at.Add(time.Minute), at.Add(2*time.Minute)
@@ -190,7 +190,7 @@ func TestGeoQueryHTTP(t *testing.T) {
 	})
 	t.Run("mean speed", func(t *testing.T) {
 		api := newHybridTestAPI(t)
-		api.writeGeo(t, carObservation("A", at, .2, .2, map[string]*writepb.Attribute{"speed": numericAttr(30), "gear": stringAttr("")}), carObservation("B", at, .4, .4, map[string]*writepb.Attribute{"speed": numericAttr(0)}), carObservation("C", at, .6, .6, nil), carObservation("D", at, 2, 2, map[string]*writepb.Attribute{"speed": numericAttr(90)}))
+		api.writeGeo(t, carObservation("A", at, .2, .2, map[string]*geotest.Attribute{"speed": numericAttr(30), "gear": stringAttr("")}), carObservation("B", at, .4, .4, map[string]*geotest.Attribute{"speed": numericAttr(0)}), carObservation("C", at, .6, .6, nil), carObservation("D", at, 2, 2, map[string]*geotest.Attribute{"speed": numericAttr(90)}))
 		got := api.geometry(t, inRegion, at)
 		require.Len(t, got.Observations, 3)
 		rows := map[string]mapObservation{}
@@ -232,11 +232,11 @@ func TestGeoQueryHTTP(t *testing.T) {
 			{"K", "D", nil, .5, .5, 10 * time.Second},
 			{"L", "D", proto.Float64(30), 2, 2, 10 * time.Second},
 		}
-		var series []*writepb.Series
+		var series []*geotest.Series
 		carsByID := make(map[string]vehicle, len(cars))
 		for _, car := range cars {
 			carsByID[car.id] = car
-			attrs := map[string]*writepb.Attribute{}
+			attrs := map[string]*geotest.Attribute{}
 			if car.gear != "" {
 				attrs["gear"] = stringAttr(car.gear)
 			}
@@ -283,12 +283,12 @@ func TestGeoQueryHTTP(t *testing.T) {
 		}
 		checkCars(selected, "C", "A", "E", "D", "F")
 		checkCars(`geo_attr_ge(`+selected+`,"speed",16)`, "C", "A", "E")
-		api.writeGeo(t, carObservation("C", at.Add(-time.Second), 2, 2, map[string]*writepb.Attribute{"gear": stringAttr("N"), "speed": numericAttr(0)}))
+		api.writeGeo(t, carObservation("C", at.Add(-time.Second), 2, 2, map[string]*geotest.Attribute{"gear": stringAttr("N"), "speed": numericAttr(0)}))
 		checkCars(selected, "A", "E", "D", "F", "B")
 	})
 	t.Run("same name in both stores", func(t *testing.T) {
 		api := newHybridTestAPI(t)
-		api.writeGeo(t, carObservation("A", at.Add(-20*time.Second), .1, .1, nil), carObservation("A", at.Add(-7*time.Second), .3, .4, map[string]*writepb.Attribute{"speed": numericAttr(18), "gear": stringAttr("D")}), carObservation("A", at.Add(2*time.Second), 2, 2, nil))
+		api.writeGeo(t, carObservation("A", at.Add(-20*time.Second), .1, .1, nil), carObservation("A", at.Add(-7*time.Second), .3, .4, map[string]*geotest.Attribute{"speed": numericAttr(18), "gear": stringAttr("D")}), carObservation("A", at.Add(2*time.Second), 2, 2, nil))
 		api.writeNative(t, prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "car_location"}, {Name: "car_id", Value: "A"}}, Samples: []prompb.Sample{{Timestamp: at.UnixMilli(), Value: 40}}})
 		api.checkSample(t, "car_location", at, map[string]string{"__name__": "car_location", "car_id": "A"}, "40")
 		got := api.geometry(t, "geo(car_location)", at)

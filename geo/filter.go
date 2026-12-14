@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -110,7 +109,7 @@ func (plan filterPlan) matches(ctx context.Context, q *Query, row *Observation, 
 
 // Native members are tested in place. Only selected members acquire an
 // independently owned attribute map for the query result.
-func (plan filterPlan) matchesAttrs(ctx context.Context, q *Query, row *Observation, point QueryPoint, attrs []nativeAttr) (bool, error) {
+func (plan filterPlan) matchesAttrs(ctx context.Context, q *Query, row *Observation, point QueryPoint, attrs *attributeView) (bool, error) {
 	if len(plan.members) == 0 {
 		err := ctx.Err()
 		return err == nil, err
@@ -126,26 +125,26 @@ func (plan filterPlan) matchesAttrs(ctx context.Context, q *Query, row *Observat
 		switch p.Op {
 		case "geo_attr_eq":
 			if attrs != nil {
-				a, ok := findNativeAttr(attrs, p.Field)
+				a, ok := attrs.lookup(p.Field)
 				if !ok || !a.isText || a.text != p.Text {
 					return false, nil
 				}
 				continue
 			}
-			v, ok := point.Attrs[p.Field].GetValue().(*writepb.Attribute_Text)
-			if !ok || v.Text != p.Text {
+			v, ok := point.Attrs[p.Field]
+			if !ok || !v.IsText || v.Text != p.Text {
 				return false, nil
 			}
 		case "geo_attr_ge":
 			if attrs != nil {
-				a, ok := findNativeAttr(attrs, p.Field)
+				a, ok := attrs.lookup(p.Field)
 				if !ok || a.isText || !(math.Float64frombits(a.bits) >= p.Number) {
 					return false, nil
 				}
 				continue
 			}
-			v, ok := point.Attrs[p.Field].GetValue().(*writepb.Attribute_Number)
-			if !ok || !(v.Number >= p.Number) {
+			v, ok := point.Attrs[p.Field]
+			if !ok || v.IsText || !(v.Number >= p.Number) {
 				return false, nil
 			}
 		case "geo_contain":
@@ -170,7 +169,7 @@ func (plan filterPlan) matchesAttrs(ctx context.Context, q *Query, row *Observat
 func attributeBytes(attrs Attributes) int {
 	bytes := 0
 	for k, v := range attrs {
-		bytes += 128 + len(k) + len(v.GetText())
+		bytes += 128 + len(k) + len(v.Text)
 	}
 	return bytes
 }

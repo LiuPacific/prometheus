@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/geo/writepb"
 )
 
@@ -71,19 +73,19 @@ func TestRegionalGeoAlertAndConfig(t *testing.T) {
 
 	const region = "forest_17"
 	const record = "region:fire_hotspots:count"
-	scan := func(source string, timestamp time.Time, points []mapPoint) *writepb.Series {
-		members := &writepb.MultiPoint{}
+	scan := func(source string, timestamp time.Time, points []mapPoint) *geotest.Series {
+		members := &geotest.MultiPoint{}
 		for _, p := range points {
-			members.Points = append(members.Points, &writepb.Point{X: proto.Float64(p.X), Y: proto.Float64(p.Y), Attrs: map[string]*writepb.Attribute{"confidence": numericAttr(.95)}})
+			members.Points = append(members.Points, &geotest.Point{X: proto.Float64(p.X), Y: proto.Float64(p.Y), Attrs: map[string]*geotest.Attribute{"confidence": numericAttr(.95)}})
 		}
-		return &writepb.Series{
+		return &geotest.Series{
 			Labels:       map[string]string{"__name__": "fire_hotspots", "region": region, "source": source},
-			Observations: []*writepb.Observation{{TimestampMs: proto.Int64(timestamp.UnixMilli()), Geometry: &writepb.Observation_Multipoint{Multipoint: members}}},
+			Observations: []*geotest.Observation{{TimestampMs: proto.Int64(timestamp.UnixMilli()), Geometry: &geotest.ScanGeometry{Multipoint: members}}},
 		}
 	}
-	write := func(series ...*writepb.Series) {
+	write := func(series ...*geotest.Series) {
 		t.Helper()
-		raw, err := proto.Marshal(&writepb.Request{Series: series})
+		raw, err := geotest.Marshal(&geotest.Request{Series: series})
 		require.NoError(t, err)
 		resp, err := compatWrite(t.Context(), api, compatGeoPath, compatGeoType, raw)
 		require.NoError(t, err)
@@ -125,7 +127,7 @@ func TestRegionalGeoAlertAndConfig(t *testing.T) {
 		t.Logf("%s reload HTTP 500: %s", tc.name, reload)
 		// A different count on each failure proves a fresh evaluation of the retained rule.
 		write(scan("satellite_a", time.Now(), pointsA[:i+1]))
-		waitCount(fmt.Sprint(i + 1))
+		waitCount(strconv.Itoa(i + 1))
 	}
 	setInput(string(goodSchema), goodRules)
 	api.request(t, http.MethodPost, "/-/reload", nil, nil, http.StatusOK)

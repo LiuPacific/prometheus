@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/util/testutil"
 )
@@ -87,7 +88,7 @@ func TestGeoCorruptManifestReadiness(t *testing.T) {
 			var exitErr *exec.ExitError
 			require.ErrorAs(t, err, &exitErr, output.String())
 			require.Positive(t, exitErr.ExitCode())
-			require.Contains(t, output.String(), "invalid GeoStore manifest")
+			require.Contains(t, output.String(), "missing or corrupt Geo catalog header")
 			require.NotContains(t, output.String(), "Server is ready to receive web requests")
 			t.Logf("manifest copy CRC changed; exit=%d probes=%d ready_200=0 startup output=%s", exitErr.ExitCode(), probes, output.String())
 			return
@@ -105,8 +106,8 @@ func TestGeoGeometryDiagnosticsHTTP(t *testing.T) {
 	const metric = "fire_hotspots"
 	const query = `geo(fire_hotspots{region="forest_17",source="reported"})`
 	reported := map[string]string{"__name__": metric, "region": region, "source": "reported"}
-	emptyScan := &writepb.Observation{TimestampMs: proto.Int64(at.UnixMilli()), Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{}}}
-	api.writeGeo(t, &writepb.Series{Labels: reported, Observations: []*writepb.Observation{emptyScan}})
+	emptyScan := &geotest.Observation{TimestampMs: proto.Int64(at.UnixMilli()), Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{}}}
+	api.writeGeo(t, &geotest.Series{Labels: reported, Observations: []*geotest.Observation{emptyScan}})
 	for _, when := range []time.Time{at, at.Add(10 * time.Minute)} {
 		frame := api.geometry(t, query, when)
 		require.Empty(t, frame.Diagnostics)
@@ -135,11 +136,11 @@ func TestGeoGeometryDiagnosticsHTTP(t *testing.T) {
 		require.Equal(t, tc.last, d.ObservationMS)
 		require.JSONEq(t, `{"status":"success","data":{"resultType":"vector","result":[]}}`, string(api.mapAt(t, "geo_count("+q+")", when, http.StatusOK)))
 	}
-	incompatible := &writepb.Observation{
-		TimestampMs: proto.Int64(when.UnixMilli()), Attrs: map[string]*writepb.Attribute{"crs": stringAttr("OTHER")},
-		Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: []*writepb.Point{{X: proto.Float64(0.5), Y: proto.Float64(0.5)}}}},
+	incompatible := &geotest.Observation{
+		TimestampMs: proto.Int64(when.UnixMilli()), Attrs: map[string]*geotest.Attribute{"crs": stringAttr("OTHER")},
+		Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{Points: []*geotest.Point{{X: proto.Float64(0.5), Y: proto.Float64(0.5)}}}},
 	}
-	api.writeGeo(t, &writepb.Series{Labels: reported, Observations: []*writepb.Observation{incompatible}})
+	api.writeGeo(t, &geotest.Series{Labels: reported, Observations: []*geotest.Observation{incompatible}})
 	var reply struct{ Status, ErrorType, Error string }
 	raw := api.mapAt(t, "geo_contain("+query+",0,0,1,0,1,1,0,1,0,0)", when, http.StatusUnprocessableEntity)
 	require.NoError(t, json.Unmarshal(raw, &reply))

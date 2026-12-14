@@ -1,0 +1,70 @@
+// Copyright The Prometheus Authors
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package geoprometheus.write.v2;
+
+option go_package = "github.com/prometheus/prometheus/geo/writepb/v2;v2";
+
+// Request is a Snappy block-compressed Geo Remote Write POST. One request
+// may contain several metrics and both geometries. Each batch is self-contained.
+message Request {
+  reserved 1 to 6;
+  repeated Batch batches = 7;
+}
+
+// Geometry applies to every observation of a batch.
+enum Geometry {
+  GEOMETRY_UNSPECIFIED = 0;
+  POINT = 1;
+  MULTIPOINT = 2;
+}
+
+// Batch carries N observations of S series, and M ordered points. A Point
+// batch has M=N. MultiPoint offsets may repeat to represent empty scans.
+message Batch {
+  string metric = 1;
+  Geometry geometry = 2;
+  uint32 count = 3;         // N > 0.
+  uint32 series_count = 4;  // 1 <= S <= N.
+  repeated Column labels = 5; // S positions per string label, excluding __name__.
+  repeated fixed32 series = 6; // N zero-based indices. Every series is referenced.
+  // Supply either a common Unix millisecond time or N individual times.
+  optional int64 timestamp_ms = 7;
+  repeated int64 timestamps_ms = 8;
+  repeated fixed32 offsets = 9; // MultiPoint only. N+1 offsets from 0 to M.
+  repeated double x = 10;
+  repeated double y = 11;
+  repeated Column obs_attrs = 12;   // N positions per column.
+  repeated Column point_attrs = 13; // M positions per column.
+}
+
+// Kind identifies the value payload, including when the payload is empty.
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  NUMBER = 1;
+  STRING = 2;
+}
+
+// Encoding locates the K present values in the logical range of a column.
+enum Encoding {
+  DENSE = 0;     // All present, or the entire column omitted (K=0).
+  POSITIONS = 1; // Strictly increasing zero-based indices.
+  BITMAP = 2;    // Low bit first. Tail padding must be zero.
+}
+
+// Column stores K values in logical order, without placeholders. For string
+// values, byte_offsets contains K+1 offsets from zero to the length of text.
+// Two equal offsets encode a present, empty string.
+message Column {
+  string name = 1;
+  Kind kind = 2;
+  uint32 count = 3;
+  Encoding encoding = 4;
+  repeated fixed32 positions = 5;
+  bytes bitmap = 6;
+  repeated double numbers = 7;
+  repeated fixed32 byte_offsets = 8;
+  bytes text = 9;
+}

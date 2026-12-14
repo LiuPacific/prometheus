@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -24,12 +24,12 @@ func metricMatchers(metric string) []*labels.Matcher {
 	return []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, metric)}
 }
 
-func attributeNumber(v float64) *writepb.Attribute {
-	return &writepb.Attribute{Value: &writepb.Attribute_Number{Number: v}}
+func attributeNumber(v float64) *geotest.Attribute {
+	return &geotest.Attribute{Value: &geotest.NumberValue{Number: v}}
 }
 
-func attributeText(v string) *writepb.Attribute {
-	return &writepb.Attribute{Value: &writepb.Attribute_Text{Text: v}}
+func attributeText(v string) *geotest.Attribute {
+	return &geotest.Attribute{Value: &geotest.TextValue{Text: v}}
 }
 
 func TestPointGeometryPlan(t *testing.T) {
@@ -41,11 +41,11 @@ func TestPointGeometryPlan(t *testing.T) {
 			age := model.Duration(10 * time.Minute)
 			schema := MetricSchema{Geometry: "point", DefaultCRS: "local", MaxAge: &age, PointAttributes: map[string]string{"speed": "float64", "gear": "string"}, ObservationAttributes: map[string]string{"quality": "string"}}
 			write := func(id string, ms int64, x, y float64, gear string, speed *float64) {
-				attrs := map[string]*writepb.Attribute{"gear": attributeText(gear)}
+				attrs := map[string]*geotest.Attribute{"gear": attributeText(gear)}
 				if speed != nil {
 					attrs["speed"] = attributeNumber(*speed)
 				}
-				o := &writepb.Observation{TimestampMs: &ms, Attrs: map[string]*writepb.Attribute{"quality": attributeText("")}, Geometry: &writepb.Observation_Point{Point: &writepb.Point{X: &x, Y: &y, Attrs: attrs}}}
+				o := &geotest.Observation{TimestampMs: &ms, Attrs: map[string]*geotest.Attribute{"quality": attributeText("")}, Geometry: &geotest.PointGeometry{Point: &geotest.Point{X: &x, Y: &y, Attrs: attrs}}}
 				r, err := observationRecord(`{"__name__":"car","car_id":"`+id+`"}`, schema, o)
 				require.NoError(t, err)
 				require.NoError(t, s.Write(t.Context(), []Record{r}))
@@ -117,7 +117,7 @@ func TestFreshnessSchemaAndScan(t *testing.T) {
 	age := model.Duration(time.Minute)
 	schema := MetricSchema{Geometry: "multipoint", MaxAge: &age, PointAttributes: map[string]string{"confidence": "float64"}}
 	at := int64(100)
-	r, err := observationRecord(`{"__name__":"scan"}`, schema, &writepb.Observation{TimestampMs: &at, Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{}}})
+	r, err := observationRecord(`{"__name__":"scan"}`, schema, &geotest.Observation{TimestampMs: &at, Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{}}})
 	require.NoError(t, err)
 	s, err := Open(t.TempDir(), DefaultStoreOptions())
 	require.NoError(t, err)
@@ -197,14 +197,14 @@ func TestNumericAttributePresenceAndScope(t *testing.T) {
 	}{
 		{"A", nil, nil}, {"B", proto.Float64(0), proto.String("")}, {"C", &staleBits, proto.String("NaN")}, {"D", proto.Float64(math.Inf(1)), nil},
 	} {
-		attrs := Attributes{}
+		attrs := map[string]*geotest.Attribute{}
 		if tc.v != nil {
 			attrs["v"] = attributeNumber(*tc.v)
 		}
 		if tc.name != nil {
 			attrs["name"] = attributeText(*tc.name)
 		}
-		raw := &writepb.Observation{TimestampMs: proto.Int64(10), Attrs: map[string]*writepb.Attribute{"v": attributeText("sensor")}, Geometry: &writepb.Observation_Point{Point: &writepb.Point{X: proto.Float64(0), Y: proto.Float64(0), Attrs: attrs}}}
+		raw := &geotest.Observation{TimestampMs: proto.Int64(10), Attrs: map[string]*geotest.Attribute{"v": attributeText("sensor")}, Geometry: &geotest.PointGeometry{Point: &geotest.Point{X: proto.Float64(0), Y: proto.Float64(0), Attrs: attrs}}}
 		r, err := observationRecord(`{"__name__":"p","car_id":"`+tc.id+`"}`, schema, raw)
 		require.NoError(t, err)
 		rows = append(rows, r)
@@ -295,11 +295,11 @@ func TestQuerySchemaReloadRevokesPersistedMetrics(t *testing.T) {
 	receiver, err := NewReceiver(s, opts)
 	require.NoError(t, err)
 	for _, name := range []string{"car", "retired"} {
-		p := &writepb.Point{X: proto.Float64(2), Y: proto.Float64(3)}
+		p := &geotest.Point{X: proto.Float64(2), Y: proto.Float64(3)}
 		if name == "car" {
-			p.Attrs = Attributes{"speed": attributeNumber(30)}
+			p.Attrs = map[string]*geotest.Attribute{"speed": attributeNumber(30)}
 		}
-		obs := &writepb.Observation{TimestampMs: proto.Int64(10), Geometry: &writepb.Observation_Point{Point: p}}
+		obs := &geotest.Observation{TimestampMs: proto.Int64(10), Geometry: &geotest.PointGeometry{Point: p}}
 		r, err := observationRecord(`{"__name__":"`+name+`","id":"A"}`, opts.Metrics[name], obs)
 		require.NoError(t, err)
 		require.NoError(t, s.Write(t.Context(), []Record{r}))
@@ -352,8 +352,8 @@ func TestLatestScanWorkAndSharedGeometryLifetime(t *testing.T) {
 	age := model.Duration(time.Hour)
 	schema := MetricSchema{Geometry: "point", MaxAge: &age, PointAttributes: map[string]string{"gear": "string"}}
 	for i := range 4 {
-		p := &writepb.Point{X: proto.Float64(0), Y: proto.Float64(0), Attrs: Attributes{"gear": attributeText("D")}}
-		obs := &writepb.Observation{TimestampMs: proto.Int64(int64(i)), Geometry: &writepb.Observation_Point{Point: p}}
+		p := &geotest.Point{X: proto.Float64(0), Y: proto.Float64(0), Attrs: map[string]*geotest.Attribute{"gear": attributeText("D")}}
+		obs := &geotest.Observation{TimestampMs: proto.Int64(int64(i)), Geometry: &geotest.PointGeometry{Point: p}}
 		r, err := observationRecord(`{"__name__":"car","id":"A"}`, schema, obs)
 		require.NoError(t, err)
 		require.NoError(t, s.Write(t.Context(), []Record{r}))
@@ -379,7 +379,7 @@ func TestLatestScanWorkAndSharedGeometryLifetime(t *testing.T) {
 	g.Release()
 	a.Release()
 	require.Len(t, b.Observations, 1)
-	require.Equal(t, "D", b.Observations[0].Points[0].Attrs["gear"].GetText())
+	require.Equal(t, "D", b.Observations[0].Points[0].Attrs["gear"].Text)
 	require.Positive(t, q.memoryLeft)
 	require.Less(t, q.memoryLeft, DefaultQueryLimits().MaxBytes)
 	b.Release()
@@ -393,10 +393,10 @@ func TestFusedFiltersShareOneMemberTraversal(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	age := model.Duration(time.Hour)
 	schema := MetricSchema{Geometry: "multipoint", MaxAge: &age, DefaultCRS: "local", PointAttributes: map[string]string{"gear": "string", "v": "float64"}}
-	point := func(x, v float64, gear string) *writepb.Point {
-		return &writepb.Point{X: proto.Float64(x), Y: proto.Float64(1), Attrs: Attributes{"v": attributeNumber(v), "gear": attributeText(gear)}}
+	point := func(x, v float64, gear string) *geotest.Point {
+		return &geotest.Point{X: proto.Float64(x), Y: proto.Float64(1), Attrs: map[string]*geotest.Attribute{"v": attributeNumber(v), "gear": attributeText(gear)}}
 	}
-	obs := &writepb.Observation{TimestampMs: proto.Int64(6), Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: []*writepb.Point{point(0, 6, "D"), point(1, 4, "D"), point(2, 6, "N")}}}}
+	obs := &geotest.Observation{TimestampMs: proto.Int64(6), Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{Points: []*geotest.Point{point(0, 6, "D"), point(1, 4, "D"), point(2, 6, "N")}}}}
 	r, err := observationRecord(`{"__name__":"scan"}`, schema, obs)
 	require.NoError(t, err)
 	require.NoError(t, s.Write(t.Context(), []Record{r}))
@@ -455,7 +455,7 @@ func TestFusedFiltersShareOneMemberTraversal(t *testing.T) {
 	require.Equal(t, 1, predicate.Index)
 	require.ErrorIs(t, err, ErrInvalidArgument)
 	obs.TimestampMs = proto.Int64(9)
-	obs.Attrs = Attributes{"crs": attributeText("other")}
+	obs.Attrs = map[string]*geotest.Attribute{"crs": attributeText("other")}
 	r, err = observationRecord(r.Series, schema, obs)
 	require.NoError(t, err)
 	require.NoError(t, s.Write(t.Context(), []Record{r}))
@@ -491,4 +491,63 @@ func TestPointCursorReadsTypedAttributes(t *testing.T) {
 	_, ok = points.At().Text("region")
 	require.False(t, ok)
 	require.False(t, points.Next())
+}
+
+func TestQueryAttributesJSON(t *testing.T) {
+	for _, a := range []Attributes{
+		nil,
+		{},
+		{"only": {Number: math.Copysign(0, -1)}},
+		{"text\"": {Text: "<&>\n\u2028\t\U0001f680", IsText: true}},
+		{"a": {Number: math.NaN()}, "b": {Number: math.Inf(1)}, "c": {Number: math.Inf(-1)}},
+		{
+			"start": {Number: 1e-6}, "end": {Number: 1e21}, "inside": {Number: 1.22e20}, "negative": {Number: -1.25e-7},
+			"a\xff": {Text: "\xff\t", IsText: true}, "x": {Number: math.SmallestNonzeroFloat64}, "y": {Number: -math.MaxFloat64}, "z": {Text: "", IsText: true}, "zero": {},
+		},
+	} {
+		fields := map[string]any{}
+		for k, v := range a {
+			switch {
+			case v.IsText:
+				fields[k] = v.Text
+			case math.IsNaN(v.Number):
+				fields[k] = map[string]string{"number": "NaN"}
+			case math.IsInf(v.Number, 1):
+				fields[k] = map[string]string{"number": "+Inf"}
+			case math.IsInf(v.Number, -1):
+				fields[k] = map[string]string{"number": "-Inf"}
+			default:
+				fields[k] = v.Number
+			}
+		}
+		want, err := json.Marshal(fields)
+		require.NoError(t, err)
+		got, err := a.MarshalJSON()
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+}
+
+func BenchmarkGeometryJSON(b *testing.B) {
+	rows := make([]QueryPoint, 128)
+	for i := range rows {
+		rows[i] = QueryPoint{X: float64(i+9519) / 100, Y: float64(148927+i) / 1000, Attrs: Attributes{"reading": {Number: float64(i-81) / 100}}}
+	}
+	for _, kind := range []string{"number", "mixed"} {
+		if kind == "mixed" {
+			for i := range rows {
+				rows[i].Attrs["label"] = Attribute{Text: "A", IsText: true}
+				rows[i].Attrs["zero"] = Attribute{}
+			}
+		}
+		b.Run(kind, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, err := json.Marshal(rows)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

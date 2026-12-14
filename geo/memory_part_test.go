@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,8 +33,10 @@ func memoryPartTestPoint(n int) Record {
 		o.point.x = math.Copysign(0, -1)
 	}
 	o.finishSizes()
-	return Record{SeriesID: uint64(n%3 + 1), Series: fmt.Sprintf("series-%d", n%3),
-		Time: int64(n%7-3)*geoWindowWidth + int64(n), CRS: "OGC:CRS84", native: o}
+	return Record{
+		SeriesID: uint64(n%3 + 1), Series: fmt.Sprintf("series-%d", n%3),
+		Time: int64(n%7-3)*geoWindowWidth + int64(n), CRS: "OGC:CRS84", native: o,
+	}
 }
 
 func checkMemoryPartRecords(t *testing.T, p *memoryPart, want map[uint64]Record) {
@@ -56,11 +59,7 @@ func checkMemoryPartRecords(t *testing.T, p *memoryPart, want map[uint64]Record)
 		require.Equal(t, original.SeriesID, got.SeriesID)
 		require.Equal(t, original.Time, got.Time)
 		require.Equal(t, original.CRS, got.CRS)
-		body, err := recordBody(got)
-		require.NoError(t, err)
-		expected, err := recordBody(original)
-		require.NoError(t, err)
-		require.Equal(t, expected, body, "LSN %d", sequence)
+		require.True(t, recordsEqual(original, got), "LSN %d", sequence)
 	}
 	_, ok := p.findLSN(0)
 	require.False(t, ok)
@@ -96,81 +95,38 @@ func TestMemoryPartPointColumnsRoundTrip(t *testing.T) {
 	require.Zero(t, p.sourceBytes)
 	for _, page := range p.pages {
 		require.Nil(t, page.scan)
-		require.Nil(t, page.body)
+
 		require.LessOrEqual(t, len(page.x), memoryPointPageRows)
-		require.Equal(t, len(page.x), len(page.y))
+		require.Len(t, page.y, len(page.x))
 		for _, column := range append(slices.Clone(page.observation), page.point...) {
-			require.Equal(t, len(column.positions), len(column.numbers)+len(column.texts))
+			count := 0
+			for j := range page.x {
+				if _, ok := column.lookup(uint32(j)); ok {
+					count++
+				}
+			}
+			require.Equal(t, count, len(column.numbers)+len(column.texts))
+			require.False(t, len(column.positions) > 0 && len(column.present) > 0)
+			if count == len(page.x) {
+				require.Empty(t, column.present)
+				require.Empty(t, column.positions)
+			}
 			require.LessOrEqual(t, len(column.present), (memoryPointPageRows+63)/64)
 		}
 	}
 	checkMemoryPartRecords(t, p, want)
 	// Independently retained query records survive reuse of a disk writer's scratch.
 	retained := p.record(0)
-	retainedBody, err := recordBody(retained)
-	require.NoError(t, err)
 	var scratch memoryRecordScratch
 	for i := range p.count() {
 		got := p.recordInto(i, &scratch)
-		body, err := recordBody(got)
-		require.NoError(t, err)
-		expected, err := recordBody(want[p.lsn(i)])
-		require.NoError(t, err)
-		require.Equal(t, expected, body)
+		require.True(t, recordsEqual(want[p.lsn(i)], got))
 		metadata := p.metadata(i)
 		require.Nil(t, metadata.native)
-		require.Nil(t, metadata.Body)
+
 		require.Equal(t, got.Time, metadata.Time)
 	}
-	body, err := recordBody(retained)
-	require.NoError(t, err)
-	require.Equal(t, retainedBody, body)
-}
-
-func TestMemoryPartScansAndOpaqueRemainShared(t *testing.T) {
-	full := &nativeObservation{scan: true, members: []nativePoint{
-		{x: 3, y: 4, attrs: []nativeAttr{{name: "nan", bits: 0x7ff8000000004321}}},
-		{x: 1, y: 2}, {x: 3, y: 4, attrs: []nativeAttr{{name: "nan", bits: 0x7ff8000000004321}}},
-	}}
-	full.finishSizes()
-	empty := &nativeObservation{scan: true}
-	empty.finishSizes()
-	opaque := []byte{8, 1, 26, 0, 0xf8, 0x07, 1} // Preserve even unknown historical fields verbatim.
-	rows := []residentRow{
-		{1, Record{Series: "scan", Time: 1, native: full}},
-		{2, Record{Series: "scan", Time: 2, native: empty}},
-		{3, Record{Series: "legacy", Time: 3, Body: opaque}},
-		{4, Record{Series: "scan", Time: 4, native: full}},
-		{5, Record{Series: "legacy", Time: 5, Body: []byte{}}},
-	}
-	p := buildMemoryPart(rows, time.Unix(7, 0))
-	want := make(map[uint64]Record)
-	for _, row := range rows {
-		want[row.lsn] = row.record
-		at, ok := p.findLSN(row.lsn)
-		require.True(t, ok)
-		got := p.record(at)
-		if row.record.native != nil {
-			require.Same(t, row.record.native, got.native)
-		} else {
-			require.Equal(t, row.record.Body, got.Body)
-			if len(got.Body) > 0 {
-				require.Same(t, &row.record.Body[0], &got.Body[0])
-			}
-		}
-	}
-	checkMemoryPartRecords(t, p, want)
-	require.Len(t, p.pages, 4, "the repeated immutable scan shares one page")
-	require.Equal(t, full.retainedBytes+empty.retainedBytes+cap(opaque), p.sourceBytes)
-	// The merge retains page identity as well as the complete scan's identity.
-	merged := mergeMemoryParts([]*memoryPart{nil, p, buildMemoryPart(nil, time.Time{})})
-	require.Equal(t, p.oldest, merged.oldest)
-	require.Equal(t, p.pages, merged.pages)
-	for i := range p.rows {
-		require.Same(t, p.rows[i].page, merged.rows[i].page)
-	}
-	checkMemoryPartRecords(t, merged, want)
-	checkMemoryPartRecords(t, p, want)
+	require.True(t, recordsEqual(want[p.lsn(0)], retained))
 }
 
 func TestMemoryPartMergeSortedIndexes(t *testing.T) {
@@ -236,6 +192,10 @@ func TestMemoryPartVisitSeriesAcrossWindows(t *testing.T) {
 	for _, series := range []string{"a", "b", "absent"} {
 		for _, interval := range [][2]int64{{math.MinInt64, math.MaxInt64}, {-1, 0}, {0, geoWindowWidth}, {geoWindowWidth, 1}} {
 			for _, through := range []uint64{0, 90, math.MaxUint64} {
+				type headKey struct {
+					at  int64
+					lsn uint64
+				}
 				var expected, got []headKey
 				for _, row := range rows {
 					if row.record.Series == series && row.record.Time >= interval[0] && row.record.Time <= interval[1] && row.lsn <= through {
@@ -272,16 +232,20 @@ func TestMemoryPartSparseColumnsAndConstructionEstimate(t *testing.T) {
 	values := 0
 	for _, page := range p.pages {
 		for _, column := range page.point {
-			require.Len(t, column.positions, 1)
+			if len(page.x) == 1 {
+				require.Empty(t, column.positions)
+			} else {
+				require.Len(t, column.positions, 1)
+			}
 			values += len(column.numbers)
 		}
 	}
 	require.Equal(t, len(rows), values)
 	require.Less(t, p.bytes, estimateMemoryPartBytes(rows))
 
-	large := &nativeObservation{scan: true, members: make([]nativePoint, 10000)}
+	large := &nativeObservation{scan: true, columns: testColumns(make([]nativePoint, 10000)...)}
 	large.finishSizes()
-	empty := &nativeObservation{scan: true}
+	empty := &nativeObservation{scan: true, columns: new(memberColumns)}
 	empty.finishSizes()
 	largeRows := []residentRow{{1, Record{native: large}}}
 	emptyRows := []residentRow{{1, Record{native: empty}}}
@@ -299,4 +263,174 @@ func TestMemoryPartSparseColumnsAndConstructionEstimate(t *testing.T) {
 			return nil
 		}))
 	}
+}
+
+func newIndexPages(rows, cardinality int, series func(int) string, index func(int) int) []*headPage {
+	keys := make([]seriesIndex, cardinality)
+	for i := range keys {
+		keys[i] = seriesIndex{name: series(i), id: uint64(i + 1)}
+		keys[i].order = seriesOrder(keys[0].name, keys[i].name)
+	}
+	var pages []*headPage
+	for base := 0; base < rows; base += locationRows {
+		p := &headPage{first: uint64(1 + base), rows: make([]headRow, min(rows-base, locationRows))}
+		for i := range p.rows {
+			id := index(base+i) % cardinality
+			p.rows[i].value = memoryPartRow{
+				index: &keys[id], time: int64(base + i), sequence: p.first + uint64(i), payload: 24,
+			}
+		}
+		pages = append(pages, p)
+	}
+	return pages
+}
+
+func BenchmarkPagePartIndex(b *testing.B) {
+	const n = 25000
+	label := func(i int) string {
+		return fmt.Sprintf("{\"group\":\"vehicle\",\"source\":\"unit-%06d\",\"type\":\"sample\"}", i)
+	}
+	plain := func(i int) string { return fmt.Sprintf("%08x", uint32(i)*2654435761) }
+	grouped := func(i int) int { return (i/50*153)%500*50 + i%50 }
+	jumbled := func(i int) int { return i * 10301 % n }
+	for _, tc := range []struct {
+		name   string
+		series int
+		key    func(int) string
+		at     func(int) int
+	}{
+		{"runs", n, label, grouped},
+		{"shuffled", n, label, jumbled},
+		{"short", n, plain, jumbled},
+		{"mixed", 500, label, jumbled},
+		{"hot", 1, label, grouped},
+		{"sorted", n, label, func(i int) int { return i }},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			pages := newIndexPages(n, tc.series, tc.key, tc.at)
+			b.ReportAllocs()
+			for b.Loop() {
+				p := buildPagePart(pages, n, time.Time{}, nil, nil, 1)
+				if len(p.byLSN) != n {
+					b.Fatal("missing input")
+				}
+			}
+		})
+	}
+}
+
+func TestPagePartOrder(t *testing.T) {
+	const n = 1907
+	for _, name := range []string{"dense", "gaps", "reversed", "windows"} {
+		t.Run(name, func(t *testing.T) {
+			keys := []string{"a", "aa", "\x00", "\xff", "", "a\x00", "a\x00\x00", "a\x00a", "abc", "abcdefghi", "abcdefghj", "汉字", "汉字1", "汉語", "1", "2", "12"}
+			pages := newIndexPages(n, len(keys), func(i int) string { return "prefix of many bytes:" + keys[i] }, func(i int) int { return i * 5 })
+			wins := 1
+			want := make([]memoryPartRow, 0, n)
+			for j, p := range pages {
+				if name == "gaps" {
+					p.first += uint64(8 * j)
+				}
+				if name == "windows" {
+					p.window = int64(j%5) - 2
+					wins = len(pages)
+				}
+				for i := range p.rows {
+					v := &p.rows[i].value
+					v.sequence = p.first + uint64(i)
+					v.time = p.window*geoWindowWidth + int64((len(p.rows)-i)%23)
+					want = append(want, *v)
+				}
+			}
+			if name == "reversed" {
+				slices.Reverse(pages)
+			}
+			part := buildPagePart(pages, n, time.Time{}, nil, nil, wins)
+			for i, j := range part.byLSN {
+				require.Equal(t, want[i], part.rows[j])
+			}
+			slices.SortFunc(want, func(a, b memoryPartRow) int {
+				return compareMemoryKeys(geoWindow(a.time), a.index.name, a.time, a.sequence, geoWindow(b.time), b.index.name, b.time, b.sequence)
+			})
+			require.Equal(t, want, part.rows)
+			require.Equal(t, n*24, part.logicalBytes)
+		})
+	}
+}
+
+func FuzzPagePartOrder(f *testing.F) {
+	f.Add([]byte("c\aab\x00\xff"), uint16(1024), uint8(0))
+	f.Add([]byte("zyx"), uint16(128), uint8(128))
+	f.Add([]byte("x"), uint16(2179), uint8(1))
+	f.Add([]byte("aa12345678\x00zz"), uint16(8193), uint8(4))
+	f.Fuzz(func(t *testing.T, raw []byte, count uint16, shared uint8) {
+		if len(raw) == 0 || len(raw) > 512 {
+			return
+		}
+		prefix := strings.Repeat("z", int(shared))
+		n := int(count) % 9000
+		// Include bytewise ties (short strings, zero padding, long prefixes),
+		// repeated timestamps, arbitrary bytes and nonzero LSN origins.
+		pages := newIndexPages(n, len(raw), func(i int) string {
+			return prefix + string(raw[i:i+min(int(raw[i])%17, len(raw)-i)])
+		}, func(i int) int { return i * 173 })
+		for _, p := range pages {
+			p.first += math.MaxUint64 - uint64(n)
+			for i := range p.rows {
+				v := &p.rows[i].value
+				v.sequence = p.first + uint64(i)
+				v.time = int64(raw[i%len(raw)])
+			}
+		}
+		part := buildPagePart(pages, n, time.Time{}, nil, nil, 1)
+		for i, j := range part.byLSN {
+			if part.rows[j] != pages[i/locationRows].rows[i%locationRows].value {
+				t.Fatalf("incorrect LSN mapping at %d", i)
+			}
+			if i == 0 {
+				continue
+			}
+			a, b := part.rows[i-1], part.rows[i]
+			if compareMemoryKeys(0, a.index.name, a.time, a.sequence, 0, b.index.name, b.time, b.sequence) >= 0 {
+				t.Fatalf("incorrect key order at %d", i)
+			}
+		}
+	})
+}
+
+// The common prefix can end on either side of the pivot or at the
+// abbreviation cap. Truncating a sort key may create ties, not inversions.
+func TestSeriesOrder(t *testing.T) {
+	keys := []string{"", "\x00", "\x00\x00", "a", "a\x00", "a\x00a", "a\xff", "\xff", "北京", "北海"}
+	for _, n := range []int{1, 6, 7, 8, 125, 126, 127, 128, 129, 255} {
+		s := strings.Repeat("p", n)
+		keys = append(keys, s, s+"\x00", s+"m", s+"x", s+"\xff", s+"m0000000a", s+"m0000000b")
+	}
+	slices.Sort(keys)
+	for _, pivot := range keys {
+		var last uint64
+		for _, name := range keys {
+			current := seriesOrder(pivot, name)
+			if current < last {
+				t.Fatalf("inverted sort order at %q with pivot %q", name, pivot)
+			}
+			last = current
+		}
+	}
+}
+
+func FuzzSeriesOrder(f *testing.F) {
+	f.Add("a", "ab", "aa", uint8(0))
+	f.Add("\x00\xff", "\xff", "\x00", uint8(126))
+	f.Add("abcdef", "abc", "", uint8(127))
+	f.Fuzz(func(t *testing.T, pivot, a, b string, n uint8) {
+		if len(pivot)+len(a)+len(b) > 4096 {
+			return
+		}
+		prefix := strings.Repeat("p", int(n))
+		x, y := seriesOrder(prefix+pivot, prefix+a), seriesOrder(prefix+pivot, prefix+b)
+		if x < y && a >= b || x > y && a <= b {
+			t.Fatal("abbreviated keys invert lexical order")
+		}
+	})
 }

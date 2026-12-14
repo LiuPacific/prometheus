@@ -13,8 +13,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
-
-	"github.com/prometheus/prometheus/geo/writepb"
 )
 
 func TestWindowBackfillAcrossSnapshot(t *testing.T) {
@@ -23,6 +21,7 @@ func TestWindowBackfillAcrossSnapshot(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
 	opts := DefaultStoreOptions()
 	opts.Registerer = reg
+	opts.FlushInterval = 80 * time.Millisecond
 	s, err := Open(dir, opts)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
@@ -65,9 +64,7 @@ func TestWindowBackfillAcrossSnapshot(t *testing.T) {
 			require.Equal(t, expected[i], row.Time)
 			require.Equal(t, uint64(1), row.SeriesID)
 			if row.Time == expectedTime {
-				var obs writepb.Observation
-				require.NoError(t, proto.Unmarshal(row.Body, &obs))
-				require.Equal(t, x, obs.GetPoint().GetX())
+				require.Equal(t, x, row.native.memberAt(0, nil).x)
 			}
 		}
 		q := NewQuery(view, cfg.Metrics, DefaultQueryLimits())

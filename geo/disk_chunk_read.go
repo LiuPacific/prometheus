@@ -4,177 +4,35 @@
 package geo
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"os"
-	"path/filepath"
-	"sort"
-
-	"github.com/prometheus/prometheus/tsdb/fileutil"
 )
 
-var errWALReclaimed = errors.New("WAL segment reclaimed")
-
-func (c *chunkDisk) verifyCoveredSegment(path string, first, end uint64) error {
-	view, err := fileutil.OpenMmapFile(path)
-	if err != nil {
-		return err
-	}
-	defer view.Close()
-	data := view.Bytes()
-	// A crash during reclamation can leave a marker for a segment
-	// already covered in full by the durable native catalog.
-	if c.nativeFormat && first <= end && string(data) == walStreamMarker {
-		return nil
-	}
-	if first <= legacyEnd(c.catalog) {
-		data, first, err = c.verifyLegacyOverlap(data, first)
-		if err != nil {
-			return err
-		}
-	}
-	for n := first; len(data) > 0; n++ {
-		if n > end {
-			if c.nativeFormat && n == c.catalog.WALBase+1 && n == end+1 {
-				// The new root is durable, but the old active segment was
-				// not yet unlinked. Only its incomplete, unconfirmed tail
-				// may follow the records verified above.
-				if _, err := walFrame(data, n, c.compactWAL); errors.Is(err, io.ErrUnexpectedEOF) {
-					return nil
-				}
-			}
-			return errors.New("WAL segment straddles checkpoint")
-		}
-		frame, err := walFrame(data, n, c.compactWAL)
-		if err != nil {
-			return err
-		}
-		r, err := c.decodeWALRecord(string(frame[:4]), n, frame[frameHeader:])
-		if err != nil {
-			return err
-		}
-		if err = c.recoverWAL(n, r, func(uint64, Record) error { return errors.New("uncovered checkpoint LSN") }); err != nil {
-			return err
-		}
-		data = data[len(frame):]
-	}
-	return nil
-}
-
-// An interrupted 009 checkpoint may still have its complete, older WAL on
-// disk. Verify its byte-exact observations against the imported columnar
-// blocks before discarding that WAL. Keep one block and one large scan mapped.
-func (c *chunkDisk) verifyLegacyOverlap(data []byte, n uint64) ([]byte, uint64, error) {
-	tmp, err := os.MkdirTemp(filepath.Join(c.dir, "blocks"), ".build-")
-	if err != nil {
-		return nil, 0, err
-	}
-	defer os.RemoveAll(tmp)
-	first := uint64(1)
-	for end, err := range c.catalog.legacy() {
-		if err != nil {
-			return nil, 0, err
-		}
-		if n <= end {
-			b, err := openGeoBlock(c.blockPath(first, end), end-first+1)
-			if err != nil {
-				return nil, 0, err
-			}
-			original := legacyFrames{block: b, first: first, workBytes: c.workBytes, scratchDir: tmp}
-			for n <= end && len(data) > 0 {
-				var f, expected []byte
-				if f, err = walFrame(data, n, false); err != nil {
-					break
-				}
-				if expected, err = original.read(n); err != nil {
-					break
-				}
-				if !bytes.Equal(f, expected) {
-					err = errors.New("WAL and legacy block disagree")
-					break
-				}
-				data = data[len(f):]
-				n++
-			}
-			original.closeFrame()
-			if err = errors.Join(err, b.close()); err != nil {
-				return nil, 0, err
-			}
-			if len(data) == 0 {
-				break
-			}
-		}
-		first = end + 1
-	}
-	return data, n, nil
-}
-
 func (c *chunkDisk) readRecord(n uint64) (Record, error) {
-	r, _, err := c.readQueryRecord(context.Background(), n, nil)
+	r, _, err := c.readQueryRecord(context.Background(), n, nil, nil)
 	return r, err
 }
 
-func (c *chunkDisk) readQueryRecord(ctx context.Context, n uint64, q *Query) (Record, int, error) {
+func (c *chunkDisk) readQueryRecord(ctx context.Context, n uint64, q *Query, source *mappedChunk) (Record, int, error) {
 	if err := ctx.Err(); err != nil {
 		return Record{}, 0, err
 	}
-	// Open the WAL handle while its descriptor is still protected. If GC has
-	// already removed the segment, the next pinned catalog contains its records.
-	c.mu.RLock()
-	i := sort.Search(len(c.segments), func(i int) bool { return c.segments[i].first > n }) - 1
-	if (q == nil || !c.nativeFormat) && i >= 0 && n-c.segments[i].first < c.segments[i].count {
-		s := c.segments[i]
-		f, off, err := s.openFrame(n)
-		limit := s.bytes
-		c.mu.RUnlock()
-		if err != nil {
-			return Record{}, 0, err
+	if source != nil {
+		i := source.find(n)
+		if i < 0 {
+			return Record{}, 0, errNativePart
 		}
-		defer f.Close()
-		r, _, err := c.readFrame(f, off, limit, n, q)
-		if err != nil || q == nil {
-			return r, 0, err
-		}
-		count, err := q.wireMemberCount(ctx, r.Body)
-		return r, count, err
+		return source.readColumnRecord(i, q)
 	}
-	c.mu.RUnlock()
-	m, release := c.pin()
+	m, release := c.pinReadable()
 	defer release()
-	first := uint64(1)
-	for last, err := range m.legacy() {
-		if err != nil {
-			return Record{}, 0, err
-		}
-		if n >= first && n <= last {
-			v, err := openGeoBlock(c.blockPath(first, last), last-first+1)
-			if err != nil {
-				return Record{}, 0, err
-			}
-			defer func() { _ = v.close() }()
-			if q != nil {
-				return v.queryRead(ctx, n-first, q)
-			}
-			r, err := v.read(n - first)
-			return r, 0, err
-		}
-		first = last + 1
-	}
-	for p, e := range m.parts(byLSN, nil) {
+	for p, e := range m.coveringLSN(ctx, n) {
 		if e != nil {
 			return Record{}, 0, e
 		}
-		if p.Min > n {
-			break
-		}
-		if n < p.Min || n > p.Max {
-			continue
-		}
-		v, err := mapChunk(c.partDir(p), p)
+		v, err := mapQueryChunk(c.partDir(p), p, &c.mappings)
 		if err != nil {
 			return Record{}, 0, err
 		}
@@ -183,120 +41,74 @@ func (c *chunkDisk) readQueryRecord(ctx context.Context, n uint64, q *Query) (Re
 			v.close()
 			continue
 		}
-		raw, err := v.rawRow(i)
-		if err != nil {
-			v.close()
-			return Record{}, 0, err
-		}
-		if q != nil && bytes.HasPrefix(raw, []byte(nativeRowMagic)) {
-			defer v.close()
-			row, err := v.nativeRow(i, true)
-			if err != nil {
-				return Record{}, 0, err
-			}
-			size := uint64(len(raw)) + uint64(len(row.series))
-			if row.kind == scanBody {
-				extent := little.Uint64(row.payload[16:])
-				if extent > math.MaxInt64-size {
-					return Record{}, 0, errNativePart
-				}
-				size += extent
-			}
-			if err = spend(&q.left.MaxBytes, size, "bytes"); err != nil {
-				return Record{}, 0, err
-			}
-			if err = q.reserveRead(size); err != nil {
-				return Record{}, 0, err
-			}
-			data, err := v.geometryBytes(row)
-			if err != nil {
-				return Record{}, 0, err
-			}
-			r := Record{SeriesID: row.id, Time: row.time, Series: string(row.series), CRS: string(row.crs)}
-			if row.kind == opaqueBody {
-				r.Body = bytes.Clone(data)
-				n, err := q.wireMemberCount(ctx, data)
-				return r, n, err
-			}
-			r.native, err = v.decodePartGeometry(row, data, q)
-			if err != nil {
-				return Record{}, 0, err
-			}
-			n, _ := r.nativeMemberCount()
-			return r, n, nil
-		}
-		f, err := v.frame(i)
-		if err != nil {
-			v.close()
-			return Record{}, 0, err
-		}
-		if q != nil {
-			size := uint64(len(f) - frameHeader)
-			if err = spend(&q.left.MaxBytes, size, "bytes"); err == nil {
-				err = q.reserveRead(size)
-			}
-			if err != nil {
-				v.close()
-				return Record{}, 0, err
-			}
-		}
-		r, err := decodeChunkFrame(f, n)
-		r.Body = bytes.Clone(r.Body)
-		v.close()
-		if err != nil || q == nil {
-			return r, 0, err
-		}
-		count, err := q.wireMemberCount(ctx, r.Body)
-		return r, count, err
+		defer v.close()
+		return v.readColumnRecord(i, q)
 	}
 	return Record{}, 0, fmt.Errorf("unknown Geo LSN %d", n)
 }
 
-func (c *chunkDisk) walkIndexes(ctx context.Context, through uint64, visit func(*keyIndex) error) error {
-	return c.walkWindowIndexes(ctx, through, "", math.MinInt64, math.MaxInt64, visit)
+func (v *mappedChunk) readColumnRecord(i int, q *Query) (Record, int, error) {
+	row, err := v.nativeRow(i, true)
+	if err != nil {
+		return Record{}, 0, err
+	}
+	return v.projectColumnRow(row, q)
 }
 
-func (c *chunkDisk) walkWindowIndexes(ctx context.Context, through uint64, series string, firstWindow, lastWindow int64, visit func(*keyIndex) error) error {
+func (c *chunkDisk) walkIndexes(ctx context.Context, through uint64, visit func(*keyIndex) error) error {
+	return c.walkTimeIndexes(ctx, through, "", math.MinInt64, math.MaxInt64, nil, visit)
+}
+
+func (c *chunkDisk) walkTimeIndexes(ctx context.Context, through uint64, series string, mint, maxt int64, best *blockKey, visit func(*keyIndex) error) error {
+	firstWindow, lastWindow := geoWindow(mint), geoWindow(maxt)
+	firstMS, lastMS := windowOffset(mint), windowOffset(maxt)
 	var id uint64
 	if series != "" && c.lookupSeriesID != nil {
 		id = c.lookupSeriesID(series)
 	}
-	m, release := c.pin()
+	m, release := c.pinReadable()
 	defer release()
-	one := func(path string, count uint64) error {
+	one := func(path string, p chunkPart) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		idx, err := openKeyIndex(path, count, false)
+		idx, err := openPartKeyIndex(path, p, &c.mappings)
 		if err != nil {
 			return err
 		}
 		return errors.Join(visit(idx), idx.close())
 	}
-	first := uint64(1)
-	for last, err := range m.legacy() {
-		if err != nil {
-			return err
-		}
-		if first > through {
-			break
-		}
-		if err := one(c.blockPath(first, last), last-first+1); err != nil {
-			return err
-		}
-		first = last + 1
+	// The greatest timestamp in each part is an upper bound even if
+	// backfills overlap an earlier flush or the snapshot predates it.
+	// Seek both durable tables and the staged overlay in the same order.
+	order := byWindow
+	seek := func(p chunkPart) bool {
+		return p.Window > firstWindow || p.Window == firstWindow && p.LastMS >= firstMS
 	}
-	for p, e := range m.parts(byWindow, func(p chunkPart) bool { return p.Window >= firstWindow }) {
+	if best != nil {
+		order = byLatest
+		seek = func(p chunkPart) bool { return p.Window <= lastWindow }
+	}
+	for p, e := range m.parts(order, seek) {
 		if e != nil {
 			return e
 		}
-		if p.Window > lastWindow {
+		if p.Window > lastWindow || p.Window < firstWindow || p.Window == firstWindow && p.LastMS < firstMS {
 			break
+		}
+		if best != nil && best.lsn != 0 {
+			w := geoWindow(best.time)
+			if best.time == maxt || p.Window < w || p.Window == w && p.LastMS <= windowOffset(best.time) {
+				break
+			}
+		}
+		if p.Window == lastWindow && p.FirstMS > lastMS {
+			continue
 		}
 		if p.Min > through || id != 0 && (id < p.MinID || id > p.MaxID) {
 			continue
 		}
-		if err := one(c.partDir(p), p.Count); err != nil {
+		if err := one(c.partDir(p), p); err != nil {
 			return err
 		}
 	}
@@ -305,7 +117,7 @@ func (c *chunkDisk) walkWindowIndexes(ctx context.Context, through uint64, serie
 
 func (c *chunkDisk) sealedRange(ctx context.Context, series string, mint, maxt int64, through uint64) ([]uint64, error) {
 	var out []uint64
-	err := c.walkWindowIndexes(ctx, through, series, geoWindow(mint), geoWindow(maxt), func(k *keyIndex) error {
+	err := c.walkTimeIndexes(ctx, through, series, mint, maxt, nil, func(k *keyIndex) error {
 		var err error
 		out, err = k.appendRange(ctx, out, series, mint, maxt, through)
 		return err
@@ -322,38 +134,33 @@ func (c *chunkDisk) sealedSeriesID(series string, through uint64) (uint64, error
 	return r.SeriesID, err
 }
 
-func (c *chunkDisk) latestKeyAfter(ctx context.Context, series string, after, maxt int64, through uint64, inspect func() error, visit func(blockKey)) error {
-	return c.walkWindowIndexes(ctx, through, series, geoWindow(after), geoWindow(maxt), func(idx *keyIndex) error {
-		i, err := idx.lowerBound(ctx, blockKey{series: series, time: maxt})
-		if err != nil {
+// An exact match at the evaluation instant can be decoded under the
+// original catalog pin. Older matches still have to pass the age check
+// and may be superseded by keys in other parts.
+type latestMatch struct {
+	blockKey
+	exact Record
+}
+
+func (c *chunkDisk) latestBetween(ctx context.Context, series string, mint, maxt int64, through uint64, inspect func() error, q *Query) (latestMatch, error) {
+	var best latestMatch
+	err := c.walkTimeIndexes(ctx, through, series, mint, maxt, &best.blockKey, func(idx *keyIndex) error {
+		from := mint
+		if best.lsn != 0 {
+			if best.time == maxt {
+				return nil
+			}
+			from = best.time + 1
+		}
+		k, err := idx.latest(ctx, blockKey{series: series, time: maxt}, from, through, inspect)
+		if err != nil || k.lsn == 0 {
 			return err
 		}
-		if i < idx.count {
-			k, err := idx.at(i)
-			if err != nil {
-				return err
-			}
-			if k.series == series && k.time == maxt {
-				i++
-			}
+		best.blockKey = k
+		if k.time == maxt && q != nil {
+			best.exact, err = q.readArchived(ctx, k.lsn, idx.packed)
 		}
-		for i > 0 {
-			i--
-			k, err := idx.at(i)
-			if err != nil {
-				return err
-			}
-			if k.series != series || k.time <= after {
-				break
-			}
-			if err = inspect(); err != nil {
-				return err
-			}
-			if k.lsn <= through {
-				visit(k)
-				break
-			}
-		}
-		return nil
+		return err
 	})
+	return best, err
 }

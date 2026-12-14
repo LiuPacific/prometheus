@@ -9,12 +9,13 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// ObservationView, including its Labels, is read-only and borrowed until the
+// ObservationView is read-only. It and its labels are borrowed until the
 // observation iterator's next Next or Close. Copy data that must outlive it.
 // Status is empty for an observation, "missing" for an absent one, and "stale"
 // for an expired one. Time is the observation time for valid and stale rows.
@@ -26,21 +27,35 @@ type ObservationView struct {
 	Status string
 
 	attributeView
-	points []nativePoint
+	points  []nativePoint
+	page    *memoryPage
+	columns *memberColumns
 }
 
 // Points iterates the original members in their stored order.
-func (v ObservationView) Points() PointCursor { return PointCursor{points: v.points} }
+func (v ObservationView) Points() PointCursor {
+	return PointCursor{points: v.points, columns: v.columns, page: v.page, slot: v.slot}
+}
 
 // PointCursor visits the borrowed members of a single observation.
 type PointCursor struct {
-	points []nativePoint
-	index  int
+	page    *memoryPage
+	slot    uint32
+	columns *memberColumns
+	points  []nativePoint
+	index   int
 }
 
 // Next advances to the next member.
 func (c *PointCursor) Next() bool {
-	if c.index >= len(c.points) {
+	length := len(c.points)
+	switch {
+	case c.page != nil:
+		length = 1
+	case c.columns != nil:
+		length = c.columns.len()
+	}
+	if c.index >= length {
 		return false
 	}
 	c.index++
@@ -49,6 +64,17 @@ func (c *PointCursor) Next() bool {
 
 // At returns the current member. It is valid after Next returns true.
 func (c *PointCursor) At() PointView {
+	if p := c.page; p != nil {
+		return PointView{X: p.x[c.slot], Y: p.y[c.slot], attributeView: attributeView{columns: p.point, slot: c.slot}}
+	}
+	if c.columns != nil {
+		i := c.index - 1
+		p := PointView{attributeView: attributeView{columns: c.columns.attrs, slot: uint32(i)}}
+		if len(c.columns.x) > 0 {
+			p.X, p.Y = c.columns.x[i], c.columns.y[i]
+		}
+		return p
+	}
 	p := &c.points[c.index-1]
 	return PointView{X: p.x, Y: p.y, attributeView: attributeView{attrs: p.attrs}}
 }
@@ -62,12 +88,58 @@ type PointView struct {
 
 // Attribute access on observation and point views preserves missing values.
 type attributeView struct {
-	attrs []nativeAttr
+	attrs   []nativeAttr
+	columns []memoryAttributeColumn
+	slot    uint32
+}
+
+func (v attributeView) lookup(name string) (nativeAttr, bool) {
+	if v.columns != nil {
+		i, ok := slices.BinarySearchFunc(v.columns, name, func(c memoryAttributeColumn, n string) int { return strings.Compare(c.name, n) })
+		if !ok {
+			return nativeAttr{}, false
+		}
+		for ; i < len(v.columns) && v.columns[i].name == name; i++ {
+			if a, ok := v.columns[i].at(v.slot); ok {
+				return a, true
+			}
+		}
+		return nativeAttr{}, false
+	}
+	a, ok := findNativeAttr(v.attrs, name)
+	if !ok {
+		return nativeAttr{}, false
+	}
+	return *a, true
+}
+
+func (v attributeView) validate(fields map[string]string, obs bool) error {
+	for i := range v.columns {
+		c := &v.columns[i]
+		if _, ok := c.lookup(v.slot); ok {
+			a := [1]nativeAttr{{name: c.name, isText: c.isText}}
+			if err := validateNativeAttrs(a[:], fields, obs); err != nil {
+				return err
+			}
+		}
+	}
+	return validateNativeAttrs(v.attrs, fields, obs)
+}
+
+func (v attributeView) visit(yield func(nativeAttr)) {
+	for _, a := range v.attrs {
+		yield(a)
+	}
+	for i := range v.columns {
+		if a, ok := v.columns[i].at(v.slot); ok {
+			yield(a)
+		}
+	}
 }
 
 // Number reads a numeric attribute and reports whether it exists with that type.
 func (v attributeView) Number(name string) (float64, bool) {
-	a, ok := findNativeAttr(v.attrs, name)
+	a, ok := v.lookup(name)
 	if !ok || a.isText {
 		return 0, false
 	}
@@ -76,7 +148,7 @@ func (v attributeView) Number(name string) (float64, bool) {
 
 // Text reads a string attribute and reports whether it exists with that type.
 func (v attributeView) Text(name string) (string, bool) {
-	a, ok := findNativeAttr(v.attrs, name)
+	a, ok := v.lookup(name)
 	if !ok || !a.isText {
 		return "", false
 	}
@@ -91,6 +163,7 @@ type observationCandidate struct {
 // ObservationIterator selects the latest visible observation per matching series.
 // Use it sequentially with its Query, and Close it when abandoning iteration.
 type ObservationIterator struct {
+	projection *columnProjection
 	query      *Query
 	ctx        context.Context
 	chosen     map[string]MetricSchema
@@ -149,7 +222,7 @@ func (it *ObservationIterator) selectSeries(s *Store, matchers []*labels.Matcher
 		return errClosed
 	}
 	q := it.query
-	err := q.view.visitSeriesSummaries(it.ctx, func(name string, summary *seriesSummary) error {
+	err := q.view.visitMatchingSeries(it.ctx, matchers, func(name string, summary *seriesSummary) error {
 		if err := spend(&q.left.MaxBytes, uint64(len(name)), "series index bytes"); err != nil {
 			return err
 		}
@@ -235,11 +308,7 @@ func (it *ObservationIterator) readCandidate(c observationCandidate) error {
 		if err := spend(&q.left.MaxBytes, uint64(record.wireBodySize()), "hot observation bytes"); err != nil {
 			return err
 		}
-		if record.native != nil {
-			err = spend(&q.left.MaxMembers, uint64(len(record.native.points())), "members")
-		} else {
-			_, err = q.wireMemberCount(it.ctx, record.Body)
-		}
+		err = spend(&q.left.MaxMembers, uint64(record.native.memberCount()), "members")
 		if err != nil {
 			return err
 		}
@@ -248,24 +317,12 @@ func (it *ObservationIterator) readCandidate(c observationCandidate) error {
 		return fmt.Errorf("%w: index mismatch for %s", ErrQuery, c.labels)
 	}
 	o := record.native
-	if o == nil {
-		parseBudget := func(n int) error {
-			if err := it.ctx.Err(); err != nil {
-				return err
-			}
-			if n < 0 {
-				q.readBuffers += n
-				q.ReleaseBytes(-n)
-				return nil
-			}
-			return q.reserveRead(uint64(n))
-		}
-		_, o, err = parseNativeBudget(record.Body, math.MaxInt, nil, parseBudget)
-		if err != nil {
-			return fmt.Errorf("%w: %s at %d: %w", ErrQuery, c.labels, record.Time, err)
-		}
+	it.current.attrs = o.attrs
+	if page := o.pointPage; page != nil {
+		it.current.page = page
+		it.current.attributeView = attributeView{columns: page.observation, slot: o.pointSlot}
 	}
-	if err := validateNativeAttrs(o.attrs, schema.ObservationAttributes, true); err != nil {
+	if err := it.current.validate(schema.ObservationAttributes, true); err != nil {
 		return fmt.Errorf("%w: %s at %d: %w", ErrQuery, c.labels, record.Time, err)
 	}
 	if o.scan != (schema.Geometry == "multipoint") {
@@ -276,13 +333,16 @@ func (it *ObservationIterator) readCandidate(c observationCandidate) error {
 		it.current.Type = "MultiPoint"
 	}
 	it.current.CRS = record.CRS
-	it.current.attrs = o.attrs
-	it.current.points = o.points()
+	if o.columns != nil {
+		it.current.columns = o.columns
+	} else if o.pointPage == nil {
+		it.current.points = o.points()
+	}
 	return it.ctx.Err()
 }
 
 // Load the record under the close lock. After this call the iterator either
-// holds a resident pin or owns the decoded record or legacy wire body.
+// holds a resident pin or owns the decoded columns.
 func (it *ObservationIterator) loadCandidate(c observationCandidate, schema MetricSchema) (Record, error) {
 	q := it.query
 	s := q.view.s
@@ -295,11 +355,16 @@ func (it *ObservationIterator) loadCandidate(c observationCandidate, schema Metr
 		it.current.Status = "missing"
 		return Record{}, nil
 	}
-	key, ok, err := q.latest(it.ctx, c.name, it.atMS)
+	if it.projection != nil {
+		it.projection.schema = schema
+		q.projection = it.projection
+		defer func() { q.projection = nil }()
+	}
+	key, err := q.latest(it.ctx, c.name, it.atMS)
 	if err != nil {
 		return Record{}, err
 	}
-	if !ok {
+	if key.lsn == 0 {
 		it.current.Status = "missing"
 		return Record{}, nil
 	}
@@ -312,13 +377,31 @@ func (it *ObservationIterator) loadCandidate(c observationCandidate, schema Metr
 		it.current.Status = "stale"
 		return Record{}, nil
 	}
-	record, release, hot := s.pinResident(key.lsn)
+	if key.exact.native != nil {
+		return key.exact, nil
+	}
+	record, release, hot, err := s.borrowResident(key.lsn, q, it.projection)
+	if err != nil {
+		return Record{}, err
+	}
 	if !hot {
-		record, _, err = s.log.readQueryRecord(it.ctx, key.lsn, q)
-		return record, err
+		return q.readArchived(it.ctx, key.lsn, nil)
 	}
 	it.unpin = release
 	return record, nil
+}
+
+func (q *Query) readArchived(ctx context.Context, n uint64, source *mappedChunk) (Record, error) {
+	s := q.view.s
+	before := q.columnStats
+	record, _, err := s.log.readQueryRecord(ctx, n, q, source)
+	if m := s.metrics; m != nil && before != q.columnStats {
+		m.decodedColumns.Add(float64(q.columnStats.columns - before.columns))
+		m.decodedColumnBytes.Add(float64(q.columnStats.bytes - before.bytes))
+		m.decodedColumnValues.Add(float64(q.columnStats.values - before.values))
+		m.skippedColumns.Add(float64(q.columnStats.skipped - before.skipped))
+	}
+	return record, err
 }
 
 // At borrows the observation or diagnostic reached by the last successful Next.

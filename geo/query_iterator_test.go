@@ -5,13 +5,14 @@ package geo
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/geo/geotest"
 )
 
 func TestObservationIteratorPreparationAndConsumption(t *testing.T) {
@@ -24,9 +25,9 @@ func TestObservationIteratorPreparationAndConsumption(t *testing.T) {
 	scan := input.Series[0].Observations[0].GetMultipoint()
 	scan.Points = nil
 	for _, v := range []float64{0.60, 0.95, 0.91} {
-		scan.Points = append(scan.Points, &writepb.Point{
+		scan.Points = append(scan.Points, &geotest.Point{
 			X: proto.Float64(0), Y: proto.Float64(0),
-			Attrs: Attributes{"confidence": attributeNumber(v)},
+			Attrs: map[string]*geotest.Attribute{"confidence": attributeNumber(v)},
 		})
 	}
 	postStoreObservations(t, h, input.Series[0], 204)
@@ -121,7 +122,7 @@ func TestObservationIteratorAcrossFlush(t *testing.T) {
 	require.Equal(t, "A", first.Labels.Get("vehicle"))
 	write("B", 12, 3)
 	write("C", geoWindowWidth, 4)
-	require.Eventually(t, func() bool { return s.retiredBytes.Load() > 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return s.budget.snapshot()[retiredStage].held > 0 }, 5*time.Second, time.Millisecond)
 	points := first.Points()
 	require.True(t, points.Next())
 	require.Equal(t, 1., points.At().X)
@@ -131,7 +132,9 @@ func TestObservationIteratorAcrossFlush(t *testing.T) {
 	points = it.At().Points()
 	require.True(t, points.Next())
 	require.Equal(t, 2., points.At().X)
-	require.Zero(t, s.retiredBytes.Load())
+	require.Zero(t, s.budget.snapshot()[retiredStage].owned)
+	it.Close()
+	require.Zero(t, s.budget.snapshot()[retiredStage].held)
 	require.False(t, it.Next())
 	require.NoError(t, it.Err())
 	require.Equal(t, DefaultQueryLimits().MaxBytes, q.memoryLeft)
@@ -192,42 +195,171 @@ func TestObservationIteratorDeferredDiskReadAndCleanup(t *testing.T) {
 	require.Equal(t, DefaultQueryLimits().MaxBytes, q.memoryLeft)
 }
 
-func TestObservationIteratorReadsLegacyBlock(t *testing.T) {
-	dir := t.TempDir()
-	legacy, err := openDisk(dir, func(uint64, Record) error { return nil })
-	require.NoError(t, err)
-	require.NoError(t, legacy.appendGroup(1, storageRecords(t)))
-	require.NoError(t, legacy.seal(3))
-	require.NoError(t, legacy.close())
-
-	s, err := Open(dir, DefaultStoreOptions())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	attrs := map[string]string{"empty": "string", "zero": "float64"}
-	schemas := map[string]MetricSchema{"p1": {Geometry: "multipoint", ObservationAttributes: attrs, PointAttributes: attrs}}
-	q := NewQuery(s.Snapshot(), schemas, DefaultQueryLimits())
-	it, err := q.Select(t.Context(), metricMatchers("p1"), 101, proto.Int64(0))
-	require.NoError(t, err)
-	t.Cleanup(it.Close)
-	require.True(t, it.Next())
-	require.NoError(t, s.Close())
-	// The iterator owns the decoded row even after the underlying block was closed.
-	row := it.At()
-	text, ok := row.Text("empty")
-	require.True(t, ok)
-	require.Empty(t, text)
-	cursor := row.Points()
-	seen, withZero := 0, 0
-	for cursor.Next() {
-		seen++
-		if n, ok := cursor.At().Number("zero"); ok {
-			require.Zero(t, n)
-			withZero++
+// Time selection and body loading together. The last observation in this
+// series is newer than the historical lookups, even after a reopen.
+func BenchmarkHistoricalRead(b *testing.B) {
+	opts := testOptions("memory")
+	dir := b.TempDir()
+	s, err := Open(dir, opts)
+	require.NoError(b, err)
+	const name = "selected"
+	for part := range 8 {
+		rows := make([]Record, 0, 16*128)
+		for j := range 16 {
+			at := int64(part*16+j) * 2
+			for i := range 127 {
+				rows = append(rows, testPoint(strconv.Itoa(i), at, float64(i)))
+			}
+			rows = append(rows, testPoint(name, at, float64(at)))
 		}
+		require.NoError(b, s.Write(b.Context(), rows))
+		require.NoError(b, s.Drain(b.Context()))
 	}
-	require.Equal(t, 24, seen)
-	require.Equal(t, 1, withZero)
+	require.NoError(b, s.Close())
+	s, err = Open(dir, opts)
+	require.NoError(b, err)
+	defer func() { require.NoError(b, s.Close()) }()
+	view := s.Snapshot()
+	for _, tc := range []struct {
+		name      string
+		time, age int64
+	}{
+		{"exact", 66, 20},
+		{"before", 67, 20},
+		{"stale", 67, 0},
+		{"latest", 254, 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			ctx := b.Context()
+			for b.Loop() {
+				it := ObservationIterator{ctx: ctx, query: NewQuery(view, nil, DefaultQueryLimits()), atMS: tc.time, maxAgeMS: tc.age}
+				r, err := it.loadCandidate(observationCandidate{name: name}, MetricSchema{})
+				if err != nil || it.current.Time != tc.time&^1 || (r.native == nil) != (tc.name == "stale") {
+					b.Fatalf("row at %d: %v", it.current.Time, err)
+				}
+			}
+		})
+	}
+}
+
+type observedBodyReads struct {
+	logBackend
+	reads, pinned int
+}
+
+func (o *observedBodyReads) readQueryRecord(ctx context.Context, n uint64, q *Query, v *mappedChunk) (Record, int, error) {
+	o.reads++
+	if v != nil {
+		o.pinned++
+	}
+	return o.logBackend.readQueryRecord(ctx, n, q, v)
+}
+
+func TestHistoricalReadUsesPinnedPart(t *testing.T) {
+	opts := testOptions("memory")
+	s, err := Open(t.TempDir(), opts)
+	require.NoError(t, err)
+	defer s.Close()
+	const series = `{"__name__":"track"}`
+	schemas := map[string]MetricSchema{"track": {Geometry: "point"}}
+	require.NoError(t, s.Write(t.Context(), []Record{testPoint(series, 5, 1), testPoint(series, 20, 2)}))
+	old := s.Snapshot()
+	require.NoError(t, s.Write(t.Context(), []Record{testPoint(series, 15, 3)}))
+	now := s.Snapshot()
+	require.NoError(t, s.Drain(t.Context()))
+	backend := &observedBodyReads{logBackend: s.log}
+	s.log = backend
+	for _, tc := range []struct {
+		name              string
+		view              View
+		at, age, wantTime int64
+		wantX             float64
+		reads, pins       int
+	}{
+		{"old_snapshot", old, 15, 10, 5, 1, 1, 0},
+		{"backfilled", now, 15, 0, 15, 3, 1, 1},
+		{"closest", now, 16, 1, 15, 3, 1, 0},
+		{"stale", now, 16, 0, 15, 0, 0, 0},
+		{"summary", now, 20, 0, 20, 2, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend.reads, backend.pinned = 0, 0
+			q := NewQuery(tc.view, schemas, DefaultQueryLimits())
+			it, err := q.Select(t.Context(), metricMatchers("track"), tc.at, &tc.age)
+			require.NoError(t, err)
+			defer it.Close()
+			require.Zero(t, backend.reads)
+			require.True(t, it.Next(), "%v", it.Err())
+			require.Equal(t, tc.wantTime, it.At().Time)
+			if tc.reads == 0 {
+				require.Equal(t, "stale", it.At().Status)
+			} else {
+				points := it.At().Points()
+				require.True(t, points.Next())
+				require.Equal(t, tc.wantX, points.At().X)
+			}
+			require.Equal(t, tc.reads, backend.reads)
+			require.Equal(t, tc.pins, backend.pinned)
+			it.Close()
+			require.Equal(t, DefaultQueryLimits().MaxBytes, q.memoryLeft)
+		})
+	}
+
+	// The exact-match path must still use the body reader and charge
+	// normal projection limits. An error must release the catalog pin.
+	s.log = forbiddenBodyReads{s.log}
+	q := NewQuery(now, schemas, DefaultQueryLimits())
+	it, err := q.Select(t.Context(), metricMatchers("track"), 15, proto.Int64(0))
+	require.NoError(t, err)
 	require.False(t, it.Next())
-	require.NoError(t, it.Err())
+	require.ErrorContains(t, it.Err(), "unexpected disk body read")
 	require.Equal(t, DefaultQueryLimits().MaxBytes, q.memoryLeft)
+	s.log = backend
+	q = NewQuery(now, schemas, DefaultQueryLimits())
+	it, err = q.Select(t.Context(), metricMatchers("track"), 15, proto.Int64(0))
+	require.NoError(t, err)
+	q.left.MaxBytes = 0
+	require.False(t, it.Next())
+	require.ErrorIs(t, it.Err(), ErrQueryLimit)
+	require.Equal(t, DefaultQueryLimits().MaxBytes, q.memoryLeft)
+	require.NoError(t, s.Close())
+}
+
+// Seek an observation in the middle of a series spread over many windows.
+// Exact matches and observations in gaps both need only one candidate.
+func BenchmarkHistoricalWindows(b *testing.B) {
+	opts := testOptions("memory")
+	dir := b.TempDir()
+	s, err := Open(dir, opts)
+	require.NoError(b, err)
+	const name = "track"
+	var rows []Record
+	for i := int64(-16); i < 16; i++ {
+		rows = append(rows, testPoint(name, i*geoWindowWidth, float64(i)))
+	}
+	require.NoError(b, s.Write(b.Context(), rows))
+	require.NoError(b, s.Close())
+	s, err = Open(dir, opts)
+	require.NoError(b, err)
+	defer func() { require.NoError(b, s.Close()) }()
+	view := s.Snapshot()
+	for _, tc := range []struct {
+		name string
+		at   int64
+	}{
+		{"exact", 0}, {"gap", geoWindowWidth - 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			ctx := b.Context()
+			for b.Loop() {
+				q := NewQuery(view, nil, DefaultQueryLimits())
+				r, err := q.latest(ctx, name, tc.at)
+				if err != nil || r.time != 0 || r.lsn != 17 {
+					b.Fatalf("got (%d, %d): %v", r.time, r.lsn, err)
+				}
+			}
+		})
+	}
 }

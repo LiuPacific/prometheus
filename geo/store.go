@@ -15,7 +15,6 @@
 package geo
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -25,142 +24,143 @@ import (
 	"sync"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/atomic"
 )
 
 // Errors used by the Geo receiver to classify writes.
 var (
-	ErrConflict = errors.New("conflicting Geo observation")
-	ErrBusy     = errors.New("geo write budget exhausted")
-	ErrTooLarge = errors.New("geo observation exceeds storage limit")
-	errClosed   = errors.New("geo store closed")
+	ErrSeriesLimit = errors.New("reached Geo series metadata limit")
+	ErrConflict    = errors.New("conflicting Geo observation")
+	ErrBusy        = errors.New("geo write budget exhausted")
+	ErrTooLarge    = errors.New("geo observation exceeds storage limit")
+	errClosed      = errors.New("geo store closed")
 )
 
 // Record is one whole observation. Series is the canonical JSON label map and
-// Body the deterministic wire encoding of its Observation, including attributes.
+// the immutable geometry is held in typed columns.
 // CRS is resolved at first write and can be empty for an undeclared CRS.
 type Record struct {
 	// SeriesID is assigned by the store on the first durable observation.
 	SeriesID uint64
 	Series   string
 	Time     int64
-	Body     []byte
 	CRS      string
 	native   *nativeObservation
+	page     *memoryPage
 }
 
-func (r Record) size() int { return len(r.Series) + len(r.Body) + r.nativeBytes() + len(r.CRS) + 64 }
-
-// StoreOptions specifies the byte budgets and maximum group commit delay.
-type StoreOptions struct {
-	// WALWriters selects serial (1) or double-buffered (4) WAL commits.
-	// A zero value preserves serial writes for callers using struct literals.
-	WALWriters                        int
-	QueueBytes, HeadBytes, GroupBytes int
-	GroupWait                         time.Duration
-	FlushInterval                     time.Duration
-	BackgroundConcurrency             int
-	Durability                        string
-	Registerer                        prometheus.Registerer
-}
-
-// DefaultStoreOptions returns the initial storage budgets.
-func DefaultStoreOptions() StoreOptions {
-	return StoreOptions{WALWriters: walStreamCount, QueueBytes: 64 << 20, HeadBytes: 128 << 20, GroupBytes: 256 << 10, GroupWait: time.Millisecond, Durability: "wal", FlushInterval: 5 * time.Second, BackgroundConcurrency: 2}
+func (r Record) size() int {
+	size := len(r.Series) + r.nativeBytes() + len(r.CRS) + 64
+	if page := r.pointStorage(); page != nil {
+		// Apportion the queue reservation across all rows without losing bytes.
+		size += page.bytes / len(page.x)
+		if int(r.native.pointSlot) < page.bytes%len(page.x) {
+			size++
+		}
+	}
+	return size
 }
 
 type logBackend interface {
 	visitSeries(context.Context, uint64, func(string) error) error
-	latestKey(context.Context, string, int64, uint64, func() error, func(blockKey)) error
-	readQueryRecord(context.Context, uint64, *Query) (Record, int, error)
-	appendGroup(uint64, []Record) error
+	readQueryRecord(context.Context, uint64, *Query, *mappedChunk) (Record, int, error)
 	readRecord(uint64) (Record, error)
-	equalColdRecord(uint64, Record, int) (bool, error)
+	equalColdRecord(uint64, Record, *historyScratch) (bool, error)
 	sealedSeries(context.Context, uint64) ([]string, error)
 	sealedSeriesID(string, uint64) (uint64, error)
 	sealedRange(context.Context, string, int64, int64, uint64) ([]uint64, error)
 	sealedLSN() uint64
-	rotate(uint64) error
-	seal(uint64) error
 	close() error
 }
 
-// A request fragment shares one completion notification across its observations.
-type writeBatch struct {
-	done      chan error
-	remaining int
-	queued    time.Time
-	err       error
-}
-
 type item struct {
+	ordinal         uint64
 	history         *historyWork
+	summary         *seriesSummary
 	record          Record
 	batch           *writeBatch
+	block           *queueBlock
+	queuedBytes     int
 	err             error
 	geometry        *geometryMetrics
-	scanBody        []byte
-	fresh           bool
+	blocked         *time.Time
+	stage           stage
+	planned         bool
+	fresh, measured bool
 	compared, equal bool
+	yielded         bool
+}
+
+// Published series identities live until close. The coordinator updates the
+// visibility fields and head links under indexMu. Part builders read only
+// name, id and order, which are immutable after this index becomes visible.
+type seriesIndex struct {
+	order     uint64
+	name      string
+	id        uint64
+	latestLSN uint64
+	maxTime   int64
+	head      *headRow
 }
 
 type seriesSummary struct {
+	seriesIndex
 	parsedLabels parsedSeriesLabels
-	name         string
-	latestLSN    uint64
-	lastRead     uint64
-	head         *headChunk
-	id           uint64
-	maxTime      int64
+	pendingRows  int
+	pendingMax   int64
 }
 
 // Store serializes durable commits and publishes their sequence numbers to readers.
 type Store struct {
-	pipeline    *walPipeline
-	walReserved int // Worst-case Head growth for dispatched WAL groups.
-	history     historyQueue
-	opts        StoreOptions
-	log         logBackend
-	metrics     *storeMetrics
+	flush                 flushCoordinator
+	pipeline              *walPipeline
+	budget                *ledger
+	labels                *labelCache
+	definitions           map[string]*definition
+	firstWait, lastWait   *writeBatch
+	queueFirst, queueLast *writeBatch
+	nextDrain             atomic.Pointer[drainRequest]
+	drain                 *drainRequest
+	history               historyQueue
+	opts                  StoreOptions
+	log                   logBackend
+	metrics               *storeMetrics
 
-	mu           sync.Mutex
-	queues       [2][]*item
-	waitingBytes int    // Prepared HTTP input retained before queue admission.
-	used         [2]int // Queued and in flight, including the group being synced.
-	smallBytes   int
-	wake         chan struct{}
-	done         chan struct{}
-	closing      bool
-	failure      error
+	mu                     sync.Mutex
+	queues                 [2][]*item
+	carry                  []*item // Unselected suffix owned by the commit loop, still charged to its original batches.
+	requestSeq, enqueueSeq uint64
+	wake                   chan struct{}
+	done                   chan struct{}
+	closing                bool
+	failure                error
 
-	indexMu      sync.RWMutex
-	last, sealed uint64 // Visible LSN and contiguous disk coverage, respectively.
-	summaries    map[string]*seriesSummary
-	resident     map[uint64]Record
-	pinned       map[uint64]*rowPin // Protected by indexMu.
-	retiredBytes atomic.Int64
-	hot          map[uint64]int
-	hotBytes     int
-
-	// The single commit loop owns admission, the LRU, and the background work queue.
+	indexMu                sync.RWMutex
+	lateBuffers            map[int64]*writeBuffer
+	activeRows, frozenRows int
+	last, sealed           uint64 // Visible LSN and contiguous disk coverage, respectively.
+	summaries              map[string]*seriesSummary
+	orderPivot             string
+	postings               equalityPostings
+	// The commit loop owns LSN assignment, publication and background scheduling.
 	storage                                          *chunkDisk
-	active, ready                                    chunkList
+	active, ready                                    pageList
 	readyRows, readyBytes                            int
+	partBlocked, workBlocked, frozenBlocked          time.Time
+	globalBlocked                                    time.Time
 	readySince, lastWrite                            time.Time
-	oldest, youngest                                 *headChunk
-	oldestUnflushed, newestUnflushed                 *headChunk
-	activeBytes, frozenBytes, workBytes, highWater   int
+	currentBuffer                                    writeBuffer
+	locations                                        map[uint64]*headPage
+	oldestUnflushed, newestUnflushed                 *headPage
+	planGeneration                                   uint64
+	pendingParts                                     int
+	flow                                             partFlow
 	window                                           int64
 	haveWindow, compact, pressure, maintenanceFailed bool
 	directPending                                    int
 	maintenance                                      chan maintenanceResult
 	jobs                                             []*maintenanceJob
 	parts                                            []*memoryPartState // Protected by indexMu.
-	pageOwners                                       map[*memoryPage]int
-	pageOwnerSlots                                   int // High-water map entries, retained until the map is emptied.
-	partBytes                                        atomic.Int64
-	partRetiredBytes                                 int
 	reclaiming, draining                             bool
 	// Serialize closing files with reads through existing views.
 	filesMu   sync.RWMutex
@@ -171,51 +171,33 @@ type Store struct {
 
 // Open takes the directory lock and recovers all published blocks and complete WAL records.
 func Open(dir string, opts StoreOptions) (*Store, error) {
-	if opts.GroupBytes < 1 || opts.QueueBytes < opts.GroupBytes || opts.HeadBytes < opts.GroupBytes || opts.GroupWait < 0 {
-		return nil, errors.New("geo group bytes must be positive and fit queue and Head budgets, and group wait must be nonnegative")
+	opts, err := opts.resolve(detectLimits())
+	if err != nil {
+		return nil, err
 	}
-	if opts.Durability == "" {
-		opts.Durability = "wal"
-	}
-	if opts.Durability != "memory" && opts.Durability != "wal" {
-		return nil, fmt.Errorf("unknown Geo durability %q", opts.Durability)
-	}
-	if opts.WALWriters == 0 {
-		opts.WALWriters = 1
-	}
-	if opts.WALWriters != 1 && opts.WALWriters != walStreamCount {
-		return nil, fmt.Errorf("Geo WAL writers must be 1 or %d", walStreamCount)
-	}
-	if opts.FlushInterval < 0 {
-		return nil, errors.New("negative Geo flush interval")
-	}
-	if opts.FlushInterval == 0 {
-		opts.FlushInterval = 5 * time.Second
-	}
-	if opts.BackgroundConcurrency == 0 {
-		opts.BackgroundConcurrency = 2
-	}
-	if opts.BackgroundConcurrency < 1 || opts.BackgroundConcurrency > 16 {
-		return nil, errors.New("Geo background concurrency must be between 1 and 16")
-	}
+	settings := flushSettings(opts)
 	s := &Store{
-		resident: make(map[uint64]Record),
-		opts:     opts, summaries: make(map[string]*seriesSummary), workBytes: opts.BackgroundConcurrency * chunkWorkBytes(opts.HeadBytes),
-		maintenance: make(chan maintenanceResult, opts.BackgroundConcurrency), pageOwners: make(map[*memoryPage]int),
-		wake: make(chan struct{}, 1), done: make(chan struct{}),
+		flush:  flushCoordinator{settings: settings},
+		budget: newLedger(opts), definitions: make(map[string]*definition),
+		lateBuffers: make(map[int64]*writeBuffer), locations: make(map[uint64]*headPage),
+		opts: opts, summaries: make(map[string]*seriesSummary),
+		maintenance: make(chan maintenanceResult, opts.BackgroundConcurrency),
+		wake:        make(chan struct{}, 1), done: make(chan struct{}),
 	}
-	s.history.scratchBytes = min(64<<10, opts.HeadBytes/64)
-	s.workBytes += historyWorkers * s.history.scratchBytes
-	if s.workBytes+directBytes > opts.HeadBytes {
-		return nil, errors.New("Geo background work reservations leave no room in the Head budget")
-	}
+	s.budget.wake = s.wake
+	// A quarter of J at most for optional caches, including 1/16
+	// for selective postings. Both yield to new series definitions.
+	s.labels = &labelCache{store: s, limit: 3 * (opts.MetadataBytes / 16), budget: s.budget}
 	if opts.Registerer != nil {
 		s.metrics = newStoreMetrics()
 	}
 	start := time.Now()
-	d, err := openGeoDisk(dir, opts.HeadBytes, opts.Durability, true, func(n uint64, r Record) error {
+	d, err := openGeoDisk(dir, opts, s.budget, func(n uint64, r Record) error {
 		if prev := s.summaries[r.Series]; prev != nil && prev.id != r.SeriesID {
 			return fmt.Errorf("inconsistent Geo series ID at LSN %d: got %d, want %d", n, r.SeriesID, prev.id)
+		}
+		if s.summaries[r.Series] == nil && !s.budget.take(metadataStage, definitionBytes(r.Series)) {
+			return ErrSeriesLimit
 		}
 		s.updateSummary(n, r)
 		s.last = max(s.last, n)
@@ -238,18 +220,15 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 		return 0
 	}
 	d.metrics = s.metrics
-	if s.metrics != nil {
-		for _, seg := range d.segments {
-			s.metrics.walBytes.Add(float64(seg.bytes))
-		}
-	}
+	d.mappings.metrics = s.metrics
 	s.compact = s.haveWindow && d.pendingWindows(s.window) > 0
 	s.sealed = d.sealedLSN()
 	if s.metrics != nil {
 		if d.startupCheckpoint > 0 {
 			s.metrics.checkpoint.Observe(d.startupCheckpoint.Seconds())
 		}
-		s.metrics.work.Set(float64(s.workBytes))
+		s.metrics.observeLedger(s.budget)
+		s.metrics.setFlushSettings(settings)
 		s.reportHead()
 		s.metrics.windowsPending.Set(float64(d.pendingWindows(s.window)))
 		s.metrics.recovery.Set(time.Since(start).Seconds())
@@ -257,8 +236,8 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 			return nil, errors.Join(err, d.close())
 		}
 	}
-	if opts.Durability == "wal" && opts.WALWriters == walStreamCount {
-		s.pipeline = newWALPipeline(d.disk)
+	if opts.Durability == "wal" {
+		s.pipeline = newWALPipeline(d.disk, opts)
 	}
 	go s.run()
 	return s, nil
@@ -267,19 +246,34 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 func (s *Store) updateSummary(n uint64, r Record) *seriesSummary {
 	ss := s.summaries[r.Series]
 	if ss == nil {
-		ss = &seriesSummary{id: r.SeriesID, maxTime: r.Time, latestLSN: n, name: r.Series}
+		if len(s.summaries) == 0 {
+			s.orderPivot = r.Series
+		}
+		ss = &seriesSummary{seriesIndex: seriesIndex{order: seriesOrder(s.orderPivot, r.Series), id: r.SeriesID, maxTime: r.Time, latestLSN: n, name: r.Series}}
 		s.summaries[r.Series] = ss
 		if s.metrics != nil {
 			// Label storage, summary, and both directions of the series dictionary.
-			s.metrics.summaryBytes.Add(float64(len(r.Series) + 96))
+			s.metrics.summaryBytes.Add(float64(definitionBytes(r.Series)))
 		}
-	} else if r.Time > ss.maxTime {
-		if ss.lastRead == ss.latestLSN {
-			s.dropHot(ss.latestLSN)
-		}
-		ss.maxTime, ss.latestLSN = r.Time, n
+	} else {
+		ss.observe(r.Time, n)
 	}
 	return ss
+}
+
+func (ss *seriesIndex) observe(at int64, n uint64) {
+	if at > ss.maxTime {
+		ss.maxTime, ss.latestLSN = at, n
+	}
+}
+
+// Published identities live for the whole store lifetime. Only cache a
+// positive lookup. A queued definition may become visible between attempts.
+func (s *Store) itemSummary(i *item) *seriesSummary {
+	if i.summary == nil {
+		i.summary = s.summaries[i.record.Series]
+	}
+	return i.summary
 }
 
 func recordPayloadSize(r Record) int {
@@ -294,156 +288,18 @@ func (s *Store) signal() {
 	}
 }
 
-// Write accepts caller-owned records. A successful write is visible; wal mode
-// additionally guarantees recovery after an unclean shutdown.
-func (s *Store) Write(ctx context.Context, records []Record) error {
-	return s.write(ctx, records, nil)
-}
+func (s *Store) inputBytes() int { return s.opts.InputFragmentBytes }
 
-// writePrepared transfers an immutable receiver batch and releases the decode
-// slot when the entire remaining batch is covered by storage reservations.
-func (s *Store) writePrepared(ctx context.Context, records []Record, transferred func()) error {
-	return s.write(ctx, records, transferred)
-}
-
-func (s *Store) write(ctx context.Context, records []Record, transferred func()) error {
-	total := 0
-	for _, r := range records {
-		size := r.size()
-		if size > s.opts.QueueBytes || size > s.opts.HeadBytes {
-			return ErrTooLarge
-		}
-		total += size
+// Page ownership is accounted separately. A large string belongs to one
+// point and must not change the scheduling class of any of its neighbors.
+func (s *Store) class(r Record, size int) int {
+	if !r.native.scan {
+		size = 64 + len(r.Series) + len(r.CRS) + r.wireBodySize()
 	}
-	owned := transferred != nil
-	reserved := 0
-	if owned && total <= s.opts.QueueBytes {
-		s.mu.Lock()
-		if total <= s.opts.QueueBytes-s.used[0]-s.used[1]-s.waitingBytes {
-			s.waitingBytes += total
-			reserved = total
-		}
-		s.mu.Unlock()
-		if reserved != 0 {
-			transferred()
-			transferred = nil
-			defer func() {
-				s.mu.Lock()
-				s.waitingBytes -= reserved
-				s.mu.Unlock()
-			}()
-		}
-	}
-	var conflict error
-	for len(records) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		batch, n, err := s.enqueueBatch(records, owned, &reserved)
-		if err != nil {
-			return err
-		}
-		if n == len(records) && transferred != nil {
-			transferred()
-			transferred = nil
-		}
-		select {
-		case err := <-batch.done:
-			if errors.Is(err, ErrConflict) {
-				conflict = err
-			} else if err != nil {
-				return err
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		records = records[n:]
-	}
-	return conflict
-}
-
-func (s *Store) class(size int) int {
-	if size > max(1, s.opts.GroupBytes/4) {
+	if size > max(1, s.inputBytes()/4) {
 		return 1
 	}
 	return 0
-}
-
-// Reserve resident input bytes separately from the space the observations are
-// likely to occupy in the WAL. A new (or as-yet unpublished) ID is estimated
-// as a definition. The writer later accounts for the exact, deduplicated size.
-func (s *Store) enqueue(records []Record) (*writeBatch, int, error) {
-	reserved := 0
-	return s.enqueueBatch(records, false, &reserved)
-}
-
-func (s *Store) enqueueBatch(records []Record, owned bool, reserved *int) (*writeBatch, int, error) {
-	var sizes [2]int
-	n, walBytes := 0, 0
-	s.indexMu.RLock()
-	for _, r := range records {
-		sz := r.size()
-		frame := walRecordSize(r, s.summaries[r.Series] == nil)
-		if n > 0 && (frame > s.opts.GroupBytes-walBytes || sz > s.opts.QueueBytes-sizes[0]-sizes[1]) {
-			break
-		}
-		walBytes += frame
-		sizes[s.class(sz)] += sz
-		n++
-	}
-	s.indexMu.RUnlock()
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closing {
-		return nil, 0, errClosed
-	}
-	if s.failure != nil {
-		return nil, 0, s.failure
-	}
-	all := s.used[0] + s.used[1] + s.waitingBytes - *reserved
-	if sizes[0]+sizes[1] > s.opts.QueueBytes-all {
-		return nil, 0, ErrBusy
-	}
-	// Reserve a share for each class under sustained load. An idle class
-	// may borrow spare capacity, including for a single large observation.
-	for c, size := range sizes {
-		if size > 0 && s.used[c] > 0 && size > s.opts.QueueBytes-s.opts.QueueBytes/4-s.used[c] {
-			return nil, 0, ErrBusy
-		}
-	}
-	batch := &writeBatch{done: make(chan error, 1), remaining: n, queued: time.Now()}
-	items := make([]item, n)
-	for j, r := range records[:n] {
-		if !owned {
-			r.Body = bytes.Clone(r.Body)
-		}
-		i := &items[j]
-		i.record, i.batch = r, batch
-		if s.metrics != nil {
-			if r.native != nil {
-				_, scan := r.nativeMemberCount()
-				i.geometry = &s.metrics.point
-				if scan {
-					i.geometry = &s.metrics.scan
-				}
-			} else {
-				i.geometry, i.scanBody = s.metrics.inputGeometry(r.Body)
-			}
-			i.geometry.queueBytes.Add(float64(r.size()))
-		}
-		c := s.class(r.size())
-		s.queues[c] = append(s.queues[c], i)
-	}
-	for c, size := range sizes {
-		s.used[c] += size
-		if *reserved > 0 {
-			s.waitingBytes -= size
-			*reserved -= size
-		}
-	}
-	s.signal()
-	return batch, n, nil
 }
 
 type observationID struct {
@@ -452,80 +308,157 @@ type observationID struct {
 }
 
 type commitGroup struct {
-	items  []*item
-	fresh  []Record
-	staged map[observationID]int
-	newIDs map[string]uint64
-	bytes  int
-	oldest time.Time
+	rowLimit int
+	cache    int
+	plan     walPlan
+	ready    [3]int
+	items    []*item
+	fresh    []Record
+	slots    []uint32
+	staged   map[observationID]int
+	newIDs   map[string]uint64
+	bytes    int
+	oldest   time.Time
 }
 
-func newCommitGroup() commitGroup {
-	return commitGroup{staged: make(map[observationID]int), newIDs: make(map[string]uint64)}
+func newCommitGroup(cache int) commitGroup {
+	g := commitGroup{cache: cache, rowLimit: cache / 2, staged: make(map[observationID]int), newIDs: make(map[string]uint64)}
+	// Reserve at most 1/8 of the already charged coordinator cache for
+	// pointer-free indexes. Very small budgets use the ordinary map.
+	if slots := cache / 8 / 4; slots >= 16 {
+		g.slots = make([]uint32, 1<<(bits.Len(uint(slots))-1))
+	}
+	return g
+}
+
+// Find an exact key already staged in this group, or its insertion slot.
+// Hash collisions never decide equality. Limit probing even on adversarial
+// timestamps and send any overflow to the regular keyed map. Slots are
+// append-only until reset, so a vacant probe cannot hide an overflow key.
+func (g *commitGroup) stagedIndex(k observationID) (index, slot int, found bool) {
+	if len(g.slots) > 0 {
+		hash := k.series ^ bits.RotateLeft64(uint64(k.time)*0x9e3779b97f4a7c15, 32)
+		mask := len(g.slots) - 1
+		for probe := range 8 {
+			i := (int(hash) + probe) & mask
+			n := g.slots[i]
+			if n == 0 {
+				if uint64(len(g.fresh)) < 1<<32-1 {
+					return 0, i, false
+				}
+				break
+			}
+			r := &g.fresh[n-1]
+			if r.SeriesID == k.series && r.Time == k.time {
+				return int(n - 1), i, true
+			}
+		}
+	}
+	index, found = g.staged[k]
+	return index, -1, found
+}
+
+func (g *commitGroup) stageRecord(k observationID, slot int, r Record) {
+	if slot < 0 {
+		g.staged[k] = len(g.fresh)
+	} else {
+		g.slots[slot] = uint32(len(g.fresh) + 1)
+	}
+	g.fresh = append(g.fresh, r)
 }
 
 func (g *commitGroup) reset() {
-	clear(g.items)
-	g.items = g.items[:0]
-	clear(g.fresh)
-	g.fresh = g.fresh[:0]
-	clear(g.staged)
-	clear(g.newIDs)
+	// Never pin the capacity of an exceptional batch after returning Q.
+	// Allow for map buckets and slack as well as the row arrays.
+	if cap(g.items)*walItemBytes > g.cache/8 {
+		g.items = nil
+	} else {
+		clear(g.items)
+		g.items = g.items[:0]
+	}
+	if cap(g.fresh)*recordBytes > g.rowLimit {
+		g.fresh = nil
+	} else {
+		clear(g.fresh)
+		g.fresh = g.fresh[:0]
+	}
+	clear(g.slots)
+	if len(g.staged)*96 > g.cache/4-4*len(g.slots) {
+		g.staged = make(map[observationID]int)
+	} else {
+		clear(g.staged)
+	}
+	if len(g.newIDs)*96 > g.cache/8 {
+		g.newIDs = make(map[string]uint64)
+	} else {
+		clear(g.newIDs)
+	}
 	g.bytes, g.oldest = 0, time.Time{}
+	g.plan = walPlan{}
+	g.ready = [3]int{}
 }
 
-// Take a prefix whose estimated frames fit the remaining space. Duplicates
-// found by stage use no space, so the writer can take another prefix before
-// syncing. Slow historical reads and disk writes always happen outside mu.
-func (s *Store) takeAvailable(g *commitGroup) (full, closing bool) {
+// Take a bounded prefix of one snapshot. An estimate limits speculative
+// staging work. Only the exact encoded size determines a WAL slot boundary.
+func (s *Store) takeAvailable(g *commitGroup) (more, closing bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	total := g.bytes
-	for len(s.queues[0])+len(s.queues[1])+len(s.history.ready) > 0 {
-		c := 0
-		var i *item
-		fromHistory := len(s.history.ready) > 0
-		if fromHistory {
-			i = s.history.ready[0]
-			c = s.class(i.record.size())
-		} else {
-			if len(s.queues[0]) == 0 {
-				c = 1
-			} else if len(s.queues[1]) > 0 {
-				firstLarge := s.queues[1][0].batch.queued
-				if s.smallBytes >= s.opts.GroupBytes || (firstLarge.Before(s.queues[0][0].batch.queued) && time.Since(firstLarge) >= s.opts.GroupWait) {
-					c = 1
-				}
-			}
-			i = s.queues[c][0]
+	wal := s.pipeline != nil
+	if !wal || g.ready == [3]int{} {
+		if wal && len(g.fresh) > 0 && (s.closing || time.Until(g.oldest.Add(s.opts.GroupWait)) <= 0) {
+			return false, s.closing
 		}
-		frame := walRecordSize(i.record, s.summaries[i.record.Series] == nil && g.newIDs[i.record.Series] == 0)
-		if total > 0 && frame > s.opts.GroupBytes-total {
+		g.ready = [3]int{len(s.queues[0]), len(s.queues[1]), len(s.history.ready)}
+	}
+	target, total := s.opts.InputFragmentBytes, g.bytes
+	if wal {
+		target, total = max(s.opts.WALBufferBytes-g.plan.bytes, s.opts.WALBufferBytes/16), 0
+	}
+	for len(s.carry) > 0 || g.ready != [3]int{} {
+		var i *item
+		source := 0
+		switch {
+		case len(s.carry) > 0:
+			source, i = -1, s.carry[0]
+		case g.ready[2] != 0:
+			source, i = 2, s.history.ready[0]
+		default:
+			// Merge the two bounded classes in admission order. Choosing a
+			// later small observation ahead of an earlier scan can reverse
+			// the winning value at one timestamp. Producers yield between
+			// fragments, so even a hot sequence cannot monopolize admission.
+			if g.ready[0] == 0 || g.ready[1] > 0 && s.queues[1][0].ordinal < s.queues[0][0].ordinal {
+				source = 1
+			}
+			i = s.queues[source][0]
+		}
+		ss := s.itemSummary(i)
+		frame := estimatedFrameBytes(i.record, ss == nil && g.newIDs[i.record.Series] == 0)
+		if total > 0 && frame > target-total {
 			return true, s.closing
 		}
-		if fromHistory {
-			s.history.ready[0] = nil
-			s.history.ready = s.history.ready[1:]
-			if len(s.history.ready) == 0 {
-				s.history.ready = nil
-			}
+		if source == -1 {
+			s.carry[0] = nil
+			s.carry = s.carry[1:]
 		} else {
-			q := s.queues[c]
-			q[0] = nil
-			s.queues[c] = q[1:]
-			if len(s.queues[c]) == 0 {
-				s.queues[c] = nil
+			g.ready[source]--
+			q := &s.history.ready
+			if source < 2 {
+				q = &s.queues[source]
 			}
+			(*q)[0] = nil
+			*q = (*q)[1:]
+			if len(*q) == 0 {
+				*q = nil
+			}
+		}
+		if wal && s.pipeline.deferDependency(ss, i) {
+			continue
 		}
 		g.items = append(g.items, i)
 		total += frame
 		if g.oldest.IsZero() || i.batch.queued.Before(g.oldest) {
 			g.oldest = i.batch.queued
-		}
-		if c == 1 {
-			s.smallBytes = 0
-		} else {
-			s.smallBytes = min(s.opts.GroupBytes, s.smallBytes+frame)
 		}
 	}
 	return false, s.closing
@@ -536,9 +469,12 @@ func (s *Store) run() {
 	if s.pipeline != nil {
 		defer s.pipeline.close(s)
 	}
-	tick := time.NewTicker(min(s.opts.FlushInterval, 10*time.Millisecond))
+	tick := time.NewTicker(min(s.opts.ActiveMaxAge, s.opts.FlushInterval, 10*time.Millisecond))
 	defer tick.Stop()
-	group := newCommitGroup()
+	group := newCommitGroup(s.opts.groupCache())
+	if s.pipeline != nil {
+		group.rowLimit -= s.pipeline.rows.limit
+	}
 	for {
 		select {
 		case res := <-s.history.results:
@@ -546,12 +482,16 @@ func (s *Store) run() {
 		case result := <-s.maintenance:
 			s.finishWork(result)
 		case now := <-tick.C:
-			s.freezeThrough(now.Add(-s.opts.FlushInterval))
+			s.onTick(now)
 		default:
+		}
+		if len(s.history.keys) > 0 && s.history.cancellations.Swap(false) {
+			s.history.retireCanceled()
 		}
 		if len(s.history.pending) > 0 {
 			s.startHistory()
 		}
+		s.checkDrain()
 		s.startWork()
 		if s.pipeline != nil {
 			s.pipeline.retireReady(s)
@@ -559,12 +499,12 @@ func (s *Store) run() {
 		start := len(group.items)
 		full, closing := s.takeAvailable(&group)
 		if len(group.items) == 0 {
-			if closing && s.pipeline.firstDone() != nil {
+			if closing && s.pipeline != nil && s.pipeline.count > 0 {
 				s.pipeline.drain(s)
 				continue
 			}
 			if closing && len(s.history.keys) == 0 {
-				if !s.maintenanceFailed && (s.active.length != 0 || s.ready.length != 0 || len(s.parts) != 0) {
+				if !s.maintenanceFailed && (s.active.length != 0 || s.ready.length != 0 || len(s.parts) != 0 || len(s.flush.queue) != 0) {
 					s.draining = true
 					s.freezeThrough(time.Time{})
 					s.startWork()
@@ -573,6 +513,10 @@ func (s *Store) run() {
 					s.finishWork(<-s.maintenance)
 					continue
 				}
+				if !s.maintenanceFailed && s.unpublishedThrough(s.last) {
+					s.fail(errors.New("closing Geo store stalled with unpublished rows"))
+				}
+				s.checkDrain()
 				return
 			}
 			select {
@@ -581,20 +525,24 @@ func (s *Store) run() {
 			case res := <-s.history.results:
 				s.receiveHistory(res)
 			case now := <-tick.C:
-				s.freezeThrough(now.Add(-s.opts.FlushInterval))
+				s.onTick(now)
 			case result := <-s.maintenance:
 				s.finishWork(result)
 			}
 			continue
 		}
-		if s.pipeline != nil {
-			s.pipeline.beforeStage(s, group.items[start:])
-		}
+
 		s.mu.Lock()
 		err := s.failure
 		s.mu.Unlock()
 		if err == nil {
+			candidates := len(group.items)
 			s.stage(&group, start)
+			if s.pipeline != nil && len(group.items) < candidates {
+				// A cold lookup owns these missing candidates. Dispatch the
+				// available prefix before scheduling the lookup.
+				group.plan.trigger = "dependency"
+			}
 		}
 		if err != nil {
 			s.fail(err)
@@ -606,25 +554,18 @@ func (s *Store) run() {
 			group.reset()
 			continue
 		}
-		// takeAvailable uses conservative sizes; let the next pass fill
-		// any space recovered from duplicate keys and new series definitions.
-		if full && len(group.items) > start && group.bytes < s.opts.GroupBytes {
-			continue
-		}
-		if delay := time.Until(group.oldest.Add(s.opts.GroupWait)); s.opts.Durability == "wal" && !closing && !full && group.bytes > 0 && group.bytes < s.opts.GroupBytes && delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-timer.C:
-			case <-s.pipeline.firstDone():
-			case <-s.wake:
-			case result := <-s.maintenance:
-				s.finishWork(result)
-			}
-			timer.Stop()
-			continue
-		}
 		if s.pipeline != nil {
-			s.pipeline.submit(s, &group)
+			ready, err := s.sealWAL(&group, full, closing)
+			if err != nil {
+				s.fail(err)
+				s.complete(group.items, err)
+				group.reset()
+			} else if ready {
+				s.pipeline.submit(s, &group)
+			}
+			continue
+		}
+		if full && len(group.items) > start && group.bytes < s.opts.InputFragmentBytes {
 			continue
 		}
 		s.publishGroup(&group)
@@ -637,48 +578,29 @@ func (s *Store) fail(err error) {
 	defer s.mu.Unlock()
 	if s.failure == nil {
 		s.failure = err
-	}
-}
-
-// Called by the sole writer. Full request success depends on every selected
-// observation; a storage failure takes precedence over a same-key conflict.
-func (s *Store) complete(items []*item, failure error) {
-	if failure == nil {
-		s.observeConfirmed(items)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, i := range items {
-		s.history.release(i)
-		size := i.record.size()
-		c := s.class(size)
-		s.used[c] -= size
-		if i.geometry != nil {
-			i.geometry.queueBytes.Sub(float64(size))
-		}
-		b := i.batch
-		if failure != nil {
-			b.err = failure
-		} else if b.err == nil {
-			b.err = i.err
-		}
-		b.remaining--
-		if b.remaining == 0 {
-			b.done <- b.err
-		}
-		*i = item{}
+		s.wakeAdmission()
 	}
 }
 
 func (s *Store) stage(g *commitGroup, start int) {
 	now := time.Now()
 	selected := g.items[:start]
+	if g.fresh == nil && s.pipeline != nil {
+		g.fresh = s.pipeline.rows.take()
+	}
+	g.fresh = slices.Grow(g.fresh, len(g.items)-start)
 	for _, i := range g.items[start:] {
-		if i.geometry != nil && i.history == nil {
+		if i.geometry != nil && !i.measured {
+			i.measured = true
 			i.geometry.wait.Observe(now.Sub(i.batch.queued).Seconds())
 		}
+		if i.history != nil && i.batch.canceled.Load() {
+			i.err = context.Canceled
+			selected = append(selected, i)
+			continue
+		}
 		r := i.record
-		summary := s.summaries[r.Series]
+		summary := s.itemSummary(i)
 		if summary != nil {
 			r.SeriesID = summary.id
 		} else {
@@ -690,7 +612,7 @@ func (s *Store) stage(g *commitGroup, start int) {
 		}
 		k := observationID{r.SeriesID, r.Time}
 		var prior Record
-		staged, found := g.staged[k]
+		staged, slot, found := g.stagedIndex(k)
 		if found {
 			prior = g.fresh[staged]
 		} else if summary != nil && r.Time <= summary.maxTime {
@@ -698,11 +620,20 @@ func (s *Store) stage(g *commitGroup, start int) {
 			// disk publication. A pending flush remains visible in the Head.
 			w := s.history.keys[k]
 			if w != nil {
-				if i.compared {
+				switch {
+				case i.compared:
 					found = true
-				} else if !w.known || w.lsn != 0 {
+				case !w.known:
 					s.history.wait(k, i, s.last, w.lsn)
 					continue
+				case w.lsn != 0:
+					// An earlier group may have filled the missing key while
+					// this waiter was queued. Its LSN can still be in memory.
+					prior, found = s.residentRecord(w.lsn)
+					if !found {
+						s.history.wait(k, i, s.last, w.lsn)
+						continue
+					}
 				}
 			} else {
 				var lsn uint64
@@ -725,201 +656,56 @@ func (s *Store) stage(g *commitGroup, start int) {
 			continue
 		}
 		i.fresh = true
-		g.staged[k] = len(g.fresh)
-		g.bytes += walRecordSize(r, r.SeriesID == s.assignedLSN()+uint64(len(g.fresh))+1)
-		g.fresh = append(g.fresh, r)
+		if s.pipeline == nil {
+			g.bytes += estimatedFrameBytes(r, r.SeriesID == s.assignedLSN()+uint64(len(g.fresh))+1)
+		}
+		g.stageRecord(k, slot, r)
 	}
 	clear(g.items[len(selected):])
 	g.items = selected
 }
 
-func (s *Store) publishGroup(g *commitGroup) {
-	items, fresh := g.items, g.fresh
-	// Tiny budgets may only fit the streamed locator, not a Head header.
-	direct := headGrowth(0) > s.opts.HeadBytes-s.workBytes
-	var deadline time.Time
-	for len(fresh) > 0 {
-		singleDirect := direct || headGrowth(0)+residentCharge(fresh[0]) > s.opts.HeadBytes-s.workBytes
-		fit := s.admissibleRows(fresh, singleDirect)
-		if fit < len(fresh) {
-			s.pressure = true
-		}
-		if fit == 0 {
-			if deadline.IsZero() {
-				deadline = time.Now().Add(time.Second)
-			}
-			var err error
-			fit, err = s.waitForHead(fresh, singleDirect, deadline)
-			if err != nil {
-				s.complete(items, err)
-				return
-			}
-		}
-		if err := s.publish(fresh[:fit], singleDirect); err != nil {
-			s.fail(err)
-			s.complete(items, err)
-			return
-		}
-		fresh = fresh[fit:]
-		if len(fresh) == 0 {
-			break
-		}
-		// Only release writes covered by the successfully published prefix.
-		cut := 0
-		for cut < len(items) {
-			if items[cut].fresh {
-				if fit == 0 {
-					break
-				}
-				fit--
-			}
-			cut++
-		}
-		s.complete(items[:cut], nil)
-		items = items[cut:]
-	}
-	s.complete(items, nil)
-}
-
-const directBytes = 40 // One disk chunk and its LSN slot, against the queue-owned row.
-
-func (s *Store) admissibleRows(rows []Record, direct bool) int {
-	if !direct {
-		return s.fittingRows(rows)
-	}
-	if s.opts.HeadBytes-s.usedHeadBytes() >= directBytes {
-		return 1
-	}
-	return 0
-}
-
-// Already admitted input owns its queue bytes. Let a pending checkpoint
-// release Head space before making the client retry the entire HTTP request.
-func (s *Store) waitForHead(rows []Record, direct bool, deadline time.Time) (int, error) {
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
-	for {
-		if s.maintenanceFailed {
-			s.mu.Lock()
-			err := s.failure
-			s.mu.Unlock()
-			return 0, err
-		}
-		s.pressure = true
-		s.startWork()
-		select {
-		case result := <-s.maintenance:
-			s.finishWork(result)
-		case <-s.wake:
-		case <-timer.C:
-			return 0, ErrBusy
-		}
-		if !s.maintenanceFailed {
-			if fit := s.admissibleRows(rows, direct); fit > 0 {
-				return fit, nil
-			}
-		}
-	}
-}
-
-func (s *Store) publish(fresh []Record, direct bool) error {
-	first := s.last + 1
-	if s.pipeline != nil {
-		if err := s.pipeline.appendAdmitted(s, fresh); err != nil {
-			return err
-		}
-	} else if s.opts.Durability == "wal" {
-		if err := s.log.appendGroup(first, fresh); err != nil {
-			return err
-		}
-	}
-	if direct {
-		// Oversized queue-owned observations use the same bounded builder
-		// reservation as asynchronous work, including on tiny Head budgets.
-		for len(s.jobs) >= s.opts.BackgroundConcurrency || s.flushRunning() {
-			s.finishWork(<-s.maintenance)
-		}
-		if s.maintenanceFailed {
-			s.mu.Lock()
-			err := s.failure
-			s.mu.Unlock()
-			return err
-		}
-		w := geoWindow(fresh[0].Time)
-		current := w
-		if s.haveWindow {
-			current = max(current, s.window)
-		}
-		// The small direct path holds one diskChunk and one uint64 slot.
-		s.frozenBytes += directBytes
-		s.directPending = 1
-		s.reportHead()
-		err := s.storage.flushResident([]residentRow{{first, fresh[0]}}, current)
-		s.frozenBytes -= directBytes
-		s.directPending = 0
-		s.reportHead()
-		if err != nil {
-			return err
-		}
-		if s.metrics != nil {
-			s.metrics.flushed.Inc()
-		}
-	}
-	s.publishResident(fresh, direct)
-	return nil
-}
-
-func (s *Store) publishResident(fresh []Record, direct bool) {
-	first := s.last + 1
-	s.indexMu.Lock()
-	for n, r := range fresh {
-		lsn := first + uint64(n)
-		ss := s.updateSummary(lsn, r)
-		s.noteHistoricalCommit(r, lsn)
-		w := geoWindow(r.Time)
-		s.advanceWindow(w)
-		if direct {
-			s.sealed = s.storage.sealedLSN()
-			if w < s.window {
-				s.compact = true
-			}
-		} else {
-			r.Series = ss.name
-			s.resident[lsn] = r
-			s.addHead(ss, headKey{r.Time, lsn}, w, recordPayloadSize(r), residentCharge(r))
-		}
-		s.last = lsn
-	}
-	s.indexMu.Unlock()
-	s.lastWrite = time.Now()
-	s.reportHead()
-}
-
 func (s *Store) observeConfirmed(group []*item) {
-	if s.metrics == nil {
+	m := s.metrics
+	if m == nil {
 		return
 	}
 	now := time.Now()
+	var points, scans, members, duplicatePoints, duplicateScans, duplicateMembers int
 	for _, i := range group {
 		if i.err != nil {
 			continue
 		}
 		i.geometry.visibility.Observe(now.Sub(i.batch.queued).Seconds())
-		if i.fresh {
-			i.geometry.newObservations.Inc()
-			if n, scan := i.record.nativeMemberCount(); scan {
-				s.metrics.newMembers.Add(float64(n))
-			} else if len(i.scanBody) > 0 {
-				s.metrics.newMembers.Add(countInputMembers(i.scanBody))
+		switch {
+		case i.record.native.scan:
+			n := i.record.native.memberCount()
+			if i.fresh {
+				scans++
+				members += n
+			} else {
+				duplicateScans++
+				duplicateMembers += n
 			}
-		} else {
-			i.geometry.duplicates.Inc()
-			if n, scan := i.record.nativeMemberCount(); scan {
-				s.metrics.duplicateMembers.Add(float64(n))
-			} else if len(i.scanBody) > 0 {
-				s.metrics.duplicateMembers.Add(countInputMembers(i.scanBody))
-			}
+		case i.fresh:
+			points++
+		default:
+			duplicatePoints++
 		}
+	}
+	if points > 0 {
+		m.point.newObservations.Add(float64(points))
+	}
+	if scans > 0 {
+		m.scan.newObservations.Add(float64(scans))
+		m.newMembers.Add(float64(members))
+	}
+	if duplicatePoints > 0 {
+		m.point.duplicates.Add(float64(duplicatePoints))
+	}
+	if duplicateScans > 0 {
+		m.scan.duplicates.Add(float64(duplicateScans))
+		m.duplicateMembers.Add(float64(duplicateMembers))
 	}
 }
 
@@ -928,12 +714,17 @@ func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closing = true
+		s.wakeAdmission()
 		s.mu.Unlock()
 		s.signal()
 		<-s.done
 		s.filesMu.Lock()
 		defer s.filesMu.Unlock()
 		s.closed = true
+		s.budget.mu.Lock()
+		s.budget.closeRecent()
+		s.budget.dropScratch()
+		s.budget.mu.Unlock()
 		s.closeErr = errors.Join(s.failure, s.log.close())
 		if s.metrics != nil {
 			s.opts.Registerer.Unregister(s.metrics.registry)
@@ -1011,12 +802,12 @@ func (v View) Range(ctx context.Context, series string, mint, maxt int64) ([]Rec
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		r, release, ok := s.pinResident(n)
-		var err error
+		r, release, ok, err := s.borrowResident(n, nil, nil)
+		if err != nil {
+			return nil, err
+		}
 		if ok {
-			r.Body, err = recordBody(r)
-			r.Body = bytes.Clone(r.Body)
-			r.native = nil
+			r = ownedRecord(r, nil)
 			release()
 		} else {
 			r, err = s.log.readRecord(n)

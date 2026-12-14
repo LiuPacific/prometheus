@@ -1621,7 +1621,7 @@ func TestGeoShutdownDuringUpload(t *testing.T) {
 	defer writer.Close()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, body)
 	require.NoError(t, err)
-	req.Header.Set("Content-Type", "application/x-protobuf; proto=geoprometheus.write.v1.Request")
+	req.Header.Set("Content-Type", "application/x-protobuf; proto=geoprometheus.write.v2.Request")
 	req.Header.Set("Content-Encoding", "snappy")
 
 	clientDone := make(chan struct{})

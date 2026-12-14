@@ -1,0 +1,209 @@
+// Copyright The Prometheus Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package geo
+
+import (
+	"slices"
+	"time"
+)
+
+// The short rate window is updated by the coordinator only. Prediction is
+// disabled until both the installation and release samples are meaningful.
+type partFlow struct {
+	second   int64
+	age      int
+	influx   [10]int
+	releases [64]time.Duration
+	count    int
+	lag      time.Duration
+}
+
+func (f *partFlow) install(now time.Time, n int) {
+	sec := now.Unix()
+	if f.second == 0 || sec < f.second || sec-f.second > 10 {
+		clear(f.influx[:])
+		f.second = sec
+		f.age = 0
+	}
+	for f.second < sec {
+		f.second++
+		f.influx[f.second%10] = 0
+		f.age = min(f.age+1, 10)
+	}
+	f.influx[sec%10] += n
+}
+
+func (f *partFlow) release(elapsed time.Duration) {
+	f.releases[f.count%len(f.releases)] = elapsed
+	f.count++
+	if f.count < 8 {
+		return
+	}
+	lags := f.releases
+	n := min(f.count, len(lags))
+	slices.Sort(lags[:n])
+	f.lag = lags[(n*95+99)/100-1]
+}
+
+func (f *partFlow) predict(now time.Time, o StoreOptions, remaining int) bool {
+	f.install(now, 0)
+	if f.age < 10 || f.count < 8 {
+		return false
+	}
+	var bytes float64
+	for _, n := range f.influx {
+		bytes += float64(n)
+	}
+	reserve := min(float64(o.MemoryPartsBytes/2), bytes/10*f.lag.Seconds())
+	return remaining <= o.MemoryPartTargetBytes+int(reserve)
+}
+
+func (s *Store) sealForPressure() {
+	if s.active.first != nil {
+		s.indexMu.Lock()
+		s.seal(s.active.first.buffer, "pressure")
+		s.indexMu.Unlock()
+	}
+}
+
+func (s *Store) startWork() {
+	for range len(s.maintenance) {
+		s.finishWork(<-s.maintenance)
+	}
+	if s.maintenanceFailed {
+		return
+	}
+	s.startPublication()
+	pressure := s.pressure
+	s.pressure = false
+	if pressure {
+		s.sealForPressure()
+	}
+	var blocked installBlock
+	for len(s.jobs) < s.opts.BackgroundConcurrency {
+		now := time.Now()
+		var local [32]*memoryPartState
+		available := local[:0]
+		due := false
+		for _, p := range s.parts {
+			if p.busy {
+				continue
+			}
+			available = append(available, p)
+			due = due || !now.Before(p.part.oldest.Add(s.opts.FlushInterval))
+		}
+		s.budget.mu.Lock()
+		space := s.budget.accounts[partStage]
+		global := s.budget.free()
+		stalled := global < 0 || s.budget.pressureWaiters > 0
+		s.budget.mu.Unlock()
+		if stalled && !pressure {
+			pressure = true
+			s.sealForPressure()
+		}
+		n := len(s.parts) + s.pendingParts
+		reason := s.flushReason(now, n, space, due, pressure || global <= 0)
+		need := reason != ""
+		if len(available) > 0 && need && s.canBuildFlush() && s.dispatchFlush(available, reason) {
+			continue
+		}
+		if c := s.ready.first; c != nil {
+			// Previously sealed pages may have stayed in A while F was full.
+			if c.stage == activeStage {
+				s.freezePage(c)
+			}
+			if s.wantHeadBuild(need, now) {
+				blocked = s.startHeadBuild()
+				if blocked == installOK {
+					continue
+				}
+				if len(available) > 0 && s.canBuildFlush() && s.dispatchFlush(available, "install") {
+					continue
+				}
+				// The only remaining input cannot become a part (for example an
+				// indivisible scan larger than U). Use the regular publication queue.
+				if len(s.parts) == 0 && s.pendingParts == 0 && s.canBuildFlush() && s.dispatchSealed() {
+					continue
+				}
+			}
+			break
+		}
+		if !need && n >= s.opts.MemoryPartsTargetCount && len(s.flush.queue) == 0 && s.startMerge(available) {
+			continue
+		}
+		if s.compact && !need && len(s.jobs) == 0 && len(s.flush.queue) == 0 && s.budget.acquireWork(s.opts.FlushWorkBytes, false) {
+			s.compact = false
+			job := &maintenanceJob{kind: compactDisk, window: s.window, work: s.opts.FlushWorkBytes}
+			s.launch(job, func() maintenanceResult {
+				did, err := s.storage.compactWindow(job.window)
+				return maintenanceResult{job: job, compacted: did, err: err}
+			})
+		}
+		break
+	}
+	s.reportBuildStall(blocked, pressure)
+	s.reportHead()
+}
+
+// Update the high/low water state even when a drain or overdue input
+// has priority. An empty reason means no disk batch is due. Count only the
+// primary trigger once a worker and its workspace have actually been admitted.
+func (s *Store) flushReason(now time.Time, n int, space account, expired, pressure bool) string {
+	predict := s.flow.predict(now, s.opts, space.left())
+	var reason string
+	switch {
+	case n >= s.opts.MemoryPartsMaxCount:
+		reason = "count"
+	case space.used() >= s.opts.MemoryPartsFlushBytes:
+		reason = "capacity"
+	case predict:
+		reason = "prediction"
+	}
+	switch {
+	case reason != "":
+		s.reclaiming = true
+	case space.used() <= s.opts.MemoryPartsFlushBytes*2/3 && n <= s.opts.MemoryPartsTargetCount:
+		s.reclaiming = false
+	case s.reclaiming:
+		reason = "reclaim"
+	}
+	switch {
+	case s.draining:
+		return "close"
+	case s.drain != nil:
+		return "drain"
+	case expired:
+		return "age"
+	case pressure:
+		return "pressure"
+	}
+	return reason
+}
+
+func (s *Store) wantHeadBuild(urgent bool, now time.Time) bool {
+	return urgent || s.readyBytes >= s.opts.MemoryPartTargetBytes || now.Sub(s.readySince) >= 10*time.Millisecond || now.Sub(s.ready.first.born) >= s.opts.FlushInterval
+}
+
+func (s *Store) reportBuildStall(blocked installBlock, pressure bool) {
+	if s.metrics == nil {
+		return
+	}
+	// A predictive or low-water flush leaves room to install new Parts.
+	// Only an actual rejection or exhausted slot can delay a ready build.
+	c := s.ready.first
+	switch {
+	case c == nil:
+		blocked = installOK
+	case len(s.parts)+s.pendingParts >= s.opts.MemoryPartsMaxCount:
+		blocked = installPartLimit
+	case blocked == installOK && len(s.jobs) >= s.opts.BackgroundConcurrency &&
+		s.wantHeadBuild(pressure || s.reclaiming || s.draining || s.drain != nil, time.Now()):
+		blocked = installWorkLimit
+	}
+	m := s.metrics
+	m.observeStall("frozen", &s.frozenBlocked, c != nil && c.stage == activeStage)
+	m.observeStall("memory_parts", &s.partBlocked, blocked == installPartLimit)
+	m.observeStall("background", &s.workBlocked, blocked == installWorkLimit)
+	m.observeStall("global", &s.globalBlocked, blocked == installGlobalLimit)
+}

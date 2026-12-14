@@ -15,7 +15,7 @@ import (
 
 func TestDiskCatalogPagingAndGenerationPin(t *testing.T) {
 	const head = 4096
-	d, err := openChunkDisk(t.TempDir(), head, func(uint64, Record) error { return nil })
+	d, err := openTestDisk(t.TempDir(), "memory", func(uint64, Record) error { return nil })
 	require.NoError(t, err)
 	defer func() { require.NoError(t, d.close()) }()
 	initial := d.catalog
@@ -23,7 +23,7 @@ func TestDiskCatalogPagingAndGenerationPin(t *testing.T) {
 	parts := make([]chunkPart, count)
 	for i := range parts {
 		n := uint64(i + 1)
-		parts[i] = chunkPart{Name: fmt.Sprintf("chunk-%d", n), Kind: "small", Window: int64(i % 11), Min: n, Max: n, Count: 1, MinID: n, MaxID: n}
+		parts[i] = chunkPart{StoreID: d.storeID, Name: fmt.Sprintf("chunk-%d", n), Kind: "small", Window: int64(i % 11), Min: n, Max: n, Count: 1, MinID: n, MaxID: n}
 	}
 	removed := parts[1]
 	require.NoError(t, os.Mkdir(d.partDir(removed), 0o750))
@@ -75,12 +75,50 @@ func TestDiskCatalogPagingAndGenerationPin(t *testing.T) {
 
 func TestDiskCatalogRejectsUnknownRoot(t *testing.T) {
 	dir := t.TempDir()
-	d, err := openChunkDisk(dir, 4096, func(uint64, Record) error { return nil })
+	d, err := openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
 	require.NoError(t, err)
 	require.NoError(t, d.close())
-	root := []byte(`GMF3{"width":7200000,"parts":[{}]}`)
+	root := []byte(`GM28{"width":7200000,"parts":[{}]}`)
 	root = little.AppendUint32(root, crc32.Checksum(root, checksums))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest"), root, 0o600))
-	_, err = openChunkDisk(dir, 4096, func(uint64, Record) error { return nil })
+	_, err = openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
 	require.ErrorContains(t, err, "unknown field")
+}
+
+func TestReadableSeekAcrossInterleavedLSNs(t *testing.T) {
+	d, err := openTestDisk(t.TempDir(), "memory", func(uint64, Record) error { return nil })
+	require.NoError(t, err)
+	defer func() { require.NoError(t, d.close()) }()
+	part := func(minLSN, maxLSN uint64) chunkPart {
+		return chunkPart{StoreID: d.storeID, Name: fmt.Sprintf("chunk-%d", minLSN), Kind: "small", Min: minLSN, Max: maxLSN, Count: 2, MinID: 1, MaxID: 1}
+	}
+	parts := []chunkPart{part(15, 16), part(2, 6), part(1, 11), part(4, 12)}
+	m, err := d.catalog.withParts(parts, nil)
+	require.NoError(t, err)
+	require.NoError(t, d.install(m, nil))
+	catalog := readableCatalog{chunkCatalog: d.catalog, staged: []*readableBatch{{parts: []chunkPart{part(3, 8)}}}}
+	for _, tc := range []struct {
+		lsn     uint64
+		matches []uint64
+	}{
+		{0, nil},
+		{1, []uint64{1}},
+		{3, []uint64{3, 2, 1}},
+		{6, []uint64{3, 4, 2, 1}},
+		{8, []uint64{3, 4, 1}},
+		{9, []uint64{4, 1}},
+		{11, []uint64{4, 1}},
+		{12, []uint64{4}},
+		{13, nil},
+		{15, []uint64{15}},
+		{16, []uint64{15}},
+		{17, nil},
+	} {
+		var got []uint64
+		for p, err := range catalog.coveringLSN(t.Context(), tc.lsn) {
+			require.NoError(t, err)
+			got = append(got, p.Min)
+		}
+		require.Equal(t, tc.matches, got, "LSN %d", tc.lsn)
+	}
 }

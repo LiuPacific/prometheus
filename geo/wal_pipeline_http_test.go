@@ -18,7 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/geo/geotest"
 )
 
 func TestWALPipelineHTTPMixedGeometry(t *testing.T) {
@@ -31,33 +31,33 @@ func TestWALPipelineHTTPMixedGeometry(t *testing.T) {
 		dir = t.TempDir()
 	}
 	opts := DefaultStoreOptions()
-	opts.WALWriters = 4
-	opts.GroupBytes = 4 << 10
+	opts.WALWriters = 2
+	opts.WALBufferBytes = 4 << 10
 	opts.FlushInterval = time.Hour
 	reg := prometheus.NewPedanticRegistry()
 	opts.Registerer = reg
 
 	cfg, _ := receiverFixture()
 	cfg.DecodeConcurrency = 8
-	input := make([]*writepb.Request, cfg.DecodeConcurrency)
+	input := make([]*geotest.Request, cfg.DecodeConcurrency)
 	for id := range input {
 		_, req := receiverFixture()
 		scan := req.Series[0]
 		scan.Labels["region"] = strconv.Itoa(id)
 		// Retain the fixture's duplicate members, zero and empty attributes, and empty scan.
 		typical := scan.Observations[0].GetMultipoint()
-		large := &writepb.MultiPoint{}
+		large := &geotest.MultiPoint{}
 		for j := range 4096 {
-			p := &writepb.Point{X: proto.Float64(float64(id)), Y: proto.Float64(float64(j))}
+			p := &geotest.Point{X: proto.Float64(float64(id)), Y: proto.Float64(float64(j))}
 			large.Points = append(large.Points, p)
 			if len(typical.Points) < 128 {
 				typical.Points = append(typical.Points, p)
 			}
 		}
-		require.Greater(t, proto.Size(large), opts.GroupBytes)
-		scan.Observations = append(scan.Observations, &writepb.Observation{
+		require.Greater(t, len(large.Points)*16, opts.WALBufferBytes)
+		scan.Observations = append(scan.Observations, &geotest.Observation{
 			TimestampMs: proto.Int64(2),
-			Geometry:    &writepb.Observation_Multipoint{Multipoint: large},
+			Geometry:    &geotest.ScanGeometry{Multipoint: large},
 		})
 		point := vehicleSeries(1, float64(id))
 		point.Labels["vehicle"] = strconv.Itoa(id)
@@ -78,9 +78,7 @@ func TestWALPipelineHTTPMixedGeometry(t *testing.T) {
 				for i, want := range series.Observations {
 					require.Equal(t, rows[0].SeriesID, rows[i].SeriesID)
 					require.Equal(t, cfg.Metrics[series.Labels["__name__"]].DefaultCRS, rows[i].CRS)
-					var got writepb.Observation
-					require.NoError(t, proto.Unmarshal(rows[i].Body, &got))
-					require.True(t, proto.Equal(want, &got), "changed observation %s at %d", key, want.GetTimestampMs())
+					checkObservation(t, rows[i], want)
 				}
 			}
 		}
@@ -130,7 +128,7 @@ func TestWALPipelineHTTPMixedGeometry(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
 	require.Equal(t, "4", w.Header().Get(AcknowledgedHeader))
 	for _, series := range input[0].Series {
-		changed := proto.CloneOf(series)
+		changed := geotest.CloneSeries(series)
 		last := changed.Observations[len(changed.Observations)-1]
 		if scan := last.GetMultipoint(); scan != nil {
 			scan.Points[len(scan.Points)-1].X = proto.Float64(-1)
@@ -143,8 +141,9 @@ func TestWALPipelineHTTPMixedGeometry(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	for _, mode := range []string{"memory", "wal"} {
-		opts.Durability = mode
-		reopened, err := Open(dir, opts)
+		o := DefaultStoreOptions()
+		o.Durability = mode
+		reopened, err := Open(dir, o)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, reopened.Close()) })
 		check(reopened.Snapshot())

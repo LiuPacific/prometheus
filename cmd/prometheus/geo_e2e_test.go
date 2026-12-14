@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/prompb"
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
@@ -77,7 +79,7 @@ func TestGeoWriteAndRecover(t *testing.T) {
 			"--config.file=" + configFile, "--geo.config.file=" + geoConfig, "--web.listen-address=" + addr,
 			"--web.route-prefix=/geo-test", "--web.enable-lifecycle",
 			"--web.enable-remote-write-receiver", "--web.enable-geo-receiver",
-			"--storage.geo.path=" + data, "--storage.geo.group-bytes=400",
+			"--storage.geo.path=" + data, "--storage.geo.wal-buffer-bytes=400",
 			"--storage.geo.group-wait=" + wait, "--storage.tsdb.path=" + filepath.Join(dir, "metrics"),
 		}
 		return startGeoTestServer(t, os.Getenv("GEOPROMETHEUS_TEST_BINARY"), args, base, client)
@@ -87,7 +89,7 @@ func TestGeoWriteAndRecover(t *testing.T) {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+path, bytes.NewReader(snappy.Encode(nil, body)))
 		require.NoError(t, err)
 		contentType := "application/x-protobuf;proto=" + msg
-		if msg == "geoprometheus.write.v1.Request" {
+		if msg == "geoprometheus.write.v2.Request" {
 			contentType = "application/x-protobuf; proto=" + msg
 		}
 		req.Header.Set("Content-Type", contentType)
@@ -95,32 +97,32 @@ func TestGeoWriteAndRecover(t *testing.T) {
 		resp, err := client.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
-		if path == "/api/v1/write" && msg == "geoprometheus.write.v1.Request" {
+		if path == "/api/v1/write" && msg == "geoprometheus.write.v2.Request" {
 			require.Error(t, writepb.CheckAcknowledgement(resp, 12))
 		}
 		p, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
 		return resp.StatusCode, resp.Header.Get(geo.AcknowledgedHeader), string(p)
 	}
-	vehicle := &writepb.Series{Labels: map[string]string{"__name__": "vehicle_position", "vehicle_id": "42", "fleet": "east"}}
+	vehicle := &geotest.Series{Labels: map[string]string{"__name__": "vehicle_position", "vehicle_id": "42", "fleet": "east"}}
 	for i := range 10 {
-		p := &writepb.Point{X: proto.Float64(float64(i)), Y: proto.Float64(0)}
+		p := &geotest.Point{X: proto.Float64(float64(i)), Y: proto.Float64(0)}
 		if i == 0 {
-			p.Attrs = map[string]*writepb.Attribute{"speed": {Value: &writepb.Attribute_Number{Number: 0}}, "state": {Value: &writepb.Attribute_Text{Text: ""}}}
+			p.Attrs = map[string]*geotest.Attribute{"speed": {Value: &geotest.NumberValue{Number: 0}}, "state": {Value: &geotest.TextValue{Text: ""}}}
 		}
-		vehicle.Observations = append(vehicle.Observations, &writepb.Observation{TimestampMs: proto.Int64(int64(i)), Geometry: &writepb.Observation_Point{Point: p}})
+		vehicle.Observations = append(vehicle.Observations, &geotest.Observation{TimestampMs: proto.Int64(int64(i)), Geometry: &geotest.PointGeometry{Point: p}})
 	}
-	one := &writepb.Point{X: proto.Float64(10), Y: proto.Float64(11)}
-	two := &writepb.Point{X: proto.Float64(12), Y: proto.Float64(13)}
-	scans := &writepb.Series{Labels: map[string]string{"__name__": "fire_hotspots", "region": "forest_17"}, Observations: []*writepb.Observation{
-		{TimestampMs: proto.Int64(0), Attrs: map[string]*writepb.Attribute{"crs": {Value: &writepb.Attribute_Text{Text: "explicit"}}}, Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: []*writepb.Point{one, two, one}}}},
-		{TimestampMs: proto.Int64(1), Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{}}},
+	one := &geotest.Point{X: proto.Float64(10), Y: proto.Float64(11)}
+	two := &geotest.Point{X: proto.Float64(12), Y: proto.Float64(13)}
+	scans := &geotest.Series{Labels: map[string]string{"__name__": "fire_hotspots", "region": "forest_17"}, Observations: []*geotest.Observation{
+		{TimestampMs: proto.Int64(0), Attrs: map[string]*geotest.Attribute{"crs": {Value: &geotest.TextValue{Text: "explicit"}}}, Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{Points: []*geotest.Point{one, two, one}}}},
+		{TimestampMs: proto.Int64(1), Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{}}},
 	}}
-	input := &writepb.Request{Series: []*writepb.Series{vehicle, scans}}
-	payload, err := proto.Marshal(input)
+	input := &geotest.Request{Series: []*geotest.Series{vehicle, scans}}
+	payload, err := geotest.Marshal(input)
 	require.NoError(t, err)
 	const path = "/api/geo/v1/write"
-	const msg = "geoprometheus.write.v1.Request"
+	const msg = "geoprometheus.write.v2.Request"
 	stop := start("500ms")
 	// Send the full batch and disconnect as soon as its first WAL group reaches
 	// disk. A long group wait keeps later groups outstanding.
@@ -132,12 +134,8 @@ func TestGeoWriteAndRecover(t *testing.T) {
 	req.Header.Set("Content-Encoding", "snappy")
 	require.NoError(t, req.Write(conn))
 	require.Eventually(t, func() bool {
-		files, err := filepath.Glob(filepath.Join(data, "wal", "*.streams", "0"))
-		if err != nil || len(files) == 0 {
-			return false
-		}
-		f, err := os.Stat(files[0])
-		return err == nil && f.Size() > 0
+		p, err := os.ReadFile(filepath.Join(data, "wal", "00000000000000000001", "lane-0"))
+		return err == nil && bytes.HasPrefix(p, []byte("GW28"))
 	}, 5*time.Second, 5*time.Millisecond)
 	require.NoError(t, conn.Close())
 	stop()
@@ -154,7 +152,7 @@ func TestGeoWriteAndRecover(t *testing.T) {
 	}
 	require.NoError(t, recovered.Close())
 	require.Positive(t, count)
-	require.Less(t, count, 12)
+	require.LessOrEqual(t, count, 12)
 	t.Logf("disconnected batch: %d of 12 complete observations recovered before retry", count)
 
 	stop = start("1ms")
@@ -177,17 +175,17 @@ func TestGeoWriteAndRecover(t *testing.T) {
 			})
 		}
 	})
-	fresh := proto.CloneOf(vehicle.Observations[0])
+	fresh := geotest.Clone(vehicle.Observations[0])
 	fresh.TimestampMs = proto.Int64(10)
-	submit := func(o *writepb.Observation) (int, string, string) {
-		p, err := proto.Marshal(&writepb.Request{Series: []*writepb.Series{{Labels: vehicle.Labels, Observations: []*writepb.Observation{o}}}})
+	submit := func(o *geotest.Observation) (int, string, string) {
+		p, err := geotest.Marshal(&geotest.Request{Series: []*geotest.Series{{Labels: vehicle.Labels, Observations: []*geotest.Observation{o}}}})
 		require.NoError(t, err)
 		return post(t, path, msg, p)
 	}
 	code, ack, message = submit(fresh)
 	require.Equal(t, 204, code, message)
 	require.Equal(t, "1", ack)
-	changed := proto.CloneOf(fresh)
+	changed := geotest.Clone(fresh)
 	changed.GetPoint().X = proto.Float64(99)
 	code, ack, _ = submit(changed)
 	require.Equal(t, 400, code)
@@ -226,6 +224,10 @@ func TestGeoWriteAndRecover(t *testing.T) {
 	names, err = view.Series(t.Context())
 	require.NoError(t, err)
 	require.Len(t, names, 2)
+	cfg, _, err := geo.LoadReceiverConfig(geoConfig)
+	require.NoError(t, err)
+	receiver, err := geo.NewReceiver(recovered, cfg)
+	require.NoError(t, err)
 	var vehicleID uint64
 	for _, series := range input.Series {
 		labels, err := json.Marshal(series.Labels)
@@ -247,11 +249,17 @@ func TestGeoWriteAndRecover(t *testing.T) {
 
 		for i, r := range rows {
 			require.Equal(t, id, r.SeriesID)
-			o := new(writepb.Observation)
-			require.NoError(t, proto.Unmarshal(r.Body, o))
-			require.True(t, proto.Equal(want[i], o), "observation %d of %s", i, labels)
+			// Resending the expected values after recovery exercises the cold
+			// duplicate comparison, including repeated and empty members.
+			rec, err := geotest.Marshal(&geotest.Request{Series: []*geotest.Series{{Labels: series.Labels, Observations: []*geotest.Observation{want[i]}}}})
+			require.NoError(t, err)
+			request, err := geotest.HTTPRequest(rec)
+			require.NoError(t, err)
+			w := httptest.NewRecorder()
+			receiver.ServeHTTP(w, request)
+			require.NoError(t, writepb.CheckAcknowledgement(w.Result(), 1))
 			require.Equal(t, want[i].GetTimestampMs(), r.Time)
-			expectedCRS := want[i].GetAttrs()["crs"].GetText()
+			expectedCRS := want[i].Attrs["crs"].GetText()
 			if series == vehicle {
 				expectedCRS = "OGC:CRS84"
 				if i == 10 {

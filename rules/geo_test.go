@@ -16,6 +16,7 @@ package rules
 import (
 	"context"
 	"fmt"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -27,8 +28,8 @@ import (
 
 	"github.com/prometheus/prometheus/geo"
 	"github.com/prometheus/prometheus/geo/expr"
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/geo/queryservice"
-	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -110,21 +111,24 @@ func TestGeoRuleGroup(t *testing.T) {
 	}
 	writeScan := func(ts time.Time, confidence ...float64) {
 		t.Helper()
-		mp := &writepb.MultiPoint{}
+		mp := &geotest.MultiPoint{}
 		for i, v := range confidence {
-			mp.Points = append(mp.Points, &writepb.Point{
+			mp.Points = append(mp.Points, &geotest.Point{
 				X: proto.Float64(float64(i)), Y: proto.Float64(31),
-				Attrs: map[string]*writepb.Attribute{"confidence": {Value: &writepb.Attribute_Number{Number: v}}},
+				Attrs: map[string]*geotest.Attribute{"confidence": {Value: &geotest.NumberValue{Number: v}}},
 			})
 		}
-		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(&writepb.Observation{
-			TimestampMs: proto.Int64(ts.UnixMilli()), Geometry: &writepb.Observation_Multipoint{Multipoint: mp},
-		})
+		raw, err := geotest.Marshal(&geotest.Request{Series: []*geotest.Series{{Labels: map[string]string{"__name__": "fire_hotspots", "region": "forest_17", "source": "satellite_a"}, Observations: []*geotest.Observation{{TimestampMs: proto.Int64(ts.UnixMilli()), Geometry: &geotest.ScanGeometry{Multipoint: mp}}}}}})
 		require.NoError(t, err)
-		require.NoError(t, store.Write(ctx, []geo.Record{{
-			Series: `{"__name__":"fire_hotspots","region":"forest_17","source":"satellite_a"}`,
-			Time:   ts.UnixMilli(), CRS: "OGC:CRS84", Body: b,
-		}}))
+		opts := geo.DefaultReceiverOptions()
+		opts.Metrics = schemas
+		h, err := geo.NewReceiver(store, opts)
+		require.NoError(t, err)
+		req, err := geotest.HTTPRequest(raw)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		require.Equal(t, 204, w.Code, w.Body.String())
 	}
 	checkRecord := func(name string, ts time.Time, want float64) {
 		t.Helper()

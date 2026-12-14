@@ -9,11 +9,8 @@ import (
 	"time"
 )
 
-// flushMemoryParts consumes immutable parts without sorting their rows again.
-// The Store retains the parts, their shared pages and the worker reservation
-// until this call returns. A completed output is visible only after the latest
-// catalog has atomically incorporated every part in this publication.
-func (c *chunkDisk) flushMemoryParts(parts []*memoryPart, current int64) error {
+// The visitor borrows both indexes and the offset buffers for one window.
+func (c *chunkDisk) walkMemoryWindows(parts []*memoryPart, visit func([]memoryDiskWindow, int64) error) error {
 	if len(parts) == 0 {
 		return nil
 	}
@@ -43,7 +40,6 @@ func (c *chunkDisk) flushMemoryParts(parts []*memoryPart, current int64) error {
 		memoryHeapDown(windows, i, lessWindow)
 	}
 	c.metrics.observeStorageStage("flush", "partition", indexed)
-	var outputs []chunkPart
 	var inputs []memoryDiskWindow
 	for len(windows) > 0 {
 		window := parts[windows[0].part].windows[windows[0].at].window
@@ -51,8 +47,10 @@ func (c *chunkDisk) flushMemoryParts(parts []*memoryPart, current int64) error {
 			cursor := windows[0]
 			part := parts[cursor.part]
 			span := part.windows[cursor.at]
-			inputs = append(inputs, memoryDiskWindow{part: part, window: span,
-				order: orders[cursor.part][span.start:span.end], offsets: make([]uint64, span.end-span.start)})
+			inputs = append(inputs, memoryDiskWindow{
+				part: part, window: span,
+				order: orders[cursor.part][span.start:span.end], offsets: make([]uint64, span.end-span.start),
+			})
 			windows[0].at++
 			if windows[0].at == len(part.windows) {
 				windows[0] = windows[len(windows)-1]
@@ -62,32 +60,13 @@ func (c *chunkDisk) flushMemoryParts(parts []*memoryPart, current int64) error {
 				memoryHeapDown(windows, 0, lessWindow)
 			}
 		}
-		out, err := retryPartBuild(func() (chunkPart, error) {
-			return c.writeMemoryWindow(inputs, window, current)
-		})
-		if err != nil {
+		if err := visit(inputs, window); err != nil {
 			return err
 		}
-		outputs = append(outputs, out)
 		clear(inputs)
 		inputs = inputs[:0]
 	}
-	if len(outputs) == 0 {
-		return nil
-	}
-	return c.publishBuiltParts(outputs, func(visit func(uint64) error) error {
-		for _, part := range parts {
-			if part == nil {
-				continue
-			}
-			for _, row := range part.byLSN {
-				if err := visit(part.lsn(row)); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
+	return nil
 }
 
 func memoryWindowLSNs(part *memoryPart) ([]int, error) {
@@ -120,22 +99,22 @@ type memoryDiskWindow struct {
 	offsets []uint64
 }
 
-// Merge both preordered indexes into one output for the entire window. Only
-// dictionary offsets and O(number of parts) cursors are allocated; geometry
-// stays in its shared immutable pages throughout encoding.
-func (c *chunkDisk) writeMemoryWindow(inputs []memoryDiskWindow, window, current int64) (chunkPart, error) {
-	w, err := c.newWriter()
-	if err != nil {
-		return chunkPart{}, err
-	}
-	defer w.abort()
+func (c *chunkDisk) encodeMemoryWindow(w *chunkWriter, inputs []memoryDiskWindow, expected []uint64) error {
 	w.startNative(c, 0)
 	encoded := time.Now()
+	at := 0
 	var previous string
 	var label []byte
 	var scratch memoryRecordScratch
 	heap := make([]memoryMergeCursor, 0, len(inputs))
 	for _, lsnOrder := range []bool{false, true} {
+		if lsnOrder && w.packed != nil {
+			if err := w.out[3].Flush(); err != nil {
+				return err
+			}
+			dict := w.packed[packedSeries]
+			w.packed[packedData].start = dict.start + dict.size
+		}
 		heap = heap[:0]
 		for i := range inputs {
 			heap = append(heap, memoryMergeCursor{part: i})
@@ -165,9 +144,26 @@ func (c *chunkDisk) writeMemoryWindow(inputs []memoryDiskWindow, window, current
 			part := input.part
 			i := index(cursor)
 			if lsnOrder {
-				r := part.recordInto(i, &scratch)
+				var r Record
+				row := &part.rows[i]
+				if c := w.native.columns; c != nil && len(row.page.x) != 0 {
+					// Keep the original sparse columns even if this window or LSN
+					// ordering selects only part of the request's Point page.
+					if c.points == nil {
+						c.points = make([]nativeObservation, cap(c.rows))
+					}
+					r = part.metadata(i)
+					r.native = &c.points[len(c.rows)]
+					*r.native = nativeObservation{pointPage: row.page, pointSlot: row.slot, wireFieldsBytes: row.wireFields}
+				} else {
+					r = part.recordInto(i, &scratch)
+				}
+				if expected != nil {
+					expected[at] = part.lsn(i)
+					at++
+				}
 				if err := w.appendResident(part.lsn(i), r, input.offsets[i-input.window.start]); err != nil {
-					return chunkPart{}, err
+					return err
 				}
 			} else {
 				r := part.metadata(i)
@@ -176,7 +172,7 @@ func (c *chunkDisk) writeMemoryWindow(inputs []memoryDiskWindow, window, current
 					label = []byte(r.Series)
 				}
 				if err := w.key(chunkKey{label, r.Time, part.lsn(i)}); err != nil {
-					return chunkPart{}, err
+					return err
 				}
 				input.offsets[i-input.window.start] = w.dictPos
 			}
@@ -191,9 +187,5 @@ func (c *chunkDisk) writeMemoryWindow(inputs []memoryDiskWindow, window, current
 		}
 	}
 	c.metrics.observeStorageStage("flush", "encode", encoded)
-	kind := "small"
-	if window < current {
-		kind = "delta"
-	}
-	return c.finishPart(w, window, kind, func(*mappedChunk) error { return nil })
+	return nil
 }

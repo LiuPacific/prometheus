@@ -9,11 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -38,6 +38,8 @@ func DefaultQueryLimits() QueryLimits {
 
 // Query evaluates sequential stages on one immutable snapshot with shared budgets.
 type Query struct {
+	projection  *columnProjection
+	columnStats columnReadStats
 	view        View
 	schemas     map[string]MetricSchema
 	left        QueryLimits
@@ -91,27 +93,63 @@ type Sample struct {
 	Value  float64
 }
 
-// Attributes retains the typed wire values until the HTTP boundary.
-type Attributes map[string]*writepb.Attribute
+// Attribute is a materialized result value. Absent fields have no map entry.
+// A present empty string and a numeric zero are distinct.
+type Attribute struct {
+	Text   string
+	Number float64
+	IsText bool
+}
+type Attributes map[string]Attribute
 
 // MarshalJSON preserves numbers, strings, missing fields and nonfinite numbers.
+// Avoid building a second interface-valued map for every selected member.
 func (a Attributes) MarshalJSON() ([]byte, error) {
-	out := make(map[string]any, len(a))
-	for k, attr := range a {
-		switch v := attr.GetValue().(type) {
-		case *writepb.Attribute_Text:
-			out[k] = v.Text
-		case *writepb.Attribute_Number:
-			if math.IsNaN(v.Number) || math.IsInf(v.Number, 0) {
-				out[k] = map[string]string{"number": strconv.FormatFloat(v.Number, 'g', -1, 64)}
-			} else {
-				out[k] = v.Number
-			}
-		default:
-			return nil, fmt.Errorf("%w: invalid stored attribute %s", ErrQuery, k)
+	buf := make([]byte, 1, 2+24*min(64, len(a)))
+	buf[0] = '{'
+	if len(a) <= 1 {
+		for k, v := range a {
+			buf = appendAttribute(buf, k, v)
+		}
+	} else {
+		var small [6]string
+		keys := small[:0]
+		if len(a) > len(small) {
+			keys = make([]string, 0, len(a))
+		}
+		for k := range a {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			buf = appendAttribute(buf, k, a[k])
 		}
 	}
-	return json.Marshal(out)
+	return append(buf, '}'), nil
+}
+
+func appendAttribute(dst []byte, name string, v Attribute) []byte {
+	if len(dst) > 1 {
+		dst = append(dst, ',')
+	}
+	dst = appendJSONText(dst, columnStringBytes(name))
+	dst = append(dst, ':')
+	if v.IsText {
+		return appendJSONText(dst, columnStringBytes(v.Text))
+	}
+	n := v.Number
+	switch {
+	case math.IsNaN(n), math.IsInf(n, 0):
+		dst = append(dst, `{"number":"`...)
+		dst = strconv.AppendFloat(dst, n, 'g', -1, 64)
+		return append(dst, '"', '}')
+	case n == 0 || math.Abs(n) >= 1e-6 && math.Abs(n) < 1e21:
+		return strconv.AppendFloat(dst, n, 'f', -1, 64)
+	default:
+		// Preserve the standard library's canonical exponent formatting.
+		data, _ := json.Marshal(n)
+		return append(dst, data...)
+	}
 }
 
 // QueryPoint is an original member including its optional attributes.
@@ -246,29 +284,28 @@ func (q *Query) ReadProjected(ctx context.Context, matchers []*labels.Matcher, a
 	return stage.Projected(field, maxSamples)
 }
 
-func materializedAttrBytes(attrs []nativeAttr) int {
+// Measure just the present attributes before allocating any result storage.
+// Even a rejected wide projection must not expand the source into a row.
+func (g *GeometryResult) materializeAttrs(src attributeView, extra int) (Attributes, error) {
 	n := 0
-	for _, a := range attrs {
-		n += 128 + len(a.name) + len(a.text)
+	src.visit(func(a nativeAttr) {
+		extra += 128 + len(a.name) + len(a.text)
+		n++
+	})
+	if err := g.reserve(extra); err != nil || n == 0 {
+		return nil, err
 	}
-	return n
-}
-
-func materializeAttrs(src []nativeAttr) Attributes {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make(Attributes, len(src))
-	for _, a := range src {
-		v := new(writepb.Attribute)
+	out := make(Attributes, n)
+	src.visit(func(a nativeAttr) {
+		v := Attribute{IsText: a.isText}
 		if a.isText {
-			v.Value = &writepb.Attribute_Text{Text: strings.Clone(a.text)}
+			v.Text = strings.Clone(a.text)
 		} else {
-			v.Value = &writepb.Attribute_Number{Number: math.Float64frombits(a.bits)}
+			v.Number = math.Float64frombits(a.bits)
 		}
 		out[strings.Clone(a.name)] = v
-	}
-	return out
+	})
+	return out, nil
 }
 
 // A fully specified declared identity can diagnose a source which has never reported.
@@ -310,23 +347,4 @@ func matchesSeries(ls labels.Labels, matchers []*labels.Matcher) bool {
 		}
 	}
 	return true
-}
-
-func (q *Query) wireMemberCount(ctx context.Context, raw []byte) (int, error) {
-	count := 0
-	member := func([]byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := spend(&q.left.MaxMembers, 1, "members"); err != nil {
-			return err
-		}
-		count++
-		return nil
-	}
-	if err := visitMessages(raw, 3, member); err != nil {
-		return 0, err
-	}
-	err := visitMessages(raw, 4, func(mp []byte) error { return visitMessages(mp, 1, member) })
-	return count, err
 }

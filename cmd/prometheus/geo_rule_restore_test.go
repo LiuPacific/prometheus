@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/util/testutil"
 )
 
@@ -76,12 +76,12 @@ func TestGeoRuleRestoreHTTP(t *testing.T) {
 		return out
 	}
 	stop := start()
-	api.writeGeo(t, &writepb.Series{
+	api.writeGeo(t, &geotest.Series{
 		Labels: map[string]string{"__name__": "fire_hotspots", "region": "forest_17", "source": "satellite_a"},
-		Observations: []*writepb.Observation{{
+		Observations: []*geotest.Observation{{
 			TimestampMs: proto.Int64(time.Now().UnixMilli()),
-			Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{
-				Points: []*writepb.Point{{X: proto.Float64(121.47), Y: proto.Float64(31.23)}},
+			Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{
+				Points: []*geotest.Point{{X: proto.Float64(121.47), Y: proto.Float64(31.23)}},
 			}},
 		}},
 	})

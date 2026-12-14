@@ -4,187 +4,198 @@
 package geo
 
 import (
-	"bytes"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
-// finishNativeOpen consumes the previous writer's recovery log regardless of
-// the requested mode. Newly prepared parts do not become authoritative until
-// the catalog replacement also records the next WAL interval.
-func (c *chunkDisk) finishNativeOpen() error {
-	if c.last > c.catalog.Prefix {
-		started := time.Now()
-		defer func() { c.startupCheckpoint = time.Since(started) }()
+func (m chunkCatalog) ownsIndex(name string) bool {
+	prefix := storePrefix(m.StoreID)
+	if generatedName(name, ".build-"+prefix) {
+		return true
 	}
-	previousWAL := !c.nativeFormat || c.catalog.WALActive
-	if previousWAL && c.maxPersisted > c.last {
-		return errors.New("missing WAL beyond published prefix")
-	}
-	last := max(c.last, c.maxPersisted, c.catalog.LegacyEnd)
-	if last == ^uint64(0) {
-		return errors.New("geo publication sequence exhausted")
-	}
-	// Remove unpublished outputs of earlier failed opens. The old root and its
-	// source WAL still have sole ownership while the replacement is prepared.
-	if err := c.cleanCatalogOrphans(); err != nil {
+	suffix, ok := strings.CutPrefix(name, prefix)
+	id := strings.TrimSuffix(strings.TrimSuffix(suffix, ".gc"), ".idx")
+	return ok && validID(id) && (suffix == id+".idx" || suffix == id+".idx.gc")
+}
+
+func (c *chunkDisk) validateLayout() error {
+	if err := eachEntry(c.dir, func(e os.DirEntry) error {
+		name := e.Name()
+		if e.IsDir() && (name == "catalog" || name == "wal" || name == "retired" || name == "blocks") {
+			return nil
+		}
+		if e.Type().IsRegular() && (name == "manifest" || generatedName(name, ".manifest-"+storePrefix(c.storeID))) {
+			return nil
+		}
+		return fmt.Errorf("unknown GeoStore entry %q", name)
+	}); err != nil {
 		return err
 	}
-	added, err := c.replayParts()
-	if err != nil {
-		return err
-	}
-	prior := append([]*walSegment(nil), c.segments...)
-	wantWAL := c.durability != "memory"
-	var next *walSegment
-	if wantWAL {
-		if n := len(prior); n != 0 && prior[n-1].first == last+1 && prior[n-1].count == 0 {
-			next = prior[n-1]
-		} else {
-			if err = c.newSegment(last + 1); err != nil {
-				return err
+	for _, kind := range []string{"wal", "retired", "catalog", "blocks"} {
+		path := filepath.Join(c.dir, kind)
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			if kind == "wal" && c.catalog.Retired < c.catalog.Tail || (kind == "blocks" || kind == "catalog") && c.catalog.Count != 0 {
+				return fmt.Errorf("missing Geo %s", kind)
 			}
-			next = c.segments[len(c.segments)-1]
+			continue
+		}
+		if err := eachEntry(path, func(e os.DirEntry) error {
+			name := e.Name()
+			switch kind {
+			case "catalog":
+				if e.Type().IsRegular() && c.catalog.ownsIndex(name) {
+					return nil
+				}
+			case "blocks":
+				if !e.IsDir() || !generatedName(name, storePrefix(c.storeID)+"chunk-") {
+					return fmt.Errorf("invalid Geo block %q", name)
+				}
+				return eachEntry(filepath.Join(path, name), func(child os.DirEntry) error {
+					f := child.Name()
+					number, e := strconv.ParseUint(strings.TrimPrefix(f, "columns-"), 10, 64)
+					if !child.Type().IsRegular() || f != packedName && (e != nil || f != columnFile(number)) {
+						return fmt.Errorf("unexpected Geo block file %q", f)
+					}
+					return nil
+				})
+			default:
+				return c.validateSegmentEntry(path, kind, e)
+			}
+			return fmt.Errorf("invalid Geo %s entry %q", kind, name)
+		}); err != nil {
+			return err
 		}
 	}
-	m := c.catalog
-	m.WALBase, m.Prefix, m.WALActive = last, last, wantWAL
-	c.nativeFormat, c.compactWAL = true, true
-	if len(added) > 0 {
-		m, err = m.withParts(added, nil)
+	return nil
+}
+
+func validID(name string) bool {
+	v, err := strconv.ParseUint(name, 10, 64)
+	return err == nil && name == walName(v)
+}
+
+func (c *chunkDisk) validateSegmentEntry(parent, kind string, e os.DirEntry) error {
+	name := e.Name()
+	prep := fmt.Sprintf(".prepare-%016x-%s", c.storeID, walName(c.catalog.Tail+1))
+	raw := name
+	if kind == "retired" {
+		var ok bool
+		if raw, ok = strings.CutPrefix(name, storePrefix(c.storeID)); !ok {
+			return errors.New("foreign Geo retirement directory")
+		}
+	}
+	if !e.IsDir() || !validID(raw) && (kind != "wal" || name != prep) {
+		return fmt.Errorf("unknown Geo %s entry %q", kind, name)
+	}
+	id, _ := strconv.ParseUint(raw, 10, 64)
+	dir := filepath.Join(parent, name)
+	pending := name == prep || id > c.catalog.Tail
+	if name != prep && (id == 0 || id > c.catalog.Tail+1 || kind == "retired" && id > c.catalog.Retired) {
+		return fmt.Errorf("unregistered Geo segment %q", name)
+	}
+	var header segmentHeader
+	if name != prep {
+		var err error
+		header, err = c.readSegment(dir, id)
+		if err != nil && (kind != "retired" || !errors.Is(err, os.ErrNotExist)) {
+			return err
+		}
+	}
+	return eachEntry(dir, func(f os.DirEntry) error {
+		if !f.Type().IsRegular() {
+			return errors.New("invalid Geo WAL file type")
+		}
+		if f.Name() == "header" {
+			return nil
+		}
+		for lane := range 2 {
+			if f.Name() != laneName(lane) {
+				continue
+			}
+			if kind == "retired" && header.writers == 0 || header.writers != 0 && lane >= header.writers {
+				return errors.New("extra Geo WAL lane")
+			}
+			if pending {
+				st, err := f.Info()
+				if err != nil {
+					return err
+				}
+				if st.Size() != 0 {
+					return errors.New("unregistered Geo WAL segment contains data")
+				}
+			}
+			return nil
+		}
+		return fmt.Errorf("unexpected WAL file %q", f.Name())
+	})
+}
+
+// The first walk is read-only. After it has verified all definitions and all
+// duplicate coverage, the second walk only persists the uncovered rows. Each
+// publication is restartable and the old root still names every needed lane.
+func (c *chunkDisk) finishRecovery(last uint64) error {
+	if last >= math.MaxInt64/16 {
+		return errors.New("exhausted Geo LSN space")
+	}
+	start := time.Now()
+	if c.catalog.WALActive && last > c.catalog.Prefix {
+		c.replaying = true
+		_, err := c.walkWAL(func(n uint64, r Record) error {
+			existing, err := c.stamp(n)
+			if err != nil || existing != 0 {
+				return err
+			}
+			cost := r.size() + 512
+			if len(c.replayRows) > 0 && (c.replayBytes+cost > c.workBytes/4 || geoWindow(r.Time) != geoWindow(c.replayRows[0].record.Time)) {
+				if err = c.flushReplay(); err != nil {
+					return err
+				}
+			}
+			c.replayRows = append(c.replayRows, residentRow{lsn: n, record: r})
+			c.replayBytes += cost
+			if c.replayBytes >= c.workBytes/4 {
+				return c.flushReplay()
+			}
+			return nil
+		})
 		if err != nil {
 			return err
 		}
-		defer os.Remove(m.path)
-		if err = c.install(m, nil); err != nil {
-			return err
-		}
-	} else {
-		if err = c.writeCatalog(m); err != nil {
+		c.replaying = false
+		c.startupCheckpoint = time.Since(start)
+	}
+	m := c.catalog
+	if !m.WALActive {
+		m.WALBase = last
+	}
+	m.WALActive = c.durability == "wal"
+	m.Prefix = last
+	m.Retired = m.Tail
+	m.TailFirst = 0
+	if m != c.catalog {
+		if err := c.writeCatalog(m); err != nil {
 			return err
 		}
 		c.catalog = m
 	}
-	if next != nil && next.torn {
-		// Reuse only the empty tail segment. Older segments are retired
-		// whole, so their original bytes survive every pre-switch failure.
-		if err = c.active.Truncate(next.bytes); err != nil {
-			return err
-		}
-		if err = c.active.Sync(); err != nil {
-			return err
-		}
-		next.torn = false
-	}
-	if !wantWAL && c.active != nil {
-		err = c.active.Close()
-		c.active = nil
-		if err != nil {
-			return err
-		}
-	}
-	for _, s := range prior {
-		if s == next {
-			continue
-		}
-		if s.locations != nil {
-			name := s.locations.Name()
-			if err = errors.Join(s.locations.Close(), os.Remove(name)); err != nil {
-				return err
-			}
-			s.locations = nil
-		}
-		c.staleWAL = append(c.staleWAL, s.path)
-	}
-	for _, path := range c.staleWAL {
-		if err = os.Remove(path); err != nil {
-			return err
-		}
-	}
-	if len(c.staleWAL) > 0 {
-		if err = syncDirectory(filepath.Join(c.dir, "wal")); err != nil {
-			return err
-		}
-	}
-	c.segments = nil
-	if next != nil {
-		c.segments = []*walSegment{next}
-	}
-	c.staleWAL = nil
 	c.last = last
 	return nil
 }
 
-func (c *chunkDisk) replayParts() ([]chunkPart, error) {
-	reader := walReader{c: c}
-	defer reader.cache.close()
-	var rows []residentRow
-	var parts []chunkPart
-	bytesUsed := 0
-	currentWindow := int64(-1 << 63)
-	flush := func() error {
-		if len(rows) == 0 {
-			return nil
-		}
-		out, err := c.buildResidentParts(rows, currentWindow)
-		if err != nil {
-			return err
-		}
-		parts = append(parts, out...)
-		clear(rows)
-		rows = rows[:0]
-		bytesUsed = 0
+func (c *chunkDisk) flushReplay() error {
+	rows := c.replayRows
+	if len(rows) == 0 {
 		return nil
 	}
-	for _, seg := range c.segments {
-		for i := uint64(0); i < seg.count; i++ {
-			n := seg.first + i
-			stamp, err := c.stamp(n)
-			if err != nil {
-				return nil, err
-			}
-			if stamp != 0 || n <= c.catalog.LegacyEnd {
-				continue
-			}
-			frame, err := reader.frame(n)
-			if err != nil {
-				return nil, err
-			}
-			r, err := c.decodeWALRecord(string(frame[:4]), n, frame[frameHeader:])
-			if err != nil {
-				return nil, err
-			}
-			// A later WAL segment may unmap the previous source.
-			r = canonicalNativeRecord(r, c.workBytes/2)
-			currentWindow = max(currentWindow, geoWindow(r.Time))
-			if r.native == nil && len(r.Body) >= c.workBytes {
-				// The frame may exceed the entire heap budget of the recovering
-				// store. Publish it while its source mapping remains pinned.
-				if err = flush(); err != nil {
-					return nil, err
-				}
-				rows = append(rows, residentRow{n, r})
-				if err = flush(); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if r.native == nil {
-				r.Body = bytes.Clone(r.Body)
-			}
-			rows = append(rows, residentRow{n, r})
-			bytesUsed += r.size() + 64
-			if bytesUsed >= c.workBytes {
-				if err = flush(); err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
-	if err := flush(); err != nil {
-		return nil, err
-	}
-	return parts, nil
+	err := c.flushResident(rows, geoWindow(rows[0].record.Time))
+	clear(rows)
+	c.replayRows = rows[:0]
+	c.replayBytes = 0
+	return err
 }

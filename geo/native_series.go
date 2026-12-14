@@ -4,231 +4,236 @@
 package geo
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"math"
+	"slices"
 	"sync"
-	"unicode/utf8"
+	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/prometheus/common/model"
 	"go.uber.org/atomic"
-	"google.golang.org/protobuf/encoding/protowire"
 
+	v2 "github.com/prometheus/prometheus/geo/writepb/v2"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
 type parsedSeriesLabels = atomic.Pointer[labels.Labels]
 
-type nativeSeries struct {
-	key, metric string
+// A column signature includes the complete name, positions, offsets and text.
+// The hash only selects a shard. A hit requires exact equality of all fields.
+// Keys are immutable. Incoming timestamps and observation data are never cached.
+type labelCache struct {
+	store  *Store
+	shards [16]labelShard
+	limit  int
+	budget *ledger
 }
 
-type seriesCacheShard struct {
+type labelShard struct {
 	mu      sync.RWMutex
-	entries map[string]nativeSeries
+	entries map[string][]seriesKey
 	bytes   int
 }
 
-// Exact encoded label fields are the key. On a miss (including label order
-// changes) canonical JSON still establishes identity. Cache generations
-// follow config replacement and total retained bytes are bounded.
-type seriesWireCache [16]seriesCacheShard
+type seriesKey struct {
+	name  string
+	known *seriesSummary
+}
 
-func (c *seriesWireCache) resolve(raw []byte, shardBudget int, charge nativeReservation) (nativeSeries, error) {
-	var shard *seriesCacheShard
-	if c != nil {
-		shard = &c[xxhash.Sum64(raw)%uint64(len(c))]
+// A published identity lives for the lifetime of the dictionary. Cache
+// only an exact label signature and references to these permanent keys.
+// No copy of a decoded string outlives D and no uncommitted definition
+// can escape into the cache. Release indexMu before taking the shard lock.
+func (c *labelCache) bind(keys []seriesKey) bool {
+	s := c.store
+	s.indexMu.RLock()
+	defer s.indexMu.RUnlock()
+	all := true
+	for j, k := range keys {
+		ss := s.summaries[k.name]
+		if ss == nil {
+			all = false
+			continue
+		}
+		keys[j] = seriesKey{name: ss.name, known: ss}
+	}
+	return all
+}
+
+func appendJSONText(dst, text []byte) []byte {
+	for _, ch := range text {
+		if ch < 32 || ch >= 128 || ch == '"' || ch == '\\' || ch == '<' || ch == '>' || ch == '&' {
+			// Use the same escaping as the canonical JSON label map, including
+			// U+2028 and U+2029. Invalid UTF-8 was rejected during validation.
+			b, _ := json.Marshal(string(text))
+			return append(dst, b...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, text...)
+	return append(dst, '"')
+}
+
+func appendLabelField(dst []byte, name string, text []byte) []byte {
+	if len(dst) > 1 {
+		dst = append(dst, ',')
+	}
+	dst = appendJSONText(dst, columnStringBytes(name))
+	dst = append(dst, ':')
+	return appendJSONText(dst, text)
+}
+
+func appendLabelVector(buf []byte, data []uint32) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(data)))
+	for _, v := range data {
+		buf = little.AppendUint32(buf, v)
+	}
+	return buf
+}
+
+func labelSignature(b *v2.Batch, dst []byte) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(b.Metric)))
+	dst = append(dst, b.Metric...)
+	dst = little.AppendUint32(dst, b.SeriesCount)
+	for _, c := range b.Labels {
+		dst = binary.AppendUvarint(dst, uint64(len(c.Name)))
+		dst = append(dst, c.Name...)
+		dst = appendLabelVector(dst, c.Positions)
+		dst = appendLabelVector(dst, c.ByteOffsets)
+		dst = binary.AppendUvarint(dst, uint64(len(c.Text)))
+		dst = append(dst, c.Text...)
+	}
+	return dst
+}
+
+// Columns have already been sorted and normalized. Scatter only present values
+// into the per-series ranges, inserting the metric at its canonical sort position.
+func v2SeriesKeys(b *v2.Batch, opts *ReceiverOptions, reserve nativeReservation) ([]seriesKey, error) {
+	n := int(b.SeriesCount)
+	offsets := make([]int, n+1)
+	for _, ref := range b.Series {
+		if ref >= b.SeriesCount {
+			return nil, errors.New("invalid Geo series reference index")
+		}
+		offsets[ref] = 1
+	}
+	if slices.Contains(offsets[:n], 0) {
+		return nil, errors.New("unused Geo series definition")
+	}
+	clear(offsets)
+	signatureSize := 16 + len(b.Metric)
+	for _, c := range b.Labels {
+		signatureSize += 40 + len(c.Name) + len(c.Text) + 4*(len(c.Positions)+len(c.ByteOffsets))
+	}
+	var signature []byte
+	var shard *labelShard
+	cache := opts.labelCache
+	if cache != nil && signatureSize <= cache.limit/len(cache.shards) {
+		if err := reserve.take(signatureSize); err != nil {
+			return nil, err
+		}
+		defer func() { _ = reserve.take(-signatureSize) }()
+		var local [2048]byte
+		signature = local[:0]
+		if signatureSize > cap(signature) {
+			signature = make([]byte, 0, signatureSize)
+		}
+		signature = labelSignature(b, signature)
+		shard = &cache.shards[xxhash.Sum64(signature)%uint64(len(cache.shards))]
 		shard.mu.RLock()
-		hit, ok := shard.entries[string(raw)]
+		hit := shard.entries[string(signature)]
 		shard.mu.RUnlock()
-		if ok {
+		if hit != nil {
 			return hit, nil
 		}
 	}
-	var out nativeSeries
-	// Both the decoder's strings and map, and JSON's escaped temporary and
-	// result, are live on the miss path. Return this local scratch reservation
-	// before expanding the observations.
-	scratch := 0
-	defer func() { _ = charge.take(-scratch) }()
-	reserve := func(n int) error {
-		if err := charge.take(n); err != nil {
-			return err
-		}
-		scratch += n
-		return nil
-	}
-	if err := reserve(len(raw)*14 + 128); err != nil {
-		return out, err
-	}
-	ls := map[string]string{}
-	err := visitMessages(raw, 1, func(entry []byte) error {
-		if err := reserve(160); err != nil {
-			return err
-		}
-		var key, val string
-		for len(entry) > 0 {
-			f, err := nextField(&entry)
-			if err != nil {
-				return err
-			}
-			if f.typ != protowire.BytesType || (f.num != 1 && f.num != 2) {
-				continue
-			}
-			if !utf8.Valid(f.data) {
-				return errors.New("invalid UTF-8 in Geo labels")
-			}
-			if f.num == 1 {
-				key = string(f.data)
-			} else {
-				val = string(f.data)
-			}
-		}
-		if !model.UTF8Validation.IsValidLabelName(key) {
-			return errors.New("invalid Geo label name")
-		}
-		ls[key] = val
-		return nil
-	})
-	if err != nil {
-		return out, err
-	}
-	key, err := json.Marshal(ls)
-	if err != nil {
-		return out, err
-	}
-	out = nativeSeries{string(key), ls[model.MetricNameLabel]}
-	if shard != nil {
-		size := len(raw) + len(key) + len(out.metric) + 112
-		if size <= shardBudget {
-			shard.mu.Lock()
-			if shard.entries == nil || shard.bytes+size > shardBudget {
-				shard.entries = make(map[string]nativeSeries)
-				shard.bytes = 0
-			}
-			if _, exists := shard.entries[string(raw)]; !exists {
-				shard.entries[string(raw)] = out
-				shard.bytes += size
-			}
-			shard.mu.Unlock()
+	type ref struct{ column, rank uint32 }
+	values, expanded := 0, uint64(n)*uint64(len(b.Metric)+len(model.MetricNameLabel)+8)
+	for _, c := range b.Labels {
+		values += int(c.Count)
+		expanded += uint64(len(c.Text)) + uint64(c.Count)*uint64(len(c.Name)+6)
+		for k := range int(c.Count) {
+			offsets[v2Position(c, k)+1]++
 		}
 	}
-	return out, nil
-}
-
-// Producers usually emit all labels together. The common path borrows that
-// wire prefix without a copy. Interleaved fields are legal protobuf too.
-func seriesLabelFields(raw []byte, charge nativeReservation) ([]byte, int, error) {
-	var first, end, size int
-	for pos := 0; pos < len(raw); {
-		tail := raw[pos:]
-		f, err := nextField(&tail)
-		if err != nil {
-			return nil, 0, err
-		}
-		next := len(raw) - len(tail)
-		if f.num == 1 && f.typ == protowire.BytesType {
-			if end == 0 {
-				first = pos
-			}
-			end = next
-			size += next - pos
-		}
-		pos = next
+	if expanded > math.MaxInt/16 {
+		return nil, ErrTooLarge
 	}
-	if size == end-first {
-		return raw[first:end], 0, nil
-	}
-	if err := charge.take(size); err != nil {
-		return nil, 0, err
-	}
-	out := make([]byte, 0, size)
-	for len(raw) > 0 {
-		start := raw
-		f, _ := nextField(&raw) // This exact byte sequence was checked above.
-		if f.num == 1 && f.typ == protowire.BytesType {
-			out = append(out, start[:len(start)-len(raw)]...)
-		}
-	}
-	return out, size, nil
-}
-
-func decodeNativeRecords(data []byte, opts *ReceiverOptions, charge nativeReservation) ([]Record, error) {
-	// Count framed observations without decoding their contents. Reserve both
-	// the output and the per-request duplicate index before allocating them.
-	count := 0
-	err := visitMessages(data, 6, func(series []byte) error {
-		return visitMessages(series, 2, func(body []byte) error {
-			count++
-			if count > opts.MaxObservations || len(body) > opts.MaxObservationBytes {
-				return ErrTooLarge
-			}
-			return charge.take(144)
-		})
-	})
-	if err != nil {
+	scratch := 8*values + int(expanded)*12 + 256
+	if err := reserve.take(scratch); err != nil {
 		return nil, err
 	}
-	records := make([]Record, 0, count)
-	type key struct {
-		series string
-		t      int64
+	defer func() { _ = reserve.take(-scratch) }()
+	for i := 1; i <= n; i++ {
+		offsets[i] += offsets[i-1]
 	}
-	seen := make(map[key]int, count)
-	err = visitMessages(data, 6, func(raw []byte) error {
-		encoded, scratch, err := seriesLabelFields(raw, charge)
-		if err != nil {
-			return err
+	refs := make([]ref, values)
+	for j, c := range b.Labels {
+		for k := range int(c.Count) {
+			at := v2Position(c, k)
+			refs[offsets[at]] = ref{uint32(j), uint32(k)}
+			offsets[at]++
 		}
-		s, err := opts.wireCache.resolve(encoded, min(512<<10, opts.DecodeBudgetBytes/128), charge)
-		_ = charge.take(-scratch)
-		if err != nil {
-			return err
-		}
-		schema, ok := opts.Metrics[s.metric]
-		if !ok {
-			return fmt.Errorf("undeclared Geo metric %q", s.metric)
-		}
-		layout := opts.layouts[s.metric]
-		start := len(records)
-		err = visitMessages(raw, 2, func(body []byte) error {
-			if err := charge.take(len(s.key)); err != nil {
-				return err
-			}
-			ts, o, err := parseNativeBudget(body, opts.MaxMembers, layout, charge)
-			if err != nil {
-				return err
-			}
-			if err = o.validate(schema); err != nil {
-				return fmt.Errorf("metric %q: %w", s.metric, err)
-			}
-			crs := schema.DefaultCRS
-			for _, a := range o.attrs {
-				if a.name == "crs" {
-					crs = a.text
-					break
-				}
-			}
-			r := Record{Series: s.key, Time: ts, CRS: crs, native: o}
-			k := key{s.key, ts}
-			if i, ok := seen[k]; ok && !recordsEqual(records[i], r) {
-				return fmt.Errorf("%w: series %s, time %d", ErrConflict, s.key, ts)
-			}
-			seen[k] = len(records)
-			records = append(records, r)
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if start == len(records) {
-			return errors.New("geo series has no observations")
-		}
-		return nil
-	})
-	if err == nil && len(records) == 0 {
-		err = errors.New("empty Geo write request")
 	}
-	return records, err
+	keys := make([]seriesKey, n)
+	buf := make([]byte, 0, 128)
+	first, cost := 0, len(signature)+n*int(unsafe.Sizeof(seriesKey{}))+128
+	for i, end := range offsets[:n] {
+		buf = append(buf[:0], '{')
+		metric := false
+		for _, loc := range refs[first:end] {
+			c, k := b.Labels[loc.column], loc.rank
+			if !metric && c.Name > model.MetricNameLabel {
+				buf = appendLabelField(buf, model.MetricNameLabel, columnStringBytes(b.Metric))
+				metric = true
+			}
+			buf = appendLabelField(buf, c.Name, c.Text[c.ByteOffsets[k]:c.ByteOffsets[k+1]])
+		}
+		if !metric {
+			buf = appendLabelField(buf, model.MetricNameLabel, columnStringBytes(b.Metric))
+		}
+		buf = append(buf, '}')
+		if err := reserve.take(len(buf)); err != nil {
+			return nil, err
+		}
+		keys[i].name = string(buf)
+		first = end
+	}
+	if shard != nil && cost <= cache.limit/len(cache.shards) && cache.bind(keys) {
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		if hit := shard.entries[string(signature)]; hit != nil {
+			return hit, nil
+		}
+		if shard.entries == nil || shard.bytes+cost > cache.limit/len(cache.shards) {
+			shard.drop(cache.budget)
+			shard.entries = make(map[string][]seriesKey)
+		}
+		if !cache.budget.take(metadataStage, cost) {
+			return keys, nil
+		}
+		shard.entries[string(signature)] = keys
+		shard.bytes += cost
+	}
+	return keys, nil
+}
+
+func (s *labelShard) drop(b *ledger) {
+	s.entries = nil
+	if s.bytes != 0 {
+		b.take(metadataStage, -s.bytes)
+		s.bytes = 0
+	}
+}
+
+func (c *labelCache) clear() {
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		sh.drop(c.budget)
+		sh.mu.Unlock()
+	}
 }

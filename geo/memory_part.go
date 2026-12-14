@@ -5,8 +5,11 @@ package geo
 
 import (
 	"cmp"
+	"encoding/binary"
+	"math/bits"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 	"unsafe"
 )
@@ -21,27 +24,31 @@ const memoryPointPageRows = 256
 // The Store owns publication and reader references. It charges indexBytes for
 // each retained part and page.bytes once for each distinct retained page. bytes
 // is the standalone total; adding it across merged parts would double-charge
-// shared pages. sourceBytes describes scan/opaque bodies borrowed from the input
+// shared pages. sourceBytes describes scan columns borrowed from the input
 // rows, which remain immutable for as long as a part or reader references them.
 type memoryPart struct {
-	rows        []memoryPartRow
-	byLSN       []int
-	windows     []memoryPartWindow
-	pages       []*memoryPage
-	oldest      time.Time
-	indexBytes  int
-	bytes       int
-	sourceBytes int
+	rows            []memoryPartRow
+	byLSN           []int
+	windows         []memoryPartWindow
+	pages           []*memoryPage
+	oldest          time.Time
+	indexBytes      int
+	localIndexBytes int // Standalone replay and direct writes have no published dictionary.
+	bytes           int
+	sourceBytes     int
+	firstReadable   int
+	logicalBytes    int // Logical row bytes, independent of shared page ownership.
 }
 
 type memoryPartRow struct {
-	series   string
-	crs      string
-	time     int64
-	seriesID uint64
-	sequence uint64
-	page     *memoryPage
-	slot     uint32
+	index      *seriesIndex
+	crs        string
+	time       int64
+	sequence   uint64
+	page       *memoryPage
+	slot       uint32
+	wireFields int
+	payload    int
 }
 
 type memoryPartWindow struct {
@@ -52,13 +59,17 @@ type memoryPartWindow struct {
 // memoryPage owns immutable geometry independently of a part's indexes. A
 // Point page contains only columns, never one nativeObservation per row. A scan
 // page retains the complete original observation, including an empty scan.
-// Opaque pages retain the exact historical wire body without normalizing it.
 type memoryPage struct {
+	// Detached at enqueue, before any row can become visible.
+	inputs *decodeArray[nativeObservation]
+	// Only the coordinator marks input pages during publication and part
+	// selection. The ledger lock protects share. Payloads are immutable.
+	selected    uint64
+	share       sharing
 	x, y        []float64
 	observation []memoryAttributeColumn
 	point       []memoryAttributeColumn
 	scan        *nativeObservation
-	body        []byte
 	bytes       int
 	sourceBytes int
 }
@@ -71,6 +82,7 @@ type memoryAttributeColumn struct {
 	name      string
 	isText    bool
 	present   []uint64
+	rank      []uint32
 	positions []uint32
 	numbers   []uint64
 	texts     []string
@@ -84,7 +96,7 @@ type memoryAttributeKey struct {
 // memoryRecordScratch permits a disk writer to reconstruct successive Point
 // rows without retaining or allocating a native observation for each row.
 // Returned records borrow this scratch until the next recordInto call. Scan
-// and opaque records borrow their immutable page instead.
+// records borrow their immutable page instead.
 type memoryRecordScratch struct {
 	observation      nativeObservation
 	observationAttrs []nativeAttr
@@ -92,20 +104,20 @@ type memoryRecordScratch struct {
 }
 
 // estimateMemoryPartBytes bounds new storage and construction scratch. Borrowed
-// input strings, scan members and opaque bodies are already owned by the caller
+// input strings, scan members are already owned by the caller
 // and are not allocated again. This calculation never walks scan members.
 // Sparse Point columns are bounded by the number of present attributes rather
 // than the product of all field names and all observations.
 func estimateMemoryPartBytes(rows []residentRow) int {
 	// Besides the sorted clone, the coordinator holds an exactly sized input
 	// buffer until construction finishes. Include both even for empty scans.
-	perRow := 2*int(unsafe.Sizeof(residentRow{})) + int(unsafe.Sizeof(memoryPartRow{})) +
+	perRow := 2*int(unsafe.Sizeof(residentRow{})) + int(unsafe.Sizeof(memoryPartRow{})) + int(unsafe.Sizeof(seriesIndex{})) +
 		int(unsafe.Sizeof(memoryPage{})) + 2*int(unsafe.Sizeof(memoryPartWindow{})) + 192
 	// Cover the small-map minimum buckets and sorting stack even for a
 	// one-row part; the per-row term covers their growth for larger parts.
 	n := 4096 + int(unsafe.Sizeof(memoryPart{})) + len(rows)*perRow
 	for _, row := range rows {
-		if o := row.record.native; row.record.Body == nil && o != nil && !o.scan {
+		if o := row.record.native; o != nil && !o.scan {
 			// One unique column per attribute is the worst case. Include its
 			// bitmap, sparse values and temporary field lookup map, with slack
 			// for allocator classes and map bucket growth.
@@ -138,6 +150,7 @@ func buildMemoryPartMeasured(rows []residentRow, oldest time.Time, observe func(
 	started = time.Now()
 	p.rows = make([]memoryPartRow, len(ordered))
 	p.byLSN = make([]int, len(ordered))
+	var shared map[*memoryPage]bool
 	var scans map[*nativeObservation]*memoryPage
 	var pointRows []int
 	var points []*nativeObservation
@@ -150,20 +163,35 @@ func buildMemoryPartMeasured(rows []residentRow, oldest time.Time, observe func(
 		for slot, index := range pointRows {
 			p.rows[index].page = page
 			p.rows[index].slot = uint32(slot)
+			p.rows[index].wireFields = points[slot].wireFieldsBytes
 		}
 		clear(points)
 		points, pointRows = points[:0], pointRows[:0]
 	}
+	// Replay and a direct flush may precede the first visible definition.
+	// Share each sorted run's identity and account for it locally.
+	var index *seriesIndex
 	for i, row := range ordered {
 		r := row.record
-		p.rows[i] = memoryPartRow{series: r.Series, crs: r.CRS, time: r.Time, seriesID: r.SeriesID, sequence: row.lsn}
+		if index == nil || index.id != r.SeriesID || index.name != r.Series {
+			index = &seriesIndex{name: r.Series, id: r.SeriesID}
+			p.localIndexBytes += int(unsafe.Sizeof(*index))
+		}
+		p.logicalBytes += recordPayloadSize(r)
+		p.rows[i] = memoryPartRow{index: index, crs: r.CRS, time: r.Time, sequence: row.lsn}
 		p.byLSN[i] = i
 		switch {
-		case r.Body != nil || r.native == nil:
-			page := &memoryPage{body: r.Body, sourceBytes: cap(r.Body)}
-			page.bytes = int(unsafe.Sizeof(*page)) + page.sourceBytes
-			p.rows[i].page = page
-			p.pages = append(p.pages, page)
+		case r.native.pointPage != nil:
+			page := r.native.pointPage
+			p.rows[i].page, p.rows[i].slot = page, r.native.pointSlot
+			p.rows[i].wireFields = r.native.wireFieldsBytes
+			if shared == nil {
+				shared = make(map[*memoryPage]bool)
+			}
+			if !shared[page] {
+				p.pages = append(p.pages, page)
+				shared[page] = true
+			}
 		case r.native.scan:
 			if scans == nil {
 				scans = make(map[*nativeObservation]*memoryPage)
@@ -225,8 +253,10 @@ func buildMemoryAttributeColumns(points []*nativeObservation, members bool) []me
 	}
 	columns := make([]memoryAttributeColumn, 0, len(counts))
 	for key, count := range counts {
-		column := memoryAttributeColumn{name: key.name, isText: key.isText,
-			present: make([]uint64, (len(points)+63)/64), positions: make([]uint32, 0, count)}
+		column := memoryAttributeColumn{
+			name: key.name, isText: key.isText,
+			positions: make([]uint32, 0, count),
+		}
 		if key.isText {
 			column.texts = make([]string, 0, count)
 		} else {
@@ -238,7 +268,7 @@ func buildMemoryAttributeColumns(points []*nativeObservation, members bool) []me
 	for row, point := range points {
 		for _, a := range attrs(point) {
 			column := &columns[counts[memoryAttributeKey{a.name, a.isText}]]
-			column.present[row/64] |= uint64(1) << (row % 64)
+
 			column.positions = append(column.positions, uint32(row))
 			if a.isText {
 				column.texts = append(column.texts, a.text)
@@ -246,6 +276,9 @@ func buildMemoryAttributeColumns(points []*nativeObservation, members bool) []me
 				column.numbers = append(column.numbers, a.bits)
 			}
 		}
+	}
+	for i := range columns {
+		columns[i].compact(len(points))
 	}
 	slices.SortFunc(columns, func(a, b memoryAttributeColumn) int {
 		if c := cmp.Compare(a.name, b.name); c != 0 {
@@ -265,7 +298,7 @@ func buildMemoryAttributeColumns(points []*nativeObservation, members bool) []me
 func memoryAttributeBytes(columns []memoryAttributeColumn) int {
 	n := cap(columns) * int(unsafe.Sizeof(memoryAttributeColumn{}))
 	for _, c := range columns {
-		n += len(c.name) + 8*cap(c.present) + 4*cap(c.positions) + 8*cap(c.numbers) + 16*cap(c.texts)
+		n += len(c.name) + 8*cap(c.present) + 4*(cap(c.positions)+cap(c.rank)) + 8*cap(c.numbers) + 16*cap(c.texts)
 		for _, text := range c.texts {
 			n += len(text)
 		}
@@ -274,18 +307,10 @@ func memoryAttributeBytes(columns []memoryAttributeColumn) int {
 }
 
 func appendMemoryAttributes(dst []nativeAttr, columns []memoryAttributeColumn, row uint32) []nativeAttr {
-	for _, c := range columns {
-		if c.present[row/64]&(uint64(1)<<(row%64)) == 0 {
-			continue
+	for i := range columns {
+		if a, ok := columns[i].at(row); ok {
+			dst = append(dst, a)
 		}
-		at := sort.Search(len(c.positions), func(i int) bool { return c.positions[i] >= row })
-		a := nativeAttr{name: c.name, isText: c.isText}
-		if c.isText {
-			a.text = c.texts[at]
-		} else {
-			a.bits = c.numbers[at]
-		}
-		dst = append(dst, a)
 	}
 	return dst
 }
@@ -299,13 +324,29 @@ func (p *memoryPart) count() int {
 
 func (p *memoryPart) metadata(i int) Record {
 	r := &p.rows[i]
-	return Record{SeriesID: r.seriesID, Series: r.series, Time: r.time, CRS: r.crs}
+	return Record{SeriesID: r.index.id, Series: r.index.name, Time: r.time, CRS: r.crs}
+}
+
+// Borrow the page through the caller's part pin. A short-lived query never
+// copies unrelated attributes merely to select the latest Point.
+func (p *memoryPart) borrowed(i int) Record {
+	return p.rows[i].borrowed()
+}
+
+func (row *memoryPartRow) borrowed() Record {
+	r := Record{Series: row.index.name, SeriesID: row.index.id, Time: row.time, CRS: row.crs}
+	if len(row.page.x) != 0 {
+		r.native = &nativeObservation{pointPage: row.page, pointSlot: row.slot, wireFieldsBytes: row.wireFields}
+	} else {
+		r.native = row.page.scan
+	}
+	return r
 }
 
 func (p *memoryPart) record(i int) Record {
 	if page := p.rows[i].page; page.scan != nil || len(page.x) == 0 {
 		r := p.metadata(i)
-		r.native, r.Body = page.scan, page.body
+		r.native = page.scan
 		return r
 	}
 	return p.recordInto(i, new(memoryRecordScratch))
@@ -316,7 +357,7 @@ func (p *memoryPart) recordInto(i int, scratch *memoryRecordScratch) Record {
 	row := &p.rows[i]
 	page := row.page
 	if page.scan != nil || len(page.x) == 0 {
-		r.native, r.Body = page.scan, page.body
+		r.native = page.scan
 		return r
 	}
 	// Clear old string references even when the next row has fewer attributes.
@@ -340,7 +381,7 @@ func (p *memoryPart) findLSN(sequence uint64) (int, bool) {
 		return 0, false
 	}
 	i := sort.Search(len(p.byLSN), func(i int) bool { return p.lsn(p.byLSN[i]) >= sequence })
-	if i == len(p.byLSN) || p.lsn(p.byLSN[i]) != sequence {
+	if i == len(p.byLSN) || p.byLSN[i] < p.firstReadable || p.lsn(p.byLSN[i]) != sequence {
 		return 0, false
 	}
 	return p.byLSN[i], true
@@ -354,13 +395,17 @@ func (p *memoryPart) visitSeries(series string, mint, maxt int64, through uint64
 	wi := sort.Search(len(p.windows), func(i int) bool { return p.windows[i].window >= first })
 	for ; wi < len(p.windows) && p.windows[wi].window <= last; wi++ {
 		w := p.windows[wi]
+		if w.end <= p.firstReadable {
+			continue
+		}
+		w.start = max(w.start, p.firstReadable)
 		begin := w.start + sort.Search(w.end-w.start, func(i int) bool {
 			r := &p.rows[w.start+i]
-			return r.series > series || r.series == series && r.time >= mint
+			return r.index.name > series || r.index.name == series && r.time >= mint
 		})
 		for i := begin; i < w.end; i++ {
 			r := &p.rows[i]
-			if r.series != series || r.time > maxt {
+			if r.index.name != series || r.time > maxt {
 				break
 			}
 			if r.sequence <= through {
@@ -377,7 +422,7 @@ func compareMemoryKeys(aw int64, as string, at int64, an uint64, bw int64, bs st
 	if c := cmp.Compare(aw, bw); c != 0 {
 		return c
 	}
-	if c := cmp.Compare(as, bs); c != 0 {
+	if c := strings.Compare(as, bs); c != 0 {
 		return c
 	}
 	if c := cmp.Compare(at, bt); c != 0 {
@@ -387,6 +432,9 @@ func compareMemoryKeys(aw int64, as string, at int64, an uint64, bw int64, bs st
 }
 
 func (p *memoryPart) finishIndex() {
+	if p.windows == nil && len(p.rows) > 0 {
+		p.windows = make([]memoryPartWindow, 0, 1)
+	}
 	for i, r := range p.rows {
 		window := geoWindow(r.time)
 		if len(p.windows) == 0 || p.windows[len(p.windows)-1].window != window {
@@ -394,12 +442,14 @@ func (p *memoryPart) finishIndex() {
 		}
 		p.windows[len(p.windows)-1].end = i + 1
 	}
-	p.indexBytes = int(unsafe.Sizeof(*p)) + cap(p.rows)*int(unsafe.Sizeof(memoryPartRow{})) +
+	p.measureIndex()
+}
+
+func (p *memoryPart) measureIndex() {
+	p.indexBytes = p.localIndexBytes + int(unsafe.Sizeof(*p)) + cap(p.rows)*int(unsafe.Sizeof(memoryPartRow{})) +
 		cap(p.byLSN)*int(unsafe.Sizeof(int(0))) + cap(p.windows)*int(unsafe.Sizeof(memoryPartWindow{})) +
 		cap(p.pages)*int(unsafe.Sizeof((*memoryPage)(nil)))
-	for _, r := range p.rows {
-		p.indexBytes += len(r.crs)
-	}
+	// CRS strings belong to the schema or an immutable attribute page.
 	p.bytes = p.indexBytes
 	for _, page := range p.pages {
 		p.bytes += page.bytes
@@ -426,7 +476,14 @@ func mergeMemoryPartsMeasured(parts []*memoryPart, observe func(stage string, st
 	total := 0
 	positions := make([][]int, len(parts))
 	var heap []memoryMergeCursor
-	seen := make(map[*memoryPage]struct{})
+	maxPages := 0
+	for _, source := range parts {
+		if source != nil {
+			maxPages += len(source.pages)
+		}
+	}
+	p.pages = make([]*memoryPage, 0, maxPages)
+	seen := make(map[*memoryPage]struct{}, maxPages)
 	for i, part := range parts {
 		if part.count() == 0 {
 			continue
@@ -435,6 +492,8 @@ func mergeMemoryPartsMeasured(parts []*memoryPart, observe func(stage string, st
 			p.oldest = part.oldest
 		}
 		total += part.count()
+		p.logicalBytes += part.logicalBytes
+		p.localIndexBytes += part.localIndexBytes
 		positions[i] = make([]int, part.count())
 		heap = append(heap, memoryMergeCursor{part: i})
 		for _, page := range part.pages {
@@ -460,8 +519,8 @@ func mergeMemoryPartsMeasured(parts []*memoryPart, observe func(stage string, st
 			if lsnOrder {
 				return x.sequence < y.sequence
 			}
-			return compareMemoryKeys(geoWindow(x.time), x.series, x.time, x.sequence,
-				geoWindow(y.time), y.series, y.time, y.sequence) < 0
+			return compareMemoryKeys(geoWindow(x.time), x.index.name, x.time, x.sequence,
+				geoWindow(y.time), y.index.name, y.time, y.sequence) < 0
 		}
 		for i := len(heap)/2 - 1; i >= 0; i-- {
 			memoryHeapDown(heap, i, less)
@@ -511,4 +570,146 @@ func memoryHeapDown(heap []memoryMergeCursor, at int, less func(memoryMergeCurso
 		heap[at], heap[child] = heap[child], heap[at]
 		at = child
 	}
+}
+
+// Compare strings against one immutable pivot per store. Keys smaller than
+// the pivot sort by increasing common-prefix length, larger ones in the
+// opposite direction. The next seven bytes refine each group. A tie still
+// needs a full comparison, including strings containing zero bytes.
+func seriesOrder(pivot, name string) uint64 {
+	n := 0
+	end := min(127, len(pivot), len(name))
+	for n < end && pivot[n] == name[n] {
+		n++
+	}
+	var key [8]byte
+	switch {
+	case n == 127 || n == len(pivot):
+		key[0] = 127
+	case n == len(name) || name[n] < pivot[n]:
+		key[0] = byte(n)
+	default:
+		key[0] = byte(255 - n)
+	}
+	copy(key[1:], name[n:])
+	return binary.BigEndian.Uint64(key[:])
+}
+
+func compareSingleWindow(x, y *memoryPartRow) int {
+	if c := cmp.Compare(x.index.order, y.index.order); c != 0 {
+		return c
+	}
+	return compareMemoryKeys(0, x.index.name, x.time, x.sequence, 0, y.index.name, y.time, y.sequence)
+}
+
+// Monotone streams (including a single hot key) need no scratch or sort.
+func orderedWindow(pages []*headPage) bool {
+	var prev *memoryPartRow
+	for _, p := range pages {
+		for i := range p.rows {
+			v := &p.rows[i].value
+			if prev != nil && (prev.sequence >= v.sequence || compareSingleWindow(prev, v) > 0) {
+				return false
+			}
+			prev = v
+		}
+	}
+	return true
+}
+
+// Build both indexes from immutable append pages. Only sort the small positions.
+// The ordinary input is already in LSN order, so the reverse index is a scatter.
+func buildPagePart(pages []*headPage, total int, oldest time.Time, m *storeMetrics, allocations []*memoryPage, windows int) *memoryPart {
+	started := time.Now()
+	p := &memoryPart{
+		oldest: oldest, rows: make([]memoryPartRow, total), byLSN: make([]int, total),
+		pages: allocations, windows: make([]memoryPartWindow, 0, windows),
+	}
+	if windows == 1 && orderedWindow(pages) {
+		m.observeStorageStage("memory_build", "sort", started)
+		started = time.Now()
+		n := 0
+		for _, page := range pages {
+			for i := range page.rows {
+				v := &page.rows[i].value
+				p.rows[n] = *v
+				p.logicalBytes += v.payload
+				p.byLSN[n] = n
+				n++
+			}
+		}
+	} else {
+		started = p.sortPages(pages, windows == 1, m, started)
+	}
+	if windows == 1 && total > 0 {
+		p.windows = append(p.windows, memoryPartWindow{window: geoWindow(p.rows[0].time), end: total})
+		p.measureIndex()
+	} else {
+		p.finishIndex()
+	}
+	m.observeStorageStage("memory_build", "index", started)
+	return p
+}
+
+func (p *memoryPart) sortPages(pages []*headPage, single bool, m *storeMetrics, started time.Time) time.Time {
+	// The low bits address a page and its slot. The remaining high bits
+	// sort by the immutable lexical abbreviation. Collisions always use
+	// full keys. This scratch holds no pointers and needs eight bytes/row.
+	width := bits.Len64(uint64(len(pages))*locationRows - 1)
+	mask := uint64(1)<<width - 1
+	value := func(pos uint64) *memoryPartRow {
+		loc := pos & mask
+		return &pages[loc/locationRows].rows[loc%locationRows].value
+	}
+	order := make([]uint64, 0, len(p.rows))
+	dense := true
+	var first uint64
+	for j, page := range pages {
+		for i := range page.rows {
+			v := &page.rows[i].value
+			if len(order) == 0 {
+				first = v.sequence
+			}
+			if v.sequence-first != uint64(len(order)) {
+				dense = false
+			}
+			pos := uint64(j)*locationRows + uint64(i)
+			order = append(order, (v.index.order&^mask)|pos)
+			p.logicalBytes += v.payload
+		}
+	}
+	if single {
+		slices.Sort(order)
+		compare := func(a, b uint64) int { return compareSingleWindow(value(a), value(b)) }
+		for start := 0; start < len(order); {
+			end := start + 1
+			for end < len(order) && (order[start]^order[end])&^mask == 0 {
+				end++
+			}
+			if end > start+1 {
+				slices.SortFunc(order[start:end], compare)
+			}
+			start = end
+		}
+	} else {
+		slices.SortFunc(order, func(a, b uint64) int {
+			x, y := value(a), value(b)
+			return compareMemoryKeys(geoWindow(x.time), x.index.name, x.time, x.sequence, geoWindow(y.time), y.index.name, y.time, y.sequence)
+		})
+	}
+	m.observeStorageStage("memory_build", "sort", started)
+	started = time.Now()
+	for i, pos := range order {
+		v := value(pos)
+		p.rows[i] = *v
+		if dense {
+			p.byLSN[v.sequence-first] = i
+		} else {
+			p.byLSN[i] = i
+		}
+	}
+	if !dense {
+		slices.SortFunc(p.byLSN, func(a, b int) int { return cmp.Compare(p.rows[a].sequence, p.rows[b].sequence) })
+	}
+	return started
 }

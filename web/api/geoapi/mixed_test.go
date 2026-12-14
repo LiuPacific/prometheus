@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,8 +22,8 @@ import (
 
 	"github.com/prometheus/prometheus/geo"
 	"github.com/prometheus/prometheus/geo/expr"
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/geo/queryservice"
-	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -73,12 +72,21 @@ func mixedRequest(ctx context.Context, h http.Handler, text string, at time.Time
 
 func putCar(t *testing.T, store *geo.Store, at time.Time, id, gear string, speed, x, y float64) {
 	t.Helper()
-	body, err := proto.Marshal(&writepb.Observation{TimestampMs: proto.Int64(at.UnixMilli()), Geometry: &writepb.Observation_Point{Point: &writepb.Point{X: proto.Float64(x), Y: proto.Float64(y), Attrs: map[string]*writepb.Attribute{
-		"gear":  {Value: &writepb.Attribute_Text{Text: gear}},
-		"speed": {Value: &writepb.Attribute_Number{Number: speed}},
-	}}}})
+	obs := &geotest.Observation{TimestampMs: proto.Int64(at.UnixMilli()), Geometry: &geotest.PointGeometry{Point: &geotest.Point{X: proto.Float64(x), Y: proto.Float64(y), Attrs: map[string]*geotest.Attribute{
+		"gear":  {Value: &geotest.TextValue{Text: gear}},
+		"speed": {Value: &geotest.NumberValue{Number: speed}},
+	}}}}
+	raw, err := geotest.Marshal(&geotest.Request{Series: []*geotest.Series{{Labels: map[string]string{"__name__": "car_location", "car_id": id}, Observations: []*geotest.Observation{obs}}}})
 	require.NoError(t, err)
-	require.NoError(t, store.Write(t.Context(), []geo.Record{{Series: fmt.Sprintf(`{"__name__":"car_location","car_id":%q}`, id), Time: at.UnixMilli(), CRS: "OGC:CRS84", Body: body}}))
+	opts := geo.DefaultReceiverOptions()
+	opts.Metrics = carSchemas()
+	h, err := geo.NewReceiver(store, opts)
+	require.NoError(t, err)
+	req, err := geotest.HTTPRequest(raw)
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, 204, w.Code, w.Body.String())
 }
 
 func carSchemas() map[string]geo.MetricSchema {

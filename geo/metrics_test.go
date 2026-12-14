@@ -17,9 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -75,21 +73,18 @@ func TestGeoMetricsMixedCommitAndRecovery(t *testing.T) {
 	group := geoMetric(t, reg, "wal_group_observations").GetHistogram()
 	require.Equal(t, uint64(1), group.GetSampleCount())
 	require.Equal(t, 3., group.GetSampleSum())
-	actual, err := os.Stat(walStreamPath(filepath.Join(dir, "wal", walName(1)), 0))
+	actual, err := os.Stat(filepath.Join(dir, "wal", walName(1), laneName(0)))
 	require.NoError(t, err)
 	require.Equal(t, float64(actual.Size()), geoMetric(t, reg, "wal_group_bytes").GetHistogram().GetSampleSum())
-	require.Equal(t, float64(actual.Size()), geoMetric(t, reg, "wal_uncheckpointed_bytes").GetGauge().GetValue())
-	residentBytes := 0
-	for _, r := range rows {
-		residentBytes += headGrowth(0) + residentCharge(r)
-	}
+	require.Equal(t, float64(actual.Size()), geoMetric(t, reg, "wal_retained_bytes").GetGauge().GetValue())
+	residentBytes := s.budget.snapshot()[activeStage].held
 	require.Equal(t, float64(residentBytes), geoMetric(t, reg, "head_bytes", "state", "active").GetGauge().GetValue())
 	require.Zero(t, geoMetric(t, reg, "write_queue_bytes", "geometry", "multipoint").GetGauge().GetValue())
 	require.Equal(t, uint64(3), geoMetric(t, reg, "write_visibility_duration_seconds", "geometry", "multipoint").GetHistogram().GetSampleCount())
 
 	// A client can see an error even though another item in the same group became visible.
 	conflict, fresh := rows[0], rows[0]
-	conflict.Body = rows[1].Body
+	conflict.native = rows[1].native
 	fresh.Series = `{"__name__":"another"}`
 	require.ErrorIs(t, s.Write(t.Context(), []Record{conflict, fresh}), ErrConflict)
 	require.Equal(t, 2., counter("point", "new"))
@@ -102,7 +97,7 @@ func TestGeoMetricsMixedCommitAndRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, counter("point", "new"))
 	require.Zero(t, counter("multipoint", "new"))
-	require.Zero(t, geoMetric(t, reg, "wal_uncheckpointed_bytes").GetGauge().GetValue())
+	require.Zero(t, geoMetric(t, reg, "wal_retained_bytes").GetGauge().GetValue())
 	require.Positive(t, geoMetric(t, reg, "recovery_duration_seconds").GetGauge().GetValue())
 	require.Equal(t, uint64(1), geoMetric(t, reg, "checkpoint_duration_seconds").GetHistogram().GetSampleCount())
 	require.NoError(t, s.Write(t.Context(), rows))
@@ -148,26 +143,33 @@ func TestGeoMetricsRejectionsAndQueries(t *testing.T) {
 func TestGeoMetricsPendingSyncFailure(t *testing.T) {
 	rows := storageRecords(t)
 	opts := DefaultStoreOptions()
-	opts.WALWriters = 1 // Exercise the serial append interceptor.
+
 	reg := prometheus.NewPedanticRegistry()
 	opts.Registerer = reg
-	opts.QueueBytes = rows[1].size()
-	opts.GroupBytes = 1
+	opts.WALInflightGroups = 1
+	opts.WALBufferBytes = 1
 	s, err := Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	entered, release := make(chan struct{}), make(chan struct{})
 	failure := errors.New("injected append failure")
-	s.log = interceptAppend{s.log, func(uint64, []Record) error { close(entered); <-release; return failure }}
+	s.pipeline.beforeSync = func(uint64) error { close(entered); <-release; return failure }
 	done := make(chan error, 1)
 	go func() { done <- s.Write(t.Context(), rows[1:2]) }()
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no sync")
+	}
+	require.Positive(t, s.budget.snapshot()[inflightStage].held)
 	queueBytes := testutil.ToFloat64(s.metrics.scan.queueBytes)
 	waitCount := geoMetric(t, reg, "write_queue_wait_seconds", "geometry", "multipoint").GetHistogram().GetSampleCount()
-	err = s.Write(t.Context(), rows[1:2])
+	second := make(chan error, 1)
+	go func() { second <- s.Write(t.Context(), rows[1:2]) }()
+	require.Eventually(t, func() bool { return s.budget.snapshot()[queueStage].held > 0 }, time.Second, time.Millisecond)
 	close(release)
 	require.ErrorIs(t, <-done, failure)
-	require.ErrorIs(t, err, ErrBusy)
-	require.Equal(t, float64(rows[1].size()), queueBytes)
+	require.ErrorIs(t, <-second, failure)
+	require.Zero(t, queueBytes)
 	require.Equal(t, uint64(1), waitCount)
 	require.Zero(t, testutil.ToFloat64(s.metrics.scan.queueBytes))
 	require.Zero(t, testutil.ToFloat64(s.metrics.scan.newObservations))
@@ -180,17 +182,9 @@ func TestGeoMetricsDuringCheckpoint(t *testing.T) {
 	opts := DefaultStoreOptions()
 	opts.FlushInterval = 100 * time.Millisecond
 	opts.Registerer = prometheus.NewPedanticRegistry()
-	// One legal large MultiPoint fills its own small chunk.
-	var scan writepb.Observation
-	require.NoError(t, proto.Unmarshal(rows[1].Body, &scan))
-	for proto.Size(&scan) < headChunkPayload {
-		p := scan.GetMultipoint()
-		p.Points = append(p.Points, p.Points...)
-	}
-	var err error
-	rows[1].Body, err = proto.MarshalOptions{Deterministic: true}.Marshal(&scan)
-	require.NoError(t, err)
-	opts.HeadBytes = 1 << 20
+	opts.ActiveBufferBytes = 8 << 10
+	rows[1].native = &nativeObservation{scan: true, columns: testColumns(make([]nativePoint, 2048)...)}
+	opts.ActiveHeadBytes = 1 << 20
 	s, err := Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -208,16 +202,19 @@ func TestGeoMetricsDuringCheckpoint(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("small chunk did not reach publication")
 	}
-	// The frozen chunk has become a queryable part; its bytes remain charged
-	// while the independent disk builder is paused before publication.
+	// The staged index is already readable while WAL protects the unsynced output.
 	require.Zero(t, testutil.ToFloat64(s.metrics.frozen))
-	require.Positive(t, testutil.ToFloat64(s.metrics.memoryPartBytes))
-	require.Equal(t, 1., testutil.ToFloat64(s.metrics.memoryParts))
+	require.Zero(t, testutil.ToFloat64(s.metrics.memoryPartBytes))
+	require.Zero(t, testutil.ToFloat64(s.metrics.memoryParts))
+	got, err := s.Snapshot().Range(t.Context(), rows[1].Series, rows[1].Time, rows[1].Time)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.True(t, recordsEqual(rows[1], got[0]))
 	require.Zero(t, testutil.ToFloat64(s.metrics.active))
 	pending := testutil.ToFloat64(s.metrics.walBytes)
 	require.Positive(t, pending)
 	require.NoError(t, s.Write(t.Context(), rows[:1]))
-	require.Equal(t, float64(headGrowth(0)+residentCharge(rows[0])), testutil.ToFloat64(s.metrics.active))
+	require.Equal(t, float64(s.budget.snapshot()[activeStage].held), testutil.ToFloat64(s.metrics.active))
 	all := testutil.ToFloat64(s.metrics.walBytes)
 	require.Greater(t, all, pending)
 	resume()
@@ -225,4 +222,156 @@ func TestGeoMetricsDuringCheckpoint(t *testing.T) {
 	// Publishing a chunk can release Head memory while its WAL segment is still open.
 	require.Equal(t, 1., testutil.ToFloat64(s.metrics.flushed))
 	require.GreaterOrEqual(t, testutil.ToFloat64(s.metrics.walBytes), all-pending)
+}
+
+func TestActiveAgeWhileFrozenIsFull(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	o := testOptions("memory")
+	o.Registerer = reg
+	o.BackgroundConcurrency, o.FlushConcurrency = 1, 1
+	o.ActiveBufferBytes, o.FrozenHeadBytes = 1, 1
+	o.MemoryPartsBytes, o.MemoryPartTargetBytes, o.MemoryPartMaxBytes, o.MemoryPartsFlushBytes = 1, 1, 1, 1
+	s, err := Open(t.TempDir(), o)
+	require.NoError(t, err)
+	defer s.Close()
+	entered, gate := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	hold := sync.OnceFunc(func() { close(entered); <-gate })
+	s.storage.afterSealStep = func(step string) {
+		if step == "flush-build" {
+			hold()
+		}
+	}
+	require.NoError(t, s.Write(t.Context(), []Record{testPoint("one", 1, 1)}))
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing disk build")
+	}
+	require.NoError(t, s.Write(t.Context(), []Record{testPoint("two", 1, 2)}))
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(s.metrics.queue.WithLabelValues("frozen")) == 1 && testutil.ToFloat64(s.metrics.age.WithLabelValues("active")) > 0
+	}, time.Second, 5*time.Millisecond)
+	require.Equal(t, 2.0, testutil.ToFloat64(s.metrics.activeRows))
+	require.Zero(t, testutil.ToFloat64(s.metrics.frozenRows))
+	release()
+	require.NoError(t, s.Drain(t.Context()))
+	require.Positive(t, geoMetric(t, reg, "stage_wait_seconds", "stage", "frozen").GetHistogram().GetSampleSum())
+	require.Zero(t, testutil.ToFloat64(s.metrics.age.WithLabelValues("active")))
+	require.Zero(t, testutil.ToFloat64(s.metrics.queue.WithLabelValues("frozen")))
+}
+
+// Starting a flush early should not be reported as running out of Part
+// capacity. Hold the only worker and vary only the count limit.
+func TestPartWaitAttribution(t *testing.T) {
+	for _, tc := range []struct {
+		count int
+		wait  string
+	}{
+		{32, "background"},
+		{1, "memory_parts"},
+	} {
+		t.Run(tc.wait, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			o := testOptions("memory")
+			o.Registerer = reg
+			o.BackgroundConcurrency, o.FlushConcurrency = 1, 1
+			o.ActiveBufferBytes, o.MemoryPartTargetBytes, o.MemoryPartsFlushBytes = 1, 1, 1
+			o.MemoryPartsTargetCount, o.MemoryPartsMaxCount = 1, tc.count
+			s, err := Open(t.TempDir(), o)
+			require.NoError(t, err)
+			defer s.Close()
+			entered, gate := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			hold := sync.OnceFunc(func() { close(entered); <-gate })
+			s.storage.afterSealStep = func(step string) {
+				if step == "flush-build" {
+					hold()
+				}
+			}
+			require.NoError(t, s.Write(t.Context(), []Record{testPoint("one", 1, 1)}))
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing disk build")
+			}
+			require.NoError(t, s.Write(t.Context(), []Record{testPoint("two", 1, 2)}))
+			require.Eventually(t, func() bool {
+				return testutil.ToFloat64(s.metrics.queue.WithLabelValues("frozen")) == 1 && testutil.ToFloat64(s.metrics.frozenRows) == 1
+			}, time.Second, 5*time.Millisecond)
+			release()
+			require.NoError(t, s.Drain(t.Context()))
+			wait := func(stage string) float64 {
+				return geoMetric(t, reg, "stage_wait_seconds", "stage", stage).GetHistogram().GetSampleSum()
+			}
+			require.Positive(t, wait(tc.wait))
+			// A full Part slot becomes free at handoff; the same worker
+			// may still be publishing it when the next build is due.
+			if tc.count > 1 {
+				require.Zero(t, wait("memory_parts"))
+			}
+		})
+	}
+}
+
+// Keep the publication lock shared after the durable direct flush. Readers
+// still see the old LSN, and the request must not have a successful receipt.
+func TestDirectDurableVisibility(t *testing.T) {
+	for _, mode := range []string{"wal", "memory"} {
+		t.Run(mode, func(t *testing.T) {
+			o := testOptions(mode)
+			o.Registerer = prometheus.NewRegistry()
+			o.ActiveHeadBytes, o.ActiveBufferBytes = 1, 1
+			s, err := Open(t.TempDir(), o)
+			require.NoError(t, err)
+			defer s.Close()
+			entered, gate := make(chan struct{}), make(chan struct{})
+			unlock := sync.OnceFunc(func() { close(gate) })
+			defer unlock()
+			hold := sync.OnceFunc(func() { close(entered); <-gate })
+			s.storage.afterSealStep = func(event string) {
+				if event == "flush-before-publish" {
+					hold()
+				}
+			}
+			m := s.metrics
+			done := queuePoint(t, s, "direct", 7, 5)
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing direct publication")
+			}
+			previous := s.Snapshot()
+			require.Zero(t, previous.lsn)
+			require.Zero(t, testutil.ToFloat64(m.directDurable))
+			func() {
+				s.indexMu.RLock()
+				defer s.indexMu.RUnlock()
+				unlock()
+				require.Eventually(t, func() bool {
+					return testutil.ToFloat64(m.directDurable) == 1
+				}, 3*time.Second, time.Millisecond)
+				require.Zero(t, s.last)
+				require.Zero(t, testutil.ToFloat64(m.unpublished))
+				require.Zero(t, testutil.ToFloat64(m.persisted.WithLabelValues("direct")))
+				if mode == "wal" {
+					require.Equal(t, 1., testutil.ToFloat64(m.syncedPending))
+				}
+				noReceipt(t, done)
+			}()
+			require.NoError(t, awaitWrite(t, done))
+			require.Zero(t, testutil.ToFloat64(m.syncedPending))
+			require.Zero(t, testutil.ToFloat64(m.directDurable))
+			require.Equal(t, 1., testutil.ToFloat64(m.persisted.WithLabelValues("direct")))
+			got, err := previous.Range(t.Context(), "direct", 0, 10)
+			require.NoError(t, err)
+			require.Empty(t, got)
+			got, err = s.Snapshot().Range(t.Context(), "direct", 0, 10)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.True(t, recordsEqual(got[0], testPoint("direct", 7, 5)))
+		})
+	}
 }

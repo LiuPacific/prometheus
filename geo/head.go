@@ -8,120 +8,52 @@ import (
 	"unsafe"
 )
 
-const (
-	headChunkRows    = 64
-	headChunkPayload = 16 << 10
-)
-
 // residentRow is an immutable observation with its assigned publication sequence.
 type residentRow struct {
 	lsn    uint64
 	record Record
 }
 
-// Account for the resident map entry and its allocator overhead. Labels are
-// interned at publication and accounted in the series dictionary.
-func residentCharge(r Record) int {
-	return int(unsafe.Sizeof(r)) + 40 + len(r.Body) + len(r.CRS) + r.nativeBytes()
+// A location is part of a shared append page. The coordinator owns links
+// while in Head. The optional query cache can reuse them after retirement.
+// A builder reads the immutable value, never the links or the summary.
+type headRow struct {
+	value        memoryPartRow
+	older, newer *headRow
 }
 
-func (s *Store) residentRecord(lsn uint64) (Record, bool) {
-	s.indexMu.RLock()
-	defer s.indexMu.RUnlock()
-	if row, ok := s.resident[lsn]; ok {
-		return row, true
-	}
-	for _, part := range s.parts {
-		if i, ok := part.part.findLSN(lsn); ok {
-			return part.part.record(i), true
-		}
-	}
-	return Record{}, false
-}
+// The directory has one entry per group of LSNs, including groups spanning
+// several writes. No individual observation needs a resident hash entry.
+const locationRows = 256
 
-type rowPin struct {
-	readers int
-	retired int
-}
-
-// A query may keep using an immutable row while its page moves to disk. Its
-// payload stays charged to the Head until the last local reader releases it.
-func (s *Store) pinResident(n uint64) (Record, func(), bool) {
-	s.indexMu.Lock()
-	r, ok := s.resident[n]
-	if !ok {
-		return s.pinMemoryPart(n) // Releases indexMu on both paths.
-	}
-	if ss := s.summaries[r.Series]; ss != nil && ss.latestLSN == n {
-		ss.lastRead = n
-	}
-	if s.pinned == nil {
-		s.pinned = make(map[uint64]*rowPin)
-	}
-	pin := s.pinned[n]
-	if pin == nil {
-		pin = &rowPin{}
-		s.pinned[n] = pin
-	}
-	pin.readers++
-	s.indexMu.Unlock()
-	return r, func() {
-		s.indexMu.Lock()
-		defer s.indexMu.Unlock()
-		pin.readers--
-		if pin.readers == 0 {
-			delete(s.pinned, n)
-			if pin.retired != 0 {
-				s.retiredBytes.Add(-int64(pin.retired))
-				s.signal()
-			}
-		}
-	}, true
-}
-
-func (s *Store) latestCandidate(series string, at int64, through uint64) (blockKey, bool) {
-	s.indexMu.RLock()
-	defer s.indexMu.RUnlock()
-	ss := s.summaries[series]
-	if ss == nil || ss.latestLSN > through || ss.maxTime > at {
-		return blockKey{}, false
-	}
-	return blockKey{time: ss.maxTime, lsn: ss.latestLSN}, true
-}
-
-type headKey struct {
-	time int64
-	lsn  uint64
-}
-
-// The first key lives in the chunk. The remaining pages have capacities
-// 1, 2, 4, 8, 16 and 32, so readers never retain a copy during growth.
 type headPage struct {
-	prev *headPage
-	keys []headKey
+	rows                         []headRow
+	first                        uint64
+	window                       int64
+	born, readyAt                time.Time
+	prev, next                   *headPage
+	prevLSN, nextLSN             *headPage
+	unflushedPrev, unflushedNext *headPage
+	buffer                       *writeBuffer
+	charge, payload, logical     int
+	stage                        stage
+	nextBuffer                   *headPage
 }
 
-type headChunk struct {
-	readyAt                      time.Time
-	owner                        *seriesSummary
-	older, newer                 *headChunk // Same series, including frozen chunks.
-	prev, next                   *headChunk // Active LRU or ready queue.
-	bornPrev, bornNext           *headChunk // Active chunks in first-LSN order.
-	unflushedPrev, unflushedNext *headChunk // All unpersisted chunks in creation order.
-	page                         *headPage
-	first                        headKey
-	window, mint, maxt           int64
-	count, encoded, charge       int
-	frozen                       bool
-	born                         time.Time
+// A shared buffer owns consecutive pages for one routing class. Sealing a
+// buffer and changing index pages are independent operations.
+type writeBuffer struct {
+	first, last *headPage
+	born        time.Time
+	bytes, rows int
 }
 
-type chunkList struct {
-	first, last *headChunk
+type pageList struct {
+	first, last *headPage
 	length      int
 }
 
-func (l *chunkList) add(c *headChunk) {
+func (l *pageList) add(c *headPage) {
 	c.prev, c.next = l.last, nil
 	if l.last == nil {
 		l.first = c
@@ -132,7 +64,7 @@ func (l *chunkList) add(c *headChunk) {
 	l.length++
 }
 
-func (l *chunkList) remove(c *headChunk) {
+func (l *pageList) remove(c *headPage) {
 	if c.prev == nil {
 		l.first = c.next
 	} else {
@@ -147,57 +79,70 @@ func (l *chunkList) remove(c *headChunk) {
 	l.length--
 }
 
-// Chunk and page charges round the structs up to an allocation class. A
-// frozen batch also needs one diskChunk and one pointer per chunk, and an
-// LSN per row. Reserve those slots up front, including allocator rounding.
 const (
-	headBaseBytes = (int(unsafe.Sizeof(headChunk{}))+31)/32*32 + 2*(int(unsafe.Sizeof(diskChunk{}))+8)
-	headPageBytes = (int(unsafe.Sizeof(headPage{})) + 15) / 16 * 16
+	headBaseBytes = int(unsafe.Sizeof(headPage{})) + int(unsafe.Sizeof(writeBuffer{})) + 64
+	headRowBytes  = int(unsafe.Sizeof(headRow{}))
 )
 
-func headGrowth(n int) int {
-	if n == 0 {
-		return headBaseBytes + 16
-	}
-	if n&(n-1) == 0 {
-		return 16 + headPageBytes + int(unsafe.Sizeof(headKey{}))*n
-	}
-	return 16
-}
-
-func (c *headChunk) each(visit func(headKey) error) error {
-	if err := visit(c.first); err != nil {
-		return err
-	}
-	for p := c.page; p != nil; p = p.prev {
-		for _, k := range p.keys {
-			if err := visit(k); err != nil {
-				return err
-			}
+func (s *Store) headRecord(n uint64) (Record, *memoryPage, bool) {
+	for c := s.locations[n/locationRows]; c != nil; c = c.prevLSN {
+		if i := n - c.first; i < uint64(len(c.rows)) {
+			v := &c.rows[i].value
+			return v.borrowed(), v.page, true
 		}
 	}
-	return nil
+	return Record{}, nil, false
 }
 
-// Callers hold indexMu until they have copied the keys they need. No reader
-// references escape, so removing a published chunk returns its entire charge.
+func (s *Store) residentRecord(n uint64) (Record, bool) {
+	s.indexMu.RLock()
+	defer s.indexMu.RUnlock()
+	if r, _, ok := s.headRecord(n); ok {
+		return r, true
+	}
+	for _, part := range s.parts {
+		if i, ok := part.part.findLSN(n); ok {
+			return part.part.borrowed(i), true
+		}
+	}
+	return Record{}, false
+}
+
+func (s *Store) latestCandidate(series string, at int64, through uint64) (blockKey, bool) {
+	s.indexMu.RLock()
+	defer s.indexMu.RUnlock()
+	ss := s.summaries[series]
+	if ss == nil || ss.id > through {
+		return blockKey{}, false
+	}
+	if ss.latestLSN <= through && ss.maxTime <= at {
+		return blockKey{time: ss.maxTime, lsn: ss.latestLSN}, true
+	}
+	if s.opts.QueryCacheBytes != 0 {
+		b := s.budget
+		b.mu.Lock()
+		n := b.recent.exact(ss.id, at, through)
+		b.mu.Unlock()
+		if n != 0 {
+			return blockKey{time: at, lsn: n}, true
+		}
+	}
+	return blockKey{}, false
+}
+
+// Readers hold indexMu while collecting keys. Only entries from the requested
+// series are traversed, even in a mixed-schema buffer.
 func (s *Store) visitHeadRows(series string, mint, maxt int64, through uint64, visit func(int64, uint64) error) error {
 	ss := s.summaries[series]
 	if ss == nil {
 		return nil
 	}
-	for c := ss.head; c != nil; c = c.older {
-		if c.first.lsn > through || c.maxt < mint || c.mint > maxt {
-			continue
-		}
-		err := c.each(func(k headKey) error {
-			if k.time >= mint && k.time <= maxt && k.lsn <= through {
-				return visit(k.time, k.lsn)
+	for h := ss.head; h != nil; h = h.older {
+		r := &h.value
+		if r.time >= mint && r.time <= maxt && r.sequence <= through {
+			if err := visit(r.time, r.sequence); err != nil {
+				return err
 			}
-			return nil
-		})
-		if err != nil {
-			return err
 		}
 	}
 	for _, part := range s.parts {
@@ -208,129 +153,192 @@ func (s *Store) visitHeadRows(series string, mint, maxt int64, through uint64, v
 	return nil
 }
 
-func (s *Store) freeze(c *headChunk) {
-	s.active.remove(c)
-	if c.bornPrev == nil {
-		s.oldest = c.bornNext
-	} else {
-		c.bornPrev.bornNext = c.bornNext
-	}
-	if c.bornNext == nil {
-		s.youngest = c.bornPrev
-	} else {
-		c.bornNext.bornPrev = c.bornPrev
-	}
-	c.bornPrev, c.bornNext = nil, nil
-	c.frozen = true
-	c.readyAt = time.Now()
-	if s.ready.length == 0 {
-		s.readySince = c.readyAt
-	}
-	s.ready.add(c)
-	s.readyRows += c.count
-	s.readyBytes += c.charge
-	s.activeBytes -= c.charge
-	s.frozenBytes += c.charge
-}
-
-func (s *Store) addHead(ss *seriesSummary, k headKey, w int64, encoded, resident int) {
-	c := ss.head
-	if c == nil || c.frozen || c.window != w || (c.count != 0 && encoded >= headChunkPayload) {
-		if c != nil && !c.frozen {
-			s.freeze(c)
-		}
-		c = &headChunk{born: time.Now(), owner: ss, older: ss.head, first: k, window: w, mint: k.time, maxt: k.time, bornPrev: s.youngest}
-		if s.metrics != nil {
-			c.unflushedPrev = s.newestUnflushed
-			if s.newestUnflushed == nil {
-				s.oldestUnflushed = c
-			} else {
-				s.newestUnflushed.unflushedNext = c
-			}
-			s.newestUnflushed = c
-		}
-		if ss.head != nil {
-			ss.head.newer = c
-		}
-		ss.head = c
-		if s.youngest != nil {
-			s.youngest.bornNext = c
-		} else {
-			s.oldest = c
-		}
-		s.youngest = c
-	} else {
-		s.active.remove(c)
-		if c.count&(c.count-1) == 0 {
-			c.page = &headPage{prev: c.page, keys: make([]headKey, 0, c.count)}
-		}
-		c.page.keys = append(c.page.keys, k)
-		c.mint, c.maxt = min(c.mint, k.time), max(c.maxt, k.time)
-	}
-	s.active.add(c)
-	charge := headGrowth(c.count) + resident
-	c.charge += charge
-	s.activeBytes += charge
-	c.count++
-	c.encoded += encoded
-	if c.count == headChunkRows || c.encoded >= headChunkPayload || w < s.window {
-		s.freeze(c)
-	}
-}
-
-type headCursor struct {
-	window         int64
-	count, encoded int
-}
-
-// Count the pages and chunk headers this commit would allocate. This also
-// accounts for repeated writes to one series within a single WAL group.
-func (s *Store) fittingRows(rows []Record) int {
-	left := s.opts.HeadBytes - s.usedHeadBytes()
-	// A new chunk and a 32-key page are the two largest allocations.
-	// Most groups fit even this upper bound and need no simulation.
-	worst := max(headGrowth(0), headGrowth(headChunkRows/2))
-	upper := 0
-	for _, r := range rows {
-		upper += residentCharge(r) + worst
-		if upper > left {
-			break
-		}
-	}
-	if upper <= left {
-		return len(rows)
-	}
-	cursors := make(map[uint64]headCursor, len(rows))
-	window := s.window
-	if !s.haveWindow {
-		window = geoWindow(rows[0].Time)
-	}
-	for i, r := range rows {
-		w := geoWindow(r.Time)
-		c, ok := cursors[r.SeriesID]
-		if !ok {
-			if ss := s.summaries[r.Series]; ss != nil && ss.head != nil && !ss.head.frozen {
-				h := ss.head
-				c = headCursor{h.window, h.count, h.encoded}
-			}
-		}
-		sz := recordPayloadSize(r)
-		if c.window != w || w < window || sz >= headChunkPayload {
-			c = headCursor{window: w}
-		}
-		left -= headGrowth(c.count) + residentCharge(r)
-		if left < 0 {
+// A page ends at a location boundary, a window switch or the end of the
+// accepted prefix. The same walk is used for admission and construction.
+func pageLength(first uint64, rows []Record) int {
+	n := min(len(rows), locationRows-int(first%locationRows))
+	w := geoWindow(rows[0].Time)
+	for i := 1; i < n; i++ {
+		if geoWindow(rows[i].Time) != w {
 			return i
 		}
-		c.count++
-		c.encoded += sz
-		window = max(window, w)
-		if c.count == headChunkRows || c.encoded >= headChunkPayload || w < window {
-			c.count, c.encoded = 0, 0
-		}
-		cursors[r.SeriesID] = c
 	}
-	return len(rows)
+	return n
+}
+
+// Prepare the immutable read source before entering the publication lock.
+func preparePages(first uint64, rows []Record, items []*item) []*headPage {
+	pages := make([]*headPage, 0, 1+len(rows)/locationRows)
+	for len(rows) > 0 {
+		n := pageLength(first, rows)
+		c := &headPage{first: first, window: geoWindow(rows[0].Time), rows: make([]headRow, n), charge: headBaseBytes}
+		var prev *memoryPage
+		for j, r := range rows[:n] {
+			// Both slices follow admission order. Only new observations
+			// have a prepared location and a future LSN.
+			for !items[0].fresh {
+				items = items[1:]
+			}
+			if ss := items[0].summary; ss != nil {
+				c.rows[j].value.index = &ss.seriesIndex
+			}
+			items = items[1:]
+			v := &c.rows[j].value
+			v.time, v.crs, v.sequence = r.Time, r.CRS, first+uint64(j)
+			page := r.page
+			if r.pointStorage() != nil {
+				v.slot, v.wireFields = r.native.pointSlot, r.native.wireFieldsBytes
+			}
+			v.payload = recordPayloadSize(r)
+			c.logical += v.payload
+			v.page = page
+			if page != prev {
+				c.payload += page.bytes
+				prev = page
+			}
+			c.charge += headRowBytes
+		}
+		pages = append(pages, c)
+		first += uint64(n)
+		rows = rows[n:]
+	}
+	return pages
+}
+
+func (s *Store) attachPage(c *headPage, now time.Time, rows []Record) {
+	s.advanceWindow(c.window)
+	b := &s.currentBuffer
+	if c.window < s.window {
+		b = s.lateBuffers[c.window]
+		if b == nil {
+			b = &writeBuffer{}
+			s.lateBuffers[c.window] = b
+		}
+	}
+	if b.rows != 0 && b.bytes+c.charge+c.payload > s.bufferTarget() {
+		s.seal(b, "capacity")
+	}
+	c.born, c.buffer, c.stage = now, b, activeStage
+	if c.window < s.window {
+		s.lateBuffers[c.window] = b
+	}
+	if b.rows == 0 {
+		b.born = now
+		b.first = c
+	} else {
+		b.last.nextBuffer = c
+	}
+	b.last = c
+	b.rows += len(c.rows)
+	b.bytes += c.charge + c.payload
+	slot := c.first / locationRows
+	c.prevLSN = s.locations[slot]
+	if c.prevLSN != nil {
+		c.prevLSN.nextLSN = c
+	}
+	s.locations[slot] = c
+	c.unflushedPrev = s.newestUnflushed
+	if s.newestUnflushed == nil {
+		s.oldestUnflushed = c
+	} else {
+		s.newestUnflushed.unflushedNext = c
+	}
+	s.newestUnflushed = c
+	s.active.add(c)
+	s.activeRows += len(c.rows)
+	for j := range c.rows {
+		e := &c.rows[j]
+		v := &e.value
+		ss := v.index
+		if ss == nil {
+			ss = &s.updateSummary(v.sequence, rows[j]).seriesIndex
+			v.index = ss
+		} else {
+			ss.observe(v.time, v.sequence)
+		}
+		e.older = ss.head
+		if e.older != nil {
+			e.older.newer = e
+		}
+		ss.head = e
+		if len(s.history.keys) > 0 {
+			s.noteHistoricalCommit(Record{SeriesID: ss.id, Time: v.time}, v.sequence)
+		}
+	}
+	s.last = c.first + uint64(len(c.rows)) - 1
+	if b.bytes >= s.bufferTarget() {
+		s.seal(b, "capacity")
+	}
+}
+
+func (s *Store) bufferTarget() int { return s.opts.ActiveBufferBytes }
+
+// Each locator page owns a reference per run, not a bitmap or map per row.
+func (c *headPage) reference(b *ledger, add, drop stage) {
+	var previous *memoryPage
+	for j := range c.rows {
+		pg := c.rows[j].value.page
+		if pg == previous {
+			continue
+		}
+		previous = pg
+		if add != noStage {
+			pg.share.add(b, add, pg.bytes, 1)
+		}
+		if drop != noStage {
+			pg.share.drop(b, drop, pg.bytes, 1)
+		}
+	}
+}
+
+// A sealed page that cannot enter F stays charged to A. It is already
+// eligible for a build or disk flush directly from the sealed source.
+func (s *Store) freezePage(c *headPage) {
+	if c.stage != activeStage {
+		return
+	}
+	b := s.budget
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c.reference(b, frozenStage, noStage)
+	if c.charge > b.accounts[frozenStage].left() {
+		c.reference(b, noStage, frozenStage)
+		return
+	}
+	c.reference(b, noStage, activeStage)
+	b.private(activeStage, -c.charge)
+	b.private(frozenStage, c.charge)
+	b.commit(activeStage, frozenStage)
+	c.stage = frozenStage
+	s.activeRows -= len(c.rows)
+	s.frozenRows += len(c.rows)
+}
+
+func (s *Store) seal(buf *writeBuffer, reason string) {
+	if buf.rows == 0 {
+		return
+	}
+	now := time.Now()
+	if buf != &s.currentBuffer {
+		delete(s.lateBuffers, buf.first.window)
+	}
+	if s.metrics != nil {
+		s.metrics.observeFreeze(reason, buf.bytes, buf.rows, now.Sub(buf.born))
+	}
+	for c := buf.first; c != nil; {
+		next := c.nextBuffer
+		s.active.remove(c)
+		c.readyAt, c.buffer, c.nextBuffer = now, nil, nil
+		if s.ready.length == 0 {
+			s.readySince = now
+		}
+		s.ready.add(c)
+		s.readyRows += len(c.rows)
+		s.readyBytes += c.charge + c.payload
+		s.freezePage(c)
+		c = next
+	}
+	*buf = writeBuffer{}
 }
 
 func (s *Store) advanceWindow(w int64) {
@@ -341,66 +349,79 @@ func (s *Store) advanceWindow(w int64) {
 	if w <= s.window {
 		return
 	}
+	s.seal(&s.currentBuffer, "window")
 	s.window = w
 	s.compact = true
-	for c := s.active.first; c != nil; {
-		next := c.next
-		if c.window < w {
-			s.freeze(c)
-		}
-		c = next
-	}
 }
 
-// Freeze the oldest active pages up to the cutoff; shutdown includes every page.
 func (s *Store) freezeThrough(cutoff time.Time) {
-	s.indexMu.Lock()
-	defer s.indexMu.Unlock()
-	for s.oldest != nil && (cutoff.IsZero() || !s.oldest.born.After(cutoff)) {
-		s.freeze(s.oldest)
-	}
-}
-
-// Only the latest native observation that was actually read qualifies for
-// retention after a successful flush. The writer evicts it on replacement
-// or pressure. Large scans can use their disk locator immediately.
-func (s *Store) keepHot(n uint64) bool {
-	r := s.resident[n]
-	if r.native == nil {
-		return false
-	}
-	charge := residentCharge(r) + 32
-	limit := s.opts.HeadBytes / 32
-	if charge > limit {
-		return false
-	}
-	if s.hot == nil {
-		s.hot = make(map[uint64]int)
-	}
-	if charge > limit-s.hotBytes {
-		for old := range s.hot {
-			s.dropHot(old)
-		}
-	}
-	s.hot[n] = charge
-	s.hotBytes += charge
-	return true
-}
-
-func (s *Store) dropHot(n uint64) {
-	charge, ok := s.hot[n]
-	if !ok {
+	// Only the coordinator changes the active list. A timer with no
+	// eligible page must not queue behind readers or block new snapshots.
+	if first := s.active.first; first == nil || (!cutoff.IsZero() && first.born.After(cutoff)) {
 		return
 	}
-	delete(s.hot, n)
-	s.hotBytes -= charge
-	s.evictResident(n)
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	for c := s.active.first; c != nil && (cutoff.IsZero() || !c.born.After(cutoff)); c = s.active.first {
+		reason := "age"
+		if cutoff.IsZero() {
+			reason = "drain"
+			if s.draining {
+				reason = "close"
+			}
+		}
+		s.seal(c.buffer, reason)
+	}
 }
 
-func (s *Store) evictResident(n uint64) {
-	if pin := s.pinned[n]; pin != nil {
-		pin.retired = residentCharge(s.resident[n])
-		s.retiredBytes.Add(int64(pin.retired))
+func (s *Store) removeHeadPages(pages []*headPage) {
+	for _, c := range pages {
+		if c.unflushedPrev == nil {
+			s.oldestUnflushed = c.unflushedNext
+		} else {
+			c.unflushedPrev.unflushedNext = c.unflushedNext
+		}
+		if c.unflushedNext == nil {
+			s.newestUnflushed = c.unflushedPrev
+		} else {
+			c.unflushedNext.unflushedPrev = c.unflushedPrev
+		}
+		if c.nextLSN == nil {
+			if c.prevLSN == nil {
+				delete(s.locations, c.first/locationRows)
+			} else {
+				s.locations[c.first/locationRows] = c.prevLSN
+			}
+		} else {
+			c.nextLSN.prevLSN = c.prevLSN
+		}
+		if c.prevLSN != nil {
+			c.prevLSN.nextLSN = c.nextLSN
+		}
+		for j := range c.rows {
+			e := &c.rows[j]
+			e.unlink()
+		}
+		if c.stage == activeStage {
+			s.activeRows -= len(c.rows)
+		} else {
+			s.frozenRows -= len(c.rows)
+		}
+		b := s.budget
+		b.private(c.stage, -c.charge)
+		target := b.retainRecent(c)
+		c.reference(b, target, c.stage)
+		c.stage = target
 	}
-	delete(s.resident, n)
+}
+
+func (e *headRow) unlink() {
+	if e.newer == nil {
+		e.value.index.head = e.older
+	} else {
+		e.newer.older = e.older
+	}
+	if e.older != nil {
+		e.older.newer = e.newer
+	}
 }

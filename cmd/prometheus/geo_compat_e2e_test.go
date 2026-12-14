@@ -22,6 +22,7 @@ import (
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/geo/writepb"
 	"github.com/prometheus/prometheus/prompb"
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
@@ -31,7 +32,7 @@ import (
 const (
 	compatGeoPath = "/api/geo/v1/write"
 	compatRWPath  = "/api/v1/write"
-	compatGeoType = "application/x-protobuf; proto=geoprometheus.write.v1.Request"
+	compatGeoType = "application/x-protobuf; proto=geoprometheus.write.v2.Request"
 	compatV1Type  = "application/x-protobuf;proto=prometheus.WriteRequest"
 	compatV2Type  = "application/x-protobuf;proto=io.prometheus.write.v2.Request"
 )
@@ -52,13 +53,13 @@ func compatWrite(ctx context.Context, api geoTestAPI, path, typ string, raw []by
 }
 
 func compatGeoBatch(ms int64) ([]byte, error) {
-	point := &writepb.Point{X: proto.Float64(121.47), Y: proto.Float64(31.23)}
-	return proto.Marshal(&writepb.Request{Series: []*writepb.Series{
-		{Labels: map[string]string{"__name__": "vehicle_position", "fleet": "east", "vehicle_id": "42"}, Observations: []*writepb.Observation{{
-			TimestampMs: &ms, Geometry: &writepb.Observation_Point{Point: point},
+	point := &geotest.Point{X: proto.Float64(121.47), Y: proto.Float64(31.23)}
+	return geotest.Marshal(&geotest.Request{Series: []*geotest.Series{
+		{Labels: map[string]string{"__name__": "vehicle_position", "fleet": "east", "vehicle_id": "42"}, Observations: []*geotest.Observation{{
+			TimestampMs: &ms, Geometry: &geotest.PointGeometry{Point: point},
 		}}},
-		{Labels: map[string]string{"__name__": "fire_hotspots", "region": "forest_17"}, Observations: []*writepb.Observation{{
-			TimestampMs: &ms, Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: []*writepb.Point{point, point, point}}},
+		{Labels: map[string]string{"__name__": "fire_hotspots", "region": "forest_17"}, Observations: []*geotest.Observation{{
+			TimestampMs: &ms, Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{Points: []*geotest.Point{point, point, point}}},
 		}}},
 	}})
 }

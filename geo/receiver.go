@@ -5,6 +5,7 @@ package geo
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -21,14 +22,13 @@ import (
 
 	"github.com/golang/snappy"
 	"github.com/prometheus/common/model"
-	"google.golang.org/protobuf/encoding/protowire"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/prometheus/prometheus/geo/writepb"
+	v2 "github.com/prometheus/prometheus/geo/writepb/v2"
 )
 
 const (
-	messageName = "geoprometheus.write.v1.Request"
+
 	// AcknowledgedHeader counts all confirmed input observations, including retries.
 	AcknowledgedHeader = writepb.AcknowledgedHeader
 )
@@ -47,14 +47,13 @@ type MetricSchema struct {
 // ReceiverOptions limits the receiver's wire buffers and decoded message sizes.
 type ReceiverOptions struct {
 	layouts             map[string]*nativeLayout
-	wireCache           *seriesWireCache
+	labelCache          *labelCache
 	MaxCompressedBytes  int                     `yaml:"max_compressed_bytes,omitempty"`
 	MaxDecodedBytes     int                     `yaml:"max_decoded_bytes,omitempty"`
 	MaxObservationBytes int                     `yaml:"max_observation_bytes,omitempty"`
 	MaxObservations     int                     `yaml:"max_observations,omitempty"`
 	MaxMembers          int                     `yaml:"max_members,omitempty"`
 	DecodeConcurrency   int                     `yaml:"decode_concurrency,omitempty"`
-	DecodeBudgetBytes   int                     `yaml:"decode_budget_bytes,omitempty"`
 	Metrics             map[string]MetricSchema `yaml:"metrics,omitempty"`
 }
 
@@ -62,14 +61,14 @@ type ReceiverOptions struct {
 func DefaultReceiverOptions() ReceiverOptions {
 	return ReceiverOptions{
 		MaxCompressedBytes: 4 << 20, MaxDecodedBytes: 16 << 20, MaxObservationBytes: 8 << 20,
-		MaxObservations: 10000, MaxMembers: 100000, DecodeConcurrency: 4, DecodeBudgetBytes: 64 << 20,
+		MaxObservations: 10000, MaxMembers: 100000, DecodeConcurrency: 4,
 	}
 }
 
 // Validate checks the receiver limits and the field declarations shared by a metric's series.
 func (o ReceiverOptions) Validate() error {
 	if o.MaxCompressedBytes <= 0 || o.MaxDecodedBytes <= 0 || o.MaxObservationBytes <= 0 ||
-		o.MaxObservations <= 0 || o.MaxMembers <= 0 || o.DecodeConcurrency <= 0 || o.DecodeBudgetBytes <= 0 {
+		o.MaxObservations <= 0 || o.MaxMembers <= 0 || o.DecodeConcurrency <= 0 || o.DecodeConcurrency > math.MaxInt/4 {
 		return errors.New("geo receiver limits must be positive")
 	}
 	for metric, schema := range o.Metrics {
@@ -110,19 +109,21 @@ func (o ReceiverOptions) Validate() error {
 type Receiver struct {
 	metrics *storeMetrics
 	store   interface {
-		Write(context.Context, []Record) error
+		writePrepared(context.Context, []Record, *decodeLease) error
 	}
+	limits                StoreOptions
+	budget                *ledger
+	labels                *labelCache
 	mu                    sync.Mutex
 	opts                  *ReceiverOptions
 	inflight              int
-	bytes                 int
 	waiters, waitingBytes int
-	slotAvailable         chan struct{}
+	pending               list.List
 }
 
 // NewReceiver constructs a receiver backed by the local store.
 func NewReceiver(store *Store, opts ReceiverOptions) (*Receiver, error) {
-	r := &Receiver{store: store, metrics: store.metrics}
+	r := &Receiver{store: store, metrics: store.metrics, limits: store.opts, budget: store.budget, labels: store.labels}
 	if err := r.ApplyOptions(opts); err != nil {
 		return nil, err
 	}
@@ -135,7 +136,7 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 	if err := opts.Validate(); err != nil {
 		return err
 	}
-	opts.wireCache = new(seriesWireCache)
+	opts.labelCache = r.labels
 	opts.layouts = make(map[string]*nativeLayout, len(opts.Metrics))
 	opts.Metrics = maps.Clone(opts.Metrics)
 	for name, schema := range opts.Metrics {
@@ -165,67 +166,200 @@ func (r *Receiver) QuerySchemas() map[string]MetricSchema {
 	return r.opts.Metrics
 }
 
-const decodeWait = 25 * time.Millisecond
+// A completed decoder releases its execution slot before waiting for queue
+// space. Its remaining allocation stays in D until individual pages move.
+type decodeLease struct {
+	input                     *decodeArray[Record]
+	b                         *ledger
+	bytes, retained, promised int
+	receipt                   bool
+}
 
-// Callers hold mu. Only requests already waiting need a wake-up channel.
-func (r *Receiver) wakeAdmissions() {
-	if r.slotAvailable != nil {
-		close(r.slotAvailable)
-		r.slotAvailable = nil
+// Caller holds b.mu. The estimate includes the Snappy destination,
+// protobuf transient storage and native column builders. Cap speculation
+// independently of request size, and never require permanently occupied J,
+// WAL buffers, pinned pages, or the protected flush channel to become available.
+func (b *ledger) decodeFootprint(compressed int) int {
+	ceiling := b.limit - b.directoryBytes() - b.minimumWork - b.progress - b.install - b.accounts[metadataStage].used() - b.accounts[bufferStage].used() - b.accounts[retiredStage].held - b.receiptCost()
+	hint := min(64<<10+8*compressed, b.accounts[decodeStage].limit/4, b.limit/16, ceiling)
+	return max(compressed, hint)
+}
+
+func (l *decodeLease) trim(keep int) {
+	if l.promised == 0 && l.bytes == keep {
+		return
+	}
+	b := l.b
+	b.mu.Lock()
+	b.promise(decodeStage, -l.promised)
+	b.private(decodeStage, keep-l.bytes)
+	b.commit(decodeStage)
+	b.mu.Unlock()
+	l.bytes, l.promised = keep, 0
+}
+
+func (l *decodeLease) release() {
+	l.trim(0)
+	if l.receipt {
+		l.b.releaseReceipt()
+		l.receipt = false
 	}
 }
 
-func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions, int, error) {
+func (l *decodeLease) grow(n int) error {
+	b := l.b
+	if n > b.accounts[decodeStage].limit-l.bytes {
+		return ErrTooLarge
+	}
+	if l.promised == 0 {
+		if !b.take(decodeStage, n) {
+			return ErrBusy
+		}
+		l.bytes += n
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	take := min(l.promised, n)
+	if more := n - take; more > 0 && (more > b.free() || more > b.accounts[decodeStage].left()) {
+		b.reclaimRecent(more)
+		b.dropScratch()
+		if more > b.free() || more > b.accounts[decodeStage].left() {
+			return ErrBusy
+		}
+	}
+	b.promise(decodeStage, -take)
+	b.private(decodeStage, n)
+	b.commit(decodeStage)
+	l.promised -= take
+	l.bytes += n
+	return nil
+}
+
+// Only the head of this bounded FIFO competes for admission. Waking all
+// blocked clients on every slot release causes lock contention and lets
+// newly arrived decoders repeatedly overtake older requests.
+func (r *Receiver) wakeAdmissions() {
+	if head := r.pending.Front(); head != nil {
+		select {
+		case head.Value.(chan struct{}) <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (r *Receiver) noteDecodePressure(cause string) {
+	if r.metrics != nil {
+		r.metrics.decodeBlocked.WithLabelValues(cause).Inc()
+	}
+}
+
+func (r *Receiver) decodeError(w http.ResponseWriter, err error, stage string) {
+	if errors.Is(err, ErrBusy) {
+		r.noteDecodePressure(stage)
+	}
+	r.writeError(w, err, "decode_busy")
+}
+
+func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions, decodeLease, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var timer *time.Timer
+	var entry *list.Element
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, 0, err
+			return nil, decodeLease{}, err
 		}
 		opts := r.opts
 		if length > int64(opts.MaxCompressedBytes) {
-			return nil, 0, ErrTooLarge
+			return nil, decodeLease{}, ErrTooLarge
 		}
 		reserved := opts.MaxCompressedBytes
 		if length >= 0 {
 			reserved = int(length)
 		}
-		if reserved > opts.DecodeBudgetBytes {
-			return nil, 0, ErrBusy
+		if reserved > r.limits.DecodeBytes {
+			return nil, decodeLease{}, ErrTooLarge
 		}
-		if r.inflight < opts.DecodeConcurrency && reserved <= opts.DecodeBudgetBytes-r.bytes {
-			r.inflight++
-			r.bytes += reserved
-			return opts, reserved, nil
+		var space <-chan struct{}
+		var pressure bool
+		if r.pending.Front() == entry && r.inflight < opts.DecodeConcurrency {
+			// Reserve the receipt and decoder atomically. Subscribe to
+			// frees under the same lock, including transfers after the
+			// decoder has already yielded its execution slot.
+			b := r.budget
+			b.mu.Lock()
+			// Budget a typical expansion before reading a compressed body.
+			// The hint is not a minimum admission size. A single request may
+			// still use all of D, and larger expansions take exact top-ups.
+			needed, receipt := b.decodeFootprint(reserved), b.receiptCost()
+			if needed > b.accounts[decodeStage].left() || needed+receipt > b.free() {
+				b.reclaimRecent(needed + receipt)
+				b.dropScratch()
+			}
+			if needed <= b.accounts[decodeStage].left() && receipt <= b.accounts[metadataStage].left() && needed+receipt <= b.free() {
+				b.private(decodeStage, reserved)
+				b.promise(decodeStage, needed-reserved)
+				b.claimReceipt()
+				b.commit(decodeStage, metadataStage)
+				b.mu.Unlock()
+				r.inflight++
+				return opts, decodeLease{b: b, bytes: reserved, promised: needed - reserved, receipt: true}, nil
+			}
+			pressure = needed+receipt > b.free() && needed <= b.accounts[decodeStage].left() && receipt <= b.accounts[metadataStage].left()
+			space = b.spaceAvailable()
+			b.mu.Unlock()
 		}
 		if timer == nil {
 			// Pending clients hold sockets and unconsumed request bodies. Bound
 			// both their number and total advertised bytes during a short burst.
-			if r.waiters >= 4*opts.DecodeConcurrency || reserved > opts.DecodeBudgetBytes-r.waitingBytes {
-				return nil, 0, ErrBusy
+			waiters := r.limits.DecodeWaiters
+			if waiters == 0 {
+				waiters = 4 * opts.DecodeConcurrency
+			}
+			if r.waiters >= waiters || reserved > r.limits.DecodeBytes-r.waitingBytes {
+				r.noteDecodePressure("waiting_limit")
+				return nil, decodeLease{}, ErrBusy
+			}
+			if r.metrics != nil {
+				defer r.metrics.trackDecoder(reserved)()
 			}
 			r.waiters++
 			r.waitingBytes += reserved
-			timer = time.NewTimer(decodeWait)
-			defer func() { timer.Stop(); r.waiters--; r.waitingBytes -= reserved }()
+			timer = time.NewTimer(r.limits.DecodeWait)
+			entry = r.pending.PushBack(make(chan struct{}, 1))
+			defer func() {
+				timer.Stop()
+				r.waiters--
+				r.waitingBytes -= reserved
+				head := r.pending.Front() == entry
+				r.pending.Remove(entry)
+				if head && r.inflight < r.opts.DecodeConcurrency {
+					r.wakeAdmissions()
+				}
+			}()
 		}
-		if r.slotAvailable == nil {
-			r.slotAvailable = make(chan struct{})
-		}
-		wake := r.slotAvailable
+		wake := entry.Value.(chan struct{})
 		r.mu.Unlock()
+		if pressure {
+			r.budget.waitForCapacity(1)
+		}
 		var err error
 		select {
 		case <-wake:
+		case <-space:
 		case <-ctx.Done():
 			err = ctx.Err()
 		case <-timer.C:
+			r.noteDecodePressure("deadline")
 			err = ErrBusy
+		}
+		if pressure {
+			r.budget.waitForCapacity(-1)
 		}
 		r.mu.Lock()
 		if err != nil {
-			return nil, 0, err
+			return nil, decodeLease{}, err
 		}
 	}
 }
@@ -238,16 +372,19 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	mediaType, params, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/x-protobuf" || params["proto"] != messageName ||
+	columnar := params["proto"] == v2.MessageName
+	if err != nil || mediaType != "application/x-protobuf" || !columnar ||
 		!strings.EqualFold(strings.TrimSpace(req.Header.Get("Content-Encoding")), "snappy") {
-		r.reject(w, "media_type", "expected Snappy block-compressed "+messageName, http.StatusUnsupportedMediaType)
+		r.reject(w, "media_type", "expected Snappy block-compressed "+v2.MessageName, http.StatusUnsupportedMediaType)
 		return
 	}
-	opts, reserved, err := r.acquire(req.Context(), req.ContentLength)
+	opts, lease, err := r.acquire(req.Context(), req.ContentLength)
 	if err != nil {
 		r.writeError(w, err, "decode_busy")
 		return
 	}
+	reserved := lease.bytes
+	defer lease.release()
 	released := false
 	release := func() {
 		if released {
@@ -255,7 +392,6 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		released = true
 		r.mu.Lock()
-		r.bytes -= reserved
 		r.inflight--
 		r.wakeAdmissions()
 		r.mu.Unlock()
@@ -263,7 +399,19 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	defer release()
 
 	// For a known Content-Length, bound the read by the reservation as well.
-	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, int64(reserved)))
+	body := lease.buffer(reserved)
+	source := http.MaxBytesReader(w, req.Body, int64(reserved))
+	read, err := io.ReadFull(source, body)
+	if req.ContentLength < 0 && (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) {
+		body = body[:read]
+		err = nil
+	} else if err == nil {
+		var end [1]byte
+		_, err = source.Read(end[:])
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+	}
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		switch {
@@ -289,17 +437,13 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.writeError(w, ErrTooLarge, "decode_busy")
 		return
 	}
-	r.mu.Lock()
-	if n > r.opts.DecodeBudgetBytes-r.bytes {
-		r.mu.Unlock()
-		r.writeError(w, ErrBusy, "decode_busy")
+	if err = lease.grow(n); err != nil {
+		r.decodeError(w, err, "snappy")
 		return
 	}
-	r.bytes += n
-	reserved += n
-	r.mu.Unlock()
-
-	decoded, err := snappy.Decode(nil, body)
+	decoded, err := snappy.Decode(lease.buffer(n), body)
+	lease.recycle(body)
+	body = nil
 	if err != nil {
 		r.reject(w, "bad_data", "invalid Snappy block", http.StatusBadRequest)
 		return
@@ -313,36 +457,39 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			credit -= n
 			return nil
 		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		remaining := r.opts.DecodeBudgetBytes - r.bytes
 		need := n - credit
-		if need > remaining {
-			return ErrBusy
+		add := max(need, 32<<10)
+		if err := lease.grow(add); err != nil {
+			if add == need {
+				return err
+			}
+			add = need
+			if err := lease.grow(add); err != nil {
+				return err
+			}
 		}
-		add := min(remaining, max(need, 32<<10))
-		r.bytes += add
-		reserved += add
 		credit += add - n
 		return nil
 	}
-	records, err := decodeNativeRecords(decoded, opts, charge)
+	records, err := decodeV2Records(decoded, opts, &lease, charge)
+	lease.recycle(decoded)
 	if err != nil {
 		if errors.Is(err, ErrBusy) || errors.Is(err, ErrTooLarge) || errors.Is(err, ErrConflict) || req.Context().Err() != nil {
-			r.writeError(w, err, "decode_busy")
+			r.decodeError(w, err, "columns")
 		} else {
 			r.reject(w, "bad_data", err.Error(), http.StatusBadRequest)
 		}
 		return
 	}
-	if store, ok := r.store.(*Store); ok {
-		err = store.writePrepared(req.Context(), records, release)
-	} else {
-		for i := range records {
-			records[i].Body, _ = recordBody(records[i])
-		}
-		err = r.store.Write(req.Context(), records)
+	if err = packPointRows(records, r.limits, charge); err != nil {
+		r.decodeError(w, err, "packing")
+		return
 	}
+	lease.trim(lease.bytes - credit)
+	// No further parsing occurs. Release execution capacity while the request
+	// and all retained allocations remain covered through handoff.
+	release()
+	err = r.store.writePrepared(req.Context(), records, &lease)
 	if err != nil {
 		r.writeError(w, err, "store_busy")
 		return
@@ -360,6 +507,8 @@ func (r *Receiver) reject(w http.ResponseWriter, reason, msg string, code int) {
 
 func (r *Receiver) writeError(w http.ResponseWriter, err error, busyReason string) {
 	switch {
+	case errors.Is(err, ErrSeriesLimit):
+		r.reject(w, "series_limit", "Geo series metadata limit reached", http.StatusTooManyRequests)
 	case errors.Is(err, ErrBusy):
 		w.Header().Set("Retry-After", "1")
 		r.reject(w, busyReason, "Geo write capacity is temporarily exhausted", http.StatusTooManyRequests)
@@ -372,110 +521,4 @@ func (r *Receiver) writeError(w http.ResponseWriter, err error, busyReason strin
 	default:
 		r.reject(w, "storage", "GeoStore write failed", http.StatusInternalServerError)
 	}
-}
-
-// visitMessages validates the wire framing and visits the specified length-delimited
-// field before allocating objects for repeated messages.
-func visitMessages(data []byte, field protowire.Number, visit func([]byte) error) error {
-	for len(data) > 0 {
-		num, typ, n := protowire.ConsumeTag(data)
-		if n < 0 {
-			return protowire.ParseError(n)
-		}
-		if num > protowire.MaxValidNumber {
-			return errors.New("invalid protobuf field number")
-		}
-		data = data[n:]
-		if num == field && typ == protowire.BytesType {
-			value, consumed := protowire.ConsumeBytes(data)
-			if consumed < 0 {
-				return protowire.ParseError(consumed)
-			}
-			if err := visit(value); err != nil {
-				return err
-			}
-			data = data[consumed:]
-		} else {
-			consumed := protowire.ConsumeFieldValue(num, typ, data)
-			if consumed < 0 {
-				return protowire.ParseError(consumed)
-			}
-			data = data[consumed:]
-		}
-	}
-	return nil
-}
-
-func observationRecord(series string, schema MetricSchema, obs *writepb.Observation) (Record, error) {
-	if obs.TimestampMs == nil {
-		return Record{}, errors.New("missing observation timestamp_ms")
-	}
-	if err := validateAttributes(obs.Attrs, schema.ObservationAttributes, true); err != nil {
-		return Record{}, err
-	}
-	crs := schema.DefaultCRS
-	if attr := obs.Attrs["crs"]; attr != nil {
-		crs = attr.GetText()
-	}
-	switch geom := obs.Geometry.(type) {
-	case *writepb.Observation_Point:
-		if schema.Geometry != "point" {
-			return Record{}, errors.New("point supplied for a multipoint metric")
-		}
-		if err := validatePoint(geom.Point, schema.PointAttributes); err != nil {
-			return Record{}, err
-		}
-	case *writepb.Observation_Multipoint:
-		if schema.Geometry != "multipoint" {
-			return Record{}, errors.New("multipoint supplied for a point metric")
-		}
-		for _, point := range geom.Multipoint.Points {
-			if err := validatePoint(point, schema.PointAttributes); err != nil {
-				return Record{}, err
-			}
-		}
-	default:
-		return Record{}, errors.New("missing geometry")
-	}
-	body, err := (proto.MarshalOptions{Deterministic: true}).Marshal(obs)
-	return Record{Series: series, Time: obs.GetTimestampMs(), Body: body, CRS: crs}, err
-}
-
-func validatePoint(p *writepb.Point, fields map[string]string) error {
-	if p.X == nil || p.Y == nil ||
-		math.IsNaN(*p.X) || math.IsInf(*p.X, 0) || math.IsNaN(*p.Y) || math.IsInf(*p.Y, 0) {
-		return errors.New("point requires finite x and y")
-	}
-	// Canonicalize IEEE signed zero so numerically equal coordinates deduplicate.
-	if *p.X == 0 {
-		*p.X = 0
-	}
-	if *p.Y == 0 {
-		*p.Y = 0
-	}
-	return validateAttributes(p.Attrs, fields, false)
-}
-
-func validateAttributes(attrs map[string]*writepb.Attribute, fields map[string]string, observation bool) error {
-	for name, attr := range attrs {
-		expected := fields[name]
-		if observation && name == "crs" {
-			expected = "string"
-		}
-		switch v := attr.GetValue().(type) {
-		case *writepb.Attribute_Number:
-			if expected == "float64" {
-				if v.Number == 0 {
-					v.Number = 0
-				}
-				continue
-			}
-		case *writepb.Attribute_Text:
-			if expected == "string" {
-				continue
-			}
-		}
-		return fmt.Errorf("undeclared or incorrectly typed attribute %q", name)
-	}
-	return nil
 }

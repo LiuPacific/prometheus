@@ -17,9 +17,8 @@ import (
 
 	"github.com/golang/snappy"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/geo/geotest"
 	"github.com/prometheus/prometheus/util/testutil"
 )
 
@@ -69,11 +68,11 @@ func (a geoTestAPI) writeProto(t *testing.T, path, message string, raw []byte) {
 	a.request(t, http.MethodPost, path, hdr, snappy.Encode(nil, raw), http.StatusNoContent)
 }
 
-func (a geoTestAPI) writeGeo(t *testing.T, series ...*writepb.Series) {
+func (a geoTestAPI) writeGeo(t *testing.T, series ...*geotest.Series) {
 	t.Helper()
-	raw, err := proto.Marshal(&writepb.Request{Series: series})
+	raw, err := geotest.Marshal(&geotest.Request{Series: series})
 	require.NoError(t, err)
-	a.writeProto(t, "/api/geo/v1/write", "geoprometheus.write.v1.Request", raw)
+	a.writeProto(t, "/api/geo/v1/write", "geoprometheus.write.v2.Request", raw)
 }
 
 func (a geoTestAPI) mapAt(t *testing.T, expr string, at time.Time, status int) []byte {

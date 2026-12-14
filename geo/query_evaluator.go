@@ -100,16 +100,18 @@ func (p *PreparedSelection) Geometry() (_ *GeometryResult, retErr error) {
 		}
 
 		row := Observation{Labels: owned, Time: v.Time, CRS: v.CRS, Type: v.Type, Points: []QueryPoint{}}
-		if err := g.reserve(materializedAttrBytes(v.attrs) + len(v.CRS)); err != nil {
+		rowAttrs, err := g.materializeAttrs(v.attributeView, len(v.CRS))
+		if err != nil {
 			return nil, err
 		}
 		row.CRS = strings.Clone(v.CRS)
-		row.Attrs = materializeAttrs(v.attrs)
-		err := p.visitMatches(v, &row, func(point PointView) error {
-			if err := g.reserve(64 + materializedAttrBytes(point.attrs)); err != nil {
+		row.Attrs = rowAttrs
+		err = p.visitMatches(v, &row, func(point PointView) error {
+			attrs, err := g.materializeAttrs(point.attributeView, 64)
+			if err != nil {
 				return err
 			}
-			row.Points = append(row.Points, QueryPoint{X: point.X, Y: point.Y, Attrs: materializeAttrs(point.attrs)})
+			row.Points = append(row.Points, QueryPoint{X: point.X, Y: point.Y, Attrs: attrs})
 			return nil
 		})
 		if err != nil {
@@ -140,6 +142,18 @@ func (p *PreparedSelection) Projected(field *string, maxSamples int) (_ []Sample
 			return nil, err
 		}
 	}
+	projection := &columnProjection{fields: make(map[string]bool, len(p.plan.members)+1)}
+	if field != nil {
+		projection.fields[*field] = true
+	}
+	for _, filter := range p.plan.members {
+		if filter.polygon != nil {
+			projection.xy = true
+		} else {
+			projection.fields[filter.Field] = true
+		}
+	}
+	p.iterator.projection = projection
 	out, err := p.query.newProjectionSamples(maxSamples, 0)
 	if err != nil {
 		return nil, err
@@ -153,14 +167,23 @@ func (p *PreparedSelection) Projected(field *string, maxSamples int) (_ []Sample
 		row := Observation{Labels: v.Labels, Time: v.Time, CRS: v.CRS, Type: v.Type}
 		var value float64
 		emit := field == nil
-		err := p.visitMatches(v, &row, func(point PointView) error {
-			if field == nil {
-				value++
-			} else {
-				value, emit = point.Number(*field)
+		var err error
+		if field == nil && len(p.plan.members) == 0 && v.columns != nil {
+			if check := v.columns.validate(p.schemas[v.Labels.Get(labels.MetricName)].PointAttributes); check != nil {
+				return nil, fmt.Errorf("%w: %s at %d: %w", ErrQuery, v.Labels, v.Time, check)
 			}
-			return nil
-		})
+			value = float64(v.columns.len())
+			err = spend(&p.query.left.MaxResults, uint64(v.columns.len()), "geometry members")
+		} else {
+			err = p.visitMatches(v, &row, func(point PointView) error {
+				if field == nil {
+					value++
+				} else {
+					value, emit = point.Number(*field)
+				}
+				return nil
+			})
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -189,13 +212,20 @@ func (p *PreparedSelection) visitMatches(v ObservationView, row *Observation, ma
 	if err := p.plan.checkScan(row); err != nil {
 		return err
 	}
-	points := v.Points()
-	for points.Next() {
-		point := points.At()
-		if err := validateNativeAttrs(point.attrs, schema.PointAttributes, false); err != nil {
+	if v.columns != nil {
+		if err := v.columns.validate(schema.PointAttributes); err != nil {
 			return fmt.Errorf("%w: %s at %d: %w", ErrQuery, v.Labels, v.Time, err)
 		}
-		ok, err := p.plan.matchesAttrs(p.ctx, p.query, row, QueryPoint{X: point.X, Y: point.Y}, point.attrs)
+	}
+	points := v.Points()
+	evaluate := func() error {
+		point := points.At()
+		if v.columns == nil {
+			if err := point.validate(schema.PointAttributes, false); err != nil {
+				return fmt.Errorf("%w: %s at %d: %w", ErrQuery, v.Labels, v.Time, err)
+			}
+		}
+		ok, err := p.plan.matchesAttrs(p.ctx, p.query, row, QueryPoint{X: point.X, Y: point.Y}, &point.attributeView)
 		if err != nil {
 			return err
 		}
@@ -206,6 +236,45 @@ func (p *PreparedSelection) visitMatches(v ObservationView, row *Observation, ma
 			if err := match(point); err != nil {
 				return err
 			}
+		}
+		return nil
+	}
+	// Preserve predicate order and logical operation budgets. Missing values
+	// cannot pass an initial attribute predicate, so skip entire missing ranges
+	// without touching coordinates or any other member column.
+	if v.columns != nil && len(p.plan.members) > 0 && p.plan.members[0].polygon == nil {
+		col, ok := v.columns.find(p.plan.members[0].Field)
+		if !ok || len(col.positions) > 0 || len(col.present) > 0 {
+			skip := func(n int) error {
+				if err := p.ctx.Err(); err != nil {
+					return err
+				}
+				if err := spend(&p.query.left.MaxMembers, uint64(n), "predicate operations"); err != nil {
+					return &PredicateError{Index: 0, Err: err}
+				}
+				return nil
+			}
+			if !ok {
+				return skip(v.columns.len())
+			}
+			var err error
+			col.visitRange(0, v.columns.len(), func(pos, _ int) bool {
+				if err = skip(pos - points.index); err != nil {
+					return false
+				}
+				points.index = pos + 1
+				err = evaluate()
+				return err == nil
+			})
+			if err != nil {
+				return err
+			}
+			return skip(v.columns.len() - points.index)
+		}
+	}
+	for points.Next() {
+		if err := evaluate(); err != nil {
+			return err
 		}
 	}
 	return nil

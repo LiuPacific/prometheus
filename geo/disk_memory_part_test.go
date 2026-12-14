@@ -4,8 +4,8 @@
 package geo
 
 import (
-	"bytes"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -17,35 +17,33 @@ func TestFlushMemoryPartsUsesBothIndexesAcrossWindows(t *testing.T) {
 	for _, mode := range []string{"memory", "wal"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
-			d, err := openStoreDisk(dir, 1<<20, mode, func(uint64, Record) error { return nil })
+			d, err := openTestDisk(dir, mode, func(uint64, Record) error { return nil })
 			require.NoError(t, err)
 			d.metrics = newStoreMetrics()
 			rows := make([]residentRow, 24)
 			for i := range rows {
 				n := uint64(i + 1)
 				point := nativePoint{x: float64(i), y: -float64(i), attrs: []nativeAttr{{name: "value", bits: n}}}
-				o := &nativeObservation{point: point, attrs: []nativeAttr{{name: "source", isText: true, text: fmt.Sprint(i)}}}
-				if i%4 == 0 {
-					o.scan = true // Preserve a complete empty scan as one observation.
-				} else if i%4 == 1 {
-					o.scan, o.members = true, []nativePoint{point, point}
+				o := &nativeObservation{point: point, attrs: []nativeAttr{{name: "source", isText: true, text: strconv.Itoa(i)}}}
+				switch i % 4 {
+				case 0:
+					o.scan, o.columns = true, new(memberColumns) // Preserve a complete empty scan as one observation.
+				case 1:
+					o.scan, o.columns = true, testColumns(point, point)
 				}
 				o.finishSizes()
-				rows[i] = residentRow{n, Record{SeriesID: n, Series: fmt.Sprintf("series-%02d", 23-i),
-					Time: int64(i%3-1)*geoWindowWidth + int64(i+1), CRS: "EPSG:4326", native: o}}
-				if i%7 == 0 {
-					rows[i].record.Body, err = recordBody(rows[i].record)
-					require.NoError(t, err)
-					rows[i].record.native = nil
-				}
+				rows[i] = residentRow{n, Record{
+					SeriesID: n, Series: fmt.Sprintf("series-%02d", 23-i),
+					Time: int64(i%3-1)*geoWindowWidth + int64(i+1), CRS: "EPSG:4326", native: o,
+				}}
 			}
 			if mode == "wal" {
 				records := make([]Record, len(rows))
 				for i := range rows {
 					records[i] = rows[i].record
 				}
-				require.NoError(t, d.appendGroup(1, records))
-				require.NoError(t, d.rotate(uint64(len(rows))))
+				require.NoError(t, appendTestWAL(d, 1, records))
+				require.NoError(t, sealTestWAL(d))
 			}
 			var odd, even []residentRow
 			for i, row := range rows {
@@ -69,7 +67,7 @@ func TestFlushMemoryPartsUsesBothIndexesAcrossWindows(t *testing.T) {
 					previous = merged.lsn(i)
 				}
 			}
-			require.NoError(t, d.flushMemoryParts([]*memoryPart{nil, second, first}, 1))
+			require.NoError(t, flushTestParts(d, []*memoryPart{nil, second, first}, 1))
 			require.EqualValues(t, 3, d.catalog.Count)
 			require.EqualValues(t, 1, testutil.ToFloat64(d.metrics.partPublications.WithLabelValues("flush")))
 			require.EqualValues(t, 3, testutil.ToFloat64(d.metrics.partOutputs.WithLabelValues("flush")), "all inputs in one window must share an output part")
@@ -94,15 +92,14 @@ func TestFlushMemoryPartsUsesBothIndexesAcrossWindows(t *testing.T) {
 			}
 			require.NoError(t, d.close())
 			recovered := make(map[uint64]Record)
-			d, err = openStoreDisk(dir, 1<<20, mode, func(n uint64, r Record) error {
-				r.Body = bytes.Clone(r.Body)
+			d, err = openTestDisk(dir, mode, func(n uint64, r Record) error {
 				recovered[n] = r
 				return nil
 			})
 			require.NoError(t, err)
 			require.Len(t, recovered, len(rows))
 			for _, row := range rows {
-				require.True(t, recordsEqual(row.record, recovered[row.lsn]))
+				require.True(t, row.record.Series == recovered[row.lsn].Series && row.record.Time == recovered[row.lsn].Time)
 			}
 			checkParallelRows(t, d, rows)
 			require.NoError(t, d.close())

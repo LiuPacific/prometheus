@@ -52,6 +52,27 @@ func compatRecoveryGate(t *testing.T, path string) func() func() {
 	}
 }
 
+// A write lease blocks the server's read-only open but leaves a genuine
+// regular catalog at the path. Geo rejects special files before reading them.
+func holdGeoManifest(t *testing.T, path string) func() func() {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	require.NoError(t, err)
+	fd := f.Fd()
+	_, err = unix.FcntlInt(fd, unix.F_SETLEASE, unix.F_WRLCK)
+	require.NoError(t, err)
+	release := sync.OnceFunc(func() { require.NoError(t, f.Close()) })
+	t.Cleanup(release)
+	return func() func() {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			state, e := unix.FcntlInt(fd, unix.F_GETLEASE, 0)
+			return e == nil && state != unix.F_WRLCK
+		}, readyTimeout, 10*time.Millisecond, "server did not open Geo manifest")
+		return release
+	}
+}
+
 func TestGeoCompatibilityRecoveryReadiness(t *testing.T) {
 	dir := t.TempDir()
 	geoDir, tsDir := filepath.Join(dir, "geo"), filepath.Join(dir, "tsdb")
@@ -83,7 +104,7 @@ func TestGeoCompatibilityRecoveryReadiness(t *testing.T) {
 	old := now.Add(-time.Hour)
 	block, err := tsdb.CreateBlock([]storage.Series{storage.MockSeries(nil, []int64{old.UnixMilli()}, []float64{11}, []string{"__name__", "native_block_sample"})}, tsDir, tsdb.DefaultBlockDuration, promslog.NewNopLogger())
 	require.NoError(t, err)
-	geoGate := compatRecoveryGate(t, filepath.Join(geoDir, "manifest"))
+	geoGate := holdGeoManifest(t, filepath.Join(geoDir, "manifest"))
 	tsGate := compatRecoveryGate(t, filepath.Join(block, "meta.json"))
 	if binary == "" {
 		binary = promPath

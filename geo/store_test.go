@@ -15,9 +15,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/geo/geotest"
 )
 
 func BenchmarkStoreOrderedWriteAfterSeal(b *testing.B) {
@@ -30,13 +29,8 @@ func BenchmarkStoreOrderedWriteAfterSeal(b *testing.B) {
 		rows[i].Series = fmt.Sprintf(`{"__name__":"vehicle_position","vehicle":"%d"}`, i)
 	}
 	write := func(s *Store, ts int64) {
-		obs := &writepb.Observation{TimestampMs: &ts, Geometry: &writepb.Observation_Point{
-			Point: &writepb.Point{X: proto.Float64(1), Y: proto.Float64(2)},
-		}}
-		body, err := proto.Marshal(obs)
-		require.NoError(b, err)
 		for i := range rows {
-			rows[i].Time, rows[i].Body = ts, body
+			rows[i] = testPoint(rows[i].Series, ts, 1)
 		}
 		require.NoError(b, s.Write(b.Context(), rows))
 	}
@@ -57,13 +51,6 @@ func BenchmarkStoreOrderedWriteAfterSeal(b *testing.B) {
 	}
 }
 
-type interceptAppend struct {
-	logBackend
-	append func(uint64, []Record) error
-}
-
-func (l interceptAppend) appendGroup(first uint64, rows []Record) error { return l.append(first, rows) }
-
 func namesIn(t *testing.T, view View) []string {
 	t.Helper()
 	names, err := view.Series(t.Context())
@@ -71,56 +58,16 @@ func namesIn(t *testing.T, view View) []string {
 	return names
 }
 
-func TestStoreAdmissionAndDurability(t *testing.T) {
-	r := storageRecords(t)[1]
-	r.SeriesID = 1
-	dir := t.TempDir()
-	opts := StoreOptions{GroupBytes: 1, QueueBytes: r.size(), HeadBytes: 4 * r.size()}
-	s, err := Open(dir, opts)
-	require.NoError(t, err)
-	entered, release := make(chan struct{}), make(chan struct{})
-	log := s.log
-	s.log = interceptAppend{log, func(n uint64, rows []Record) error {
-		close(entered)
-		<-release
-		return log.appendGroup(n, rows)
-	}}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- s.Write(ctx, []Record{r}) }()
-	<-entered
-	// No part of this scan can be read while its sync is pending.
-	view := s.Snapshot()
-	require.Empty(t, namesIn(t, view))
-	require.ErrorIs(t, s.Write(t.Context(), []Record{r}), ErrBusy)
-	cancel()
-	require.ErrorIs(t, <-done, context.Canceled)
-	close(release)
-	require.NoError(t, s.Close())
-	require.Error(t, s.Write(t.Context(), []Record{r}))
-	_, err = view.Series(t.Context())
-	require.ErrorIs(t, err, errClosed)
-	s, err = Open(dir, opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	require.NoError(t, s.Write(t.Context(), []Record{r}))
-	got, err := s.Snapshot().Range(t.Context(), r.Series, math.MinInt64, math.MaxInt64)
-	require.NoError(t, err)
-	require.Equal(t, []Record{r}, got)
-}
-
 func TestStoreGroupCommitAndConflicts(t *testing.T) {
 	opts := DefaultStoreOptions()
-	opts.WALWriters = 1 // This fixture intercepts the serial append.
 	s, err := Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	log := s.log
 	var synced []int
-	s.log = interceptAppend{log, func(n uint64, rows []Record) error {
-		synced = append(synced, len(rows))
-		return log.appendGroup(n, rows)
-	}}
+	s.pipeline.beforeSync = func(uint64) error {
+		synced = append(synced, len(s.pipeline.ring[0].rows))
+		return nil
+	}
 	input := storageRecords(t)
 	// One sync publishes three distinct observations and confirms the duplicate.
 	require.NoError(t, s.Write(t.Context(), append(input, input[0])))
@@ -129,7 +76,7 @@ func TestStoreGroupCommitAndConflicts(t *testing.T) {
 	retry := old
 	retry.CRS = "changed default"
 	conflict := old
-	conflict.Body = input[1].Body
+	conflict.native = input[1].native
 	const clients = 16
 	done := make(chan error, clients)
 	for i := range clients {
@@ -166,27 +113,23 @@ func TestHTTPRequestsShareDurableGroup(t *testing.T) {
 			require.NoError(t, err)
 
 			opts := DefaultStoreOptions()
-			opts.WALWriters = 1 // Exercise the serial append interceptor.
-			// The target fits exactly two observations but only one full label definition.
-			// A long wait prevents the first request from opening a WAL group alone.
-			opts.GroupBytes = walRecordSize(first, true) + walRecordSize(second, false)
-			opts.GroupWait = 5 * time.Second
+			// Let both independent HTTP requests enter the same column frame.
+			opts.GroupWait = 100 * time.Millisecond
 			s, err := Open(t.TempDir(), opts)
 			require.NoError(t, err)
 			h, err := NewReceiver(s, cfg)
 			require.NoError(t, err)
 			entered, release := make(chan int, 2), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
-			disk := s.log
 			syncErr := errors.New("injected WAL sync failure")
-			s.log = interceptAppend{disk, func(lsn uint64, rows []Record) error {
-				entered <- len(rows)
+			s.pipeline.beforeSync = func(uint64) error {
+				entered <- len(s.pipeline.ring[0].rows)
 				<-release
 				if fail {
 					return syncErr
 				}
-				return disk.appendGroup(lsn, rows)
-			}}
+				return nil
+			}
 			t.Cleanup(func() {
 				unblock()
 				if fail {
@@ -197,8 +140,8 @@ func TestHTTPRequestsShareDurableGroup(t *testing.T) {
 			})
 
 			done := make(chan *httptest.ResponseRecorder, 2)
-			for _, series := range []*writepb.Series{a, b} {
-				req := receiverPost(t, &writepb.Request{Series: []*writepb.Series{series}})
+			for _, series := range []*geotest.Series{a, b} {
+				req := receiverPost(t, &geotest.Request{Series: []*geotest.Series{series}})
 				go func() {
 					w := httptest.NewRecorder()
 					h.ServeHTTP(w, req)
@@ -237,7 +180,7 @@ func TestHTTPRequestsShareDurableGroup(t *testing.T) {
 			require.Len(t, got, 2)
 			require.Equal(t, got[0].SeriesID, got[1].SeriesID)
 			for i, r := range []Record{first, second} {
-				require.Equal(t, r.Body, got[i].Body)
+				require.True(t, recordsEqual(r, got[i]))
 			}
 		})
 	}
@@ -245,11 +188,10 @@ func TestHTTPRequestsShareDurableGroup(t *testing.T) {
 
 func TestStoreSyncErrorStopsPublication(t *testing.T) {
 	opts := DefaultStoreOptions()
-	opts.WALWriters = 1 // This fixture intercepts the serial append.
 	s, err := Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	failed := errors.New("WAL sync failed")
-	s.log = interceptAppend{s.log, func(uint64, []Record) error { return failed }}
+	s.pipeline.beforeSync = func(uint64) error { return failed }
 	rows := storageRecords(t)
 	require.ErrorIs(t, s.Write(t.Context(), rows), failed)
 	require.Empty(t, namesIn(t, s.Snapshot()))
@@ -261,13 +203,7 @@ func TestStoreSnapshotAcrossCheckpoints(t *testing.T) {
 	rows := storageRecords(t)
 	opts := DefaultStoreOptions()
 	// The third series advances observation time and closes the first window.
-	var future writepb.Observation
-	require.NoError(t, proto.Unmarshal(rows[2].Body, &future))
 	rows[2].Time += int64(2 * time.Hour / time.Millisecond)
-	future.TimestampMs = proto.Int64(rows[2].Time)
-	var err error
-	rows[2].Body, err = proto.MarshalOptions{Deterministic: true}.Marshal(&future)
-	require.NoError(t, err)
 	s, err := Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
@@ -293,28 +229,6 @@ func TestStoreSnapshotAcrossCheckpoints(t *testing.T) {
 	require.Len(t, namesIn(t, s.Snapshot()), 3)
 }
 
-func TestStoreAdmissionAcrossSizes(t *testing.T) {
-	// During a small write, an individually large scan can use the spare
-	// capacity even if it exceeds the large class's normal byte allocation.
-	s := &Store{opts: StoreOptions{GroupBytes: 512, QueueBytes: 1024}, wake: make(chan struct{}, 1)}
-	makeRecord := func(size int) Record { return Record{Body: make([]byte, size-64)} }
-	_, _, err := s.enqueue([]Record{makeRecord(100)})
-	require.NoError(t, err)
-	_, _, err = s.enqueue([]Record{makeRecord(800)})
-	require.NoError(t, err)
-	_, _, err = s.enqueue([]Record{makeRecord(200)})
-	require.ErrorIs(t, err, ErrBusy)
-}
-
-func TestStoreRejectsOversizedBatchBeforeCommit(t *testing.T) {
-	s, err := Open(t.TempDir(), StoreOptions{GroupBytes: 128, HeadBytes: 512, QueueBytes: 512})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	r := storageRecords(t)[0]
-	require.ErrorIs(t, s.Write(t.Context(), []Record{r, {Body: make([]byte, 1024)}}), ErrTooLarge)
-	require.Empty(t, namesIn(t, s.Snapshot()))
-}
-
 func TestStoreCanceledSnapshot(t *testing.T) {
 	s, err := Open(t.TempDir(), DefaultStoreOptions())
 	require.NoError(t, err)
@@ -325,4 +239,32 @@ func TestStoreCanceledSnapshot(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = s.Snapshot().Series(ctx)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestCommitGroupIndexCollisionsAndReset(t *testing.T) {
+	for _, cache := range []int{0, 1024, 2 << 20} {
+		group := newCommitGroup(cache)
+		require.LessOrEqual(t, len(group.slots)*4, cache/8)
+		for epoch := range 3 {
+			var keys []observationID
+			for i := range 32 {
+				// Distinct series with an identical home bucket and timestamp.
+				k := observationID{series: uint64(1 + i*max(1, len(group.slots))), time: -1}
+				_, slot, found := group.stagedIndex(k)
+				require.False(t, found)
+				group.stageRecord(k, slot, Record{SeriesID: k.series, Time: k.time})
+				keys = append(keys, k)
+			}
+			require.NotEmpty(t, group.staged)
+			for i, k := range keys {
+				n, _, ok := group.stagedIndex(k)
+				require.True(t, ok)
+				require.Equal(t, i, n)
+				k.time = int64(epoch)
+				_, _, ok = group.stagedIndex(k)
+				require.False(t, ok)
+			}
+			group.reset()
+		}
+	}
 }

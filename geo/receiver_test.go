@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/prometheus/prometheus/geo/writepb"
+	"github.com/prometheus/prometheus/geo/geotest"
 )
 
 type receiverWriteFunc func(context.Context, []Record) error
@@ -25,7 +25,7 @@ func (f receiverWriteFunc) Write(ctx context.Context, recs []Record) error {
 	return f(ctx, recs)
 }
 
-func receiverFixture() (ReceiverOptions, *writepb.Request) {
+func receiverFixture() (ReceiverOptions, *geotest.Request) {
 	opts := DefaultReceiverOptions()
 	opts.Metrics = map[string]MetricSchema{
 		"fire_hotspots": {
@@ -35,29 +35,29 @@ func receiverFixture() (ReceiverOptions, *writepb.Request) {
 		},
 		"vehicle_position": {Geometry: "point"},
 	}
-	p := &writepb.Point{X: proto.Float64(0), Y: proto.Float64(0), Attrs: map[string]*writepb.Attribute{
-		"confidence": {Value: &writepb.Attribute_Number{Number: 0}},
-		"cluster_id": {Value: &writepb.Attribute_Text{Text: ""}},
+	p := &geotest.Point{X: proto.Float64(0), Y: proto.Float64(0), Attrs: map[string]*geotest.Attribute{
+		"confidence": {Value: &geotest.NumberValue{Number: 0}},
+		"cluster_id": {Value: &geotest.TextValue{Text: ""}},
 	}}
-	obs := &writepb.Observation{
+	obs := &geotest.Observation{
 		TimestampMs: proto.Int64(0),
-		Geometry:    &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{Points: []*writepb.Point{p, p}}},
-		Attrs: map[string]*writepb.Attribute{
-			"state": {Value: &writepb.Attribute_Text{Text: "ok"}},
+		Geometry:    &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{Points: []*geotest.Point{p, p}}},
+		Attrs: map[string]*geotest.Attribute{
+			"state": {Value: &geotest.TextValue{Text: "ok"}},
 		},
 	}
-	emptyScan := &writepb.Observation{TimestampMs: proto.Int64(1), Geometry: &writepb.Observation_Multipoint{Multipoint: &writepb.MultiPoint{}}}
-	return opts, &writepb.Request{Series: []*writepb.Series{
-		{Labels: map[string]string{"region": "forest_17", "__name__": "fire_hotspots"}, Observations: []*writepb.Observation{obs, emptyScan}},
+	emptyScan := &geotest.Observation{TimestampMs: proto.Int64(1), Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{}}}
+	return opts, &geotest.Request{Series: []*geotest.Series{
+		{Labels: map[string]string{"region": "forest_17", "__name__": "fire_hotspots"}, Observations: []*geotest.Observation{obs, emptyScan}},
 	}}
 }
 
-func receiverPost(t *testing.T, req *writepb.Request) *http.Request {
+func receiverPost(t *testing.T, req *geotest.Request) *http.Request {
 	t.Helper()
-	b, err := proto.Marshal(req)
+	b, err := geotest.Marshal(req)
 	require.NoError(t, err)
 	r := httptest.NewRequest(http.MethodPost, "/api/geo/v1/write", bytes.NewReader(snappy.Encode(nil, b)))
-	r.Header.Set("Content-Type", "application/x-protobuf; proto="+messageName)
+	r.Header.Set("Content-Type", "application/x-protobuf; proto="+"geoprometheus.write.v2.Request")
 	r.Header.Set("Content-Encoding", "snappy")
 	return r
 }
@@ -65,11 +65,11 @@ func receiverPost(t *testing.T, req *writepb.Request) *http.Request {
 func TestReceiverCanonicalBatch(t *testing.T) {
 	opts, payload := receiverFixture()
 	var got []Record
-	h := Receiver{store: receiverWriteFunc(func(_ context.Context, recs []Record) error { got = recs; return nil })}
+	h := testReceiver(receiverWriteFunc(func(_ context.Context, recs []Record) error { got = recs; return nil }))
 	require.NoError(t, h.ApplyOptions(opts))
 
 	obs := payload.Series[0].Observations[0]
-	obs.Attrs["crs"] = &writepb.Attribute{Value: &writepb.Attribute_Text{Text: "other"}}
+	obs.Attrs["crs"] = &geotest.Attribute{Value: &geotest.TextValue{Text: "other"}}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, receiverPost(t, payload))
 	require.Equal(t, http.StatusNoContent, w.Code)
@@ -80,13 +80,10 @@ func TestReceiverCanonicalBatch(t *testing.T) {
 	require.Equal(t, "other", got[0].CRS)
 	require.Equal(t, "OGC:CRS84", got[1].CRS)
 	for i, rec := range got {
-		var decoded writepb.Observation
-		require.NoError(t, proto.Unmarshal(rec.Body, &decoded))
-		require.True(t, proto.Equal(payload.Series[0].Observations[i], &decoded))
+		checkObservation(t, rec, payload.Series[0].Observations[i])
 	}
 	original := got
 
-	obs.ProtoReflect().SetUnknown([]byte{0x30, 0x01})
 	obs.GetMultipoint().Points[0].X = proto.Float64(math.Copysign(0, -1))
 	schema := opts.Metrics["fire_hotspots"]
 	schema.DefaultCRS = "new"
@@ -96,50 +93,51 @@ func TestReceiverCanonicalBatch(t *testing.T) {
 	h.ServeHTTP(w, receiverPost(t, payload))
 	require.Equal(t, http.StatusNoContent, w.Code)
 	require.Equal(t, original[0].Series, got[0].Series)
-	require.Equal(t, original[0].Body, got[0].Body)
-	require.Equal(t, original[1].Body, got[1].Body)
+	require.True(t, recordsEqual(original[0], got[0]))
+	require.True(t, recordsEqual(original[1], got[1]))
 	require.Equal(t, "new", got[1].CRS)
 }
 
 func TestReceiverValidationBeforeWrite(t *testing.T) {
 	for _, tt := range []struct {
 		name string
-		mod  func(*ReceiverOptions, *writepb.Request)
+		mod  func(*ReceiverOptions, *geotest.Request)
 		want int
 	}{
-		{"zero series", func(_ *ReceiverOptions, p *writepb.Request) { p.Series = nil }, 400},
-		{"zero observations", func(_ *ReceiverOptions, p *writepb.Request) { p.Series[0].Observations = nil }, 400},
-		{"later series invalid", func(_ *ReceiverOptions, p *writepb.Request) { p.Series = append(p.Series, &writepb.Series{}) }, 400},
-		{"missing timestamp", func(_ *ReceiverOptions, p *writepb.Request) { p.Series[0].Observations[1].TimestampMs = nil }, 400},
-		{"absent geometry", func(_ *ReceiverOptions, p *writepb.Request) { p.Series[0].Observations[1].Geometry = nil }, 400},
-		{"wrong geometry", func(_ *ReceiverOptions, p *writepb.Request) { p.Series[0].Labels["__name__"] = "vehicle_position" }, 400},
-		{"undeclared metric", func(_ *ReceiverOptions, p *writepb.Request) { delete(p.Series[0].Labels, "__name__") }, 400},
-		{"missing coordinate", func(_ *ReceiverOptions, p *writepb.Request) {
+		{"zero series", func(_ *ReceiverOptions, p *geotest.Request) { p.Series = nil }, 400},
+		{"zero observations", func(_ *ReceiverOptions, p *geotest.Request) { p.Series[0].Observations = nil }, 400},
+		{"later series invalid", func(_ *ReceiverOptions, p *geotest.Request) {
+			p.Series = append(p.Series, &geotest.Series{Observations: []*geotest.Observation{{}}})
+		}, 400},
+		{"missing timestamp", func(_ *ReceiverOptions, p *geotest.Request) { p.Series[0].Observations[1].TimestampMs = nil }, 400},
+		{"absent geometry", func(_ *ReceiverOptions, p *geotest.Request) { p.Series[0].Observations[1].Geometry = nil }, 400},
+		{"wrong geometry", func(_ *ReceiverOptions, p *geotest.Request) { p.Series[0].Labels["__name__"] = "vehicle_position" }, 400},
+		{"undeclared metric", func(_ *ReceiverOptions, p *geotest.Request) { delete(p.Series[0].Labels, "__name__") }, 400},
+		{"missing coordinate", func(_ *ReceiverOptions, p *geotest.Request) {
 			p.Series[0].Observations[0].GetMultipoint().Points[0].Y = nil
 		}, 400},
-		{"nonfinite coordinate", func(_ *ReceiverOptions, p *writepb.Request) {
+		{"nonfinite coordinate", func(_ *ReceiverOptions, p *geotest.Request) {
 			p.Series[0].Observations[0].GetMultipoint().Points[0].X = proto.Float64(math.Inf(1))
 		}, 400},
-		{"absent attribute type", func(_ *ReceiverOptions, p *writepb.Request) {
-			p.Series[0].Observations[0].Attrs["crs"] = &writepb.Attribute{}
+		{"absent attribute type", func(_ *ReceiverOptions, p *geotest.Request) {
+			p.Series[0].Observations[0].Attrs["crs"] = &geotest.Attribute{}
 		}, 400},
-		{"wrong attribute type", func(_ *ReceiverOptions, p *writepb.Request) {
-			p.Series[0].Observations[0].Attrs["crs"] = &writepb.Attribute{Value: &writepb.Attribute_Number{}}
+		{"wrong attribute type", func(_ *ReceiverOptions, p *geotest.Request) {
+			p.Series[0].Observations[0].Attrs["crs"] = &geotest.Attribute{Value: &geotest.NumberValue{}}
 		}, 400},
-		{"undeclared field", func(_ *ReceiverOptions, p *writepb.Request) {
-			p.Series[0].Observations[0].Attrs["quality"] = &writepb.Attribute{Value: &writepb.Attribute_Number{}}
+		{"undeclared field", func(_ *ReceiverOptions, p *geotest.Request) {
+			p.Series[0].Observations[0].Attrs["quality"] = &geotest.Attribute{Value: &geotest.NumberValue{}}
 		}, 400},
-		{"compressed bytes", func(o *ReceiverOptions, _ *writepb.Request) { o.MaxCompressedBytes = 1 }, 413},
-		{"decoded bytes", func(o *ReceiverOptions, _ *writepb.Request) { o.MaxDecodedBytes = 1 }, 413},
-		{"observation bytes", func(o *ReceiverOptions, _ *writepb.Request) { o.MaxObservationBytes = 1 }, 413},
-		{"observation count", func(o *ReceiverOptions, _ *writepb.Request) { o.MaxObservations = 1 }, 413},
-		{"member count", func(o *ReceiverOptions, _ *writepb.Request) { o.MaxMembers = 1 }, 413},
-		{"decoded budget", func(o *ReceiverOptions, _ *writepb.Request) { o.DecodeBudgetBytes = 1 }, 429},
+		{"compressed bytes", func(o *ReceiverOptions, _ *geotest.Request) { o.MaxCompressedBytes = 1 }, 413},
+		{"decoded bytes", func(o *ReceiverOptions, _ *geotest.Request) { o.MaxDecodedBytes = 1 }, 413},
+		{"observation bytes", func(o *ReceiverOptions, _ *geotest.Request) { o.MaxObservationBytes = 1 }, 413},
+		{"observation count", func(o *ReceiverOptions, _ *geotest.Request) { o.MaxObservations = 1 }, 413},
+		{"member count", func(o *ReceiverOptions, _ *geotest.Request) { o.MaxMembers = 1 }, 413},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			opts, payload := receiverFixture()
 			tt.mod(&opts, payload)
-			h := Receiver{store: receiverWriteFunc(func(context.Context, []Record) error { t.Fatal("unexpected store write"); return nil })}
+			h := testReceiver(receiverWriteFunc(func(context.Context, []Record) error { t.Fatal("unexpected store write"); return nil }))
 			require.NoError(t, h.ApplyOptions(opts))
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, receiverPost(t, payload))
@@ -152,7 +150,7 @@ func TestReceiverValidationBeforeWrite(t *testing.T) {
 func TestReceiverHTTPFailures(t *testing.T) {
 	opts, payload := receiverFixture()
 	var writeErr error
-	h := Receiver{store: receiverWriteFunc(func(context.Context, []Record) error { return writeErr })}
+	h := testReceiver(receiverWriteFunc(func(context.Context, []Record) error { return writeErr }))
 	require.NoError(t, h.ApplyOptions(opts))
 	for _, tt := range []struct {
 		name, contentType, encoding string
@@ -178,7 +176,7 @@ func TestReceiverHTTPFailures(t *testing.T) {
 			req := receiverPost(t, payload)
 			if tt.body != nil {
 				req = httptest.NewRequest(http.MethodPost, req.URL.Path, bytes.NewReader(tt.body))
-				req.Header.Set("Content-Type", "application/x-protobuf; proto="+messageName)
+				req.Header.Set("Content-Type", "application/x-protobuf; proto="+"geoprometheus.write.v2.Request")
 			}
 			if tt.contentType != "" {
 				req.Header.Set("Content-Type", tt.contentType)
@@ -196,11 +194,15 @@ func TestReceiverInflightReload(t *testing.T) {
 	opts, payload := receiverFixture()
 	opts.DecodeConcurrency = 1
 	started, finish := make(chan struct{}), make(chan struct{})
-	h := Receiver{store: receiverWriteFunc(func(context.Context, []Record) error {
-		close(started)
-		<-finish
+	h := testReceiver(receiverWriteFunc(func(context.Context, []Record) error {
+		select {
+		case <-started:
+		default:
+			close(started)
+			<-finish
+		}
 		return nil
-	})}
+	}))
 	require.NoError(t, h.ApplyOptions(opts))
 	first := httptest.NewRecorder()
 	done := make(chan struct{})
@@ -212,8 +214,8 @@ func TestReceiverInflightReload(t *testing.T) {
 	require.NoError(t, h.ApplyOptions(opts))
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, receiverPost(t, payload))
-	require.Equal(t, 429, w.Code)
-	require.Empty(t, w.Header().Get(AcknowledgedHeader))
+	require.Equal(t, 204, w.Code, "waiting for WAL releases the decode slot")
+	require.Equal(t, "2", w.Header().Get(AcknowledgedHeader))
 	close(finish)
 	<-done
 	require.Equal(t, 204, first.Code)
@@ -221,13 +223,13 @@ func TestReceiverInflightReload(t *testing.T) {
 
 func TestReceiverInvalidReloadKeepsPreviousSchema(t *testing.T) {
 	opts, payload := receiverFixture()
-	h := Receiver{store: receiverWriteFunc(func(context.Context, []Record) error { return nil })}
+	h := testReceiver(receiverWriteFunc(func(context.Context, []Record) error { return nil }))
 	require.NoError(t, h.ApplyOptions(opts))
 	schema := opts.Metrics["fire_hotspots"]
 	schema.ObservationAttributes["crs"] = "float64"
 	require.Error(t, h.ApplyOptions(opts))
 	// The caller's mutations must not modify the installed options.
-	payload.Series[0].Observations[0].Attrs["crs"] = &writepb.Attribute{Value: &writepb.Attribute_Text{Text: "example"}}
+	payload.Series[0].Observations[0].Attrs["crs"] = &geotest.Attribute{Value: &geotest.TextValue{Text: "example"}}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, receiverPost(t, payload))
 	require.Equal(t, http.StatusNoContent, w.Code)
@@ -236,10 +238,10 @@ func TestReceiverInvalidReloadKeepsPreviousSchema(t *testing.T) {
 func TestReceiverChunkedCompressedLimit(t *testing.T) {
 	opts, payload := receiverFixture()
 	opts.MaxCompressedBytes = 2
-	h := Receiver{store: receiverWriteFunc(func(context.Context, []Record) error {
+	h := testReceiver(receiverWriteFunc(func(context.Context, []Record) error {
 		t.Fatal("unexpected store write")
 		return nil
-	})}
+	}))
 	require.NoError(t, h.ApplyOptions(opts))
 	req := receiverPost(t, payload)
 	req.ContentLength = -1
@@ -251,9 +253,9 @@ func TestReceiverChunkedCompressedLimit(t *testing.T) {
 
 func TestReceiverConflictWithinPacket(t *testing.T) {
 	opts, payload := receiverFixture()
-	h := Receiver{store: receiverWriteFunc(func(context.Context, []Record) error { return nil })}
+	h := testReceiver(receiverWriteFunc(func(context.Context, []Record) error { return nil }))
 	require.NoError(t, h.ApplyOptions(opts))
-	retry := proto.CloneOf(payload.Series[0])
+	retry := geotest.CloneSeries(payload.Series[0])
 	payload.Series = append(payload.Series, retry)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, receiverPost(t, payload))
