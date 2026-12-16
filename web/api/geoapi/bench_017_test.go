@@ -35,6 +35,7 @@ func BenchmarkFireFilterCount(b *testing.B) {
 				reg := prometheus.NewRegistry()
 				storeOpts := geo.DefaultStoreOptions()
 				storeOpts.Durability = "memory"
+				storeOpts.ActiveMaxAge = time.Hour
 				storeOpts.FlushInterval = time.Hour
 				storeOpts.Registerer = reg
 				dir := b.TempDir()
@@ -87,12 +88,16 @@ func BenchmarkFireFilterCount(b *testing.B) {
 					store = reopened
 				}
 				verifyTier := func() {
-					pages, err := filepath.Glob(filepath.Join(dir, "blocks", "chunk-*", "scans-*"))
-					require.NoError(b, err)
-					if tier == "disk" {
-						require.NotEmpty(b, pages, "scan must have been flushed to a native part")
-					} else {
-						require.Empty(b, pages, "hot scan must still be in memory")
+					b.Helper()
+					// Packed parts use store-prefixed directories and column files for both geometries.
+					for _, pattern := range []string{"part.idx", "columns-*"} {
+						files, err := filepath.Glob(filepath.Join(dir, "blocks", "*", pattern))
+						require.NoError(b, err)
+						if tier == "disk" {
+							require.NotEmpty(b, files, "missing %s for the reopened scan", pattern)
+						} else {
+							require.Empty(b, files, "hot scan must still be in memory")
+						}
 					}
 				}
 				verifyTier()

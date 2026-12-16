@@ -9,14 +9,112 @@ import (
 )
 
 // The backing arrays are still charged to D while idle. Only transient
-// bytes and cleared descriptors may enter this cache, never typed columns
-// or strings retained by a write. The ledger mutex protects the entire cache.
+// bytes, cleared descriptors and exclusively owned numeric blocks may enter
+// this cache. The ledger mutex protects the entire cache.
 type wireCache struct {
-	input  decodeBuckets[Record]
-	points decodeBuckets[nativeObservation]
-	slots  [8][16][]byte // 1 to 128 KiB classes
-	count  [8]uint8
-	bytes  int
+	input        decodeBuckets[Record]
+	points       decodeBuckets[nativeObservation]
+	dense        [memoryPointPageRows + 1][pointFields + 1]*memoryPage
+	scans        [scanSizes][scanFields + 1]*memoryPage
+	columnBytes  int
+	columnWindow uint64
+	slots        [8][16][]byte // 1 to 128 KiB classes
+	count        [8]uint8
+	bytes        int
+}
+
+// The eight sizes hold 8 to 1024 members, each with 0 to 4 numeric
+// attributes. Capacity changes by whole blocks, never by resizing a slice.
+const (
+	pointFields = 2
+	scanSizes   = 8
+	scanFields  = 4
+)
+
+// Borrow at most count blocks. The caller has already reserved their full
+// live size in D, so each hit cancels one idle charge in the same transaction.
+func (b *ledger) takeScans(class, fields, count int) *memoryPage {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.scanRequested += uint64(count)
+	b.wires.columnWindow = b.window
+	slot := &b.wires.scans[class-1][fields]
+	first := *slot
+	if first == nil {
+		return nil
+	}
+	size := first.bytes
+	last := first
+	used := 1
+	for used < count && last.idleNext != nil {
+		last = last.idleNext
+		used++
+	}
+	*slot, last.idleNext = last.idleNext, nil
+	b.wires.columnBytes -= size * used
+	b.scanReused += uint64(used)
+	b.private(decodeStage, -size*used)
+	b.commit(decodeStage)
+	return first
+}
+
+// The coordinator calls this at durable/staged handoff, under both the
+// store index and ledger locks. If a reader outlives the part, the last
+// reader discards its block normally. Never reuse storage visible to it.
+func (b *ledger) dropPartPage(pg *memoryPage) {
+	pg.share.drop(b, partStage, pg.bytes, 1)
+	if pg.share.payer != noStage || pg.share.installing != 0 || b.pressureWaiters != 0 || b.wires.columnBytes >= b.goal(decodeStage)/2 {
+		return
+	}
+	size := int(unsafe.Sizeof(*pg))
+	var slot **memoryPage
+	switch {
+	case pg.reusablePoint:
+		for i := range pg.point {
+			pg.point[i].name = ""
+		}
+		size += 8*(cap(pg.x)+cap(pg.y)) + memoryAttributeBytes(pg.point)
+		slot = &b.wires.dense[len(pg.x)][len(pg.point)]
+		*pg = memoryPage{reusablePoint: true, x: pg.x, y: pg.y, point: pg.point}
+	case pg.scan != nil && pg.scan.columns != nil && pg.scan.columns.sizeClass != 0:
+		m := pg.scan.columns
+		for i := range m.attrs {
+			m.attrs[i].name = ""
+		}
+		size += m.resident() + int(unsafe.Sizeof(*pg.scan))
+		slot = &b.wires.scans[m.sizeClass-1][len(m.attrs)]
+		*pg.scan = nativeObservation{scan: true, columns: m}
+		*pg = memoryPage{scan: pg.scan}
+	default:
+		return
+	}
+	if b.wires.columnBytes+size > b.goal(decodeStage)/2 || size > b.goal(decodeStage)-b.accounts[decodeStage].used() || size > b.free() {
+		return
+	}
+	pg.bytes = size
+	pg.idleNext, *slot = *slot, pg
+	b.wires.columnBytes += size
+	b.wires.columnWindow = b.window
+	b.private(decodeStage, size)
+}
+
+// Point pages have at most 256 rows. Each bucket stores exactly one
+// row count and attribute count, with no oversized backing array.
+func (b *ledger) takePointPage(rows, fields int) *memoryPage {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pointRequested++
+	b.wires.columnWindow = b.window
+	slot := &b.wires.dense[rows][fields]
+	p := *slot
+	if p != nil {
+		*slot, p.idleNext = p.idleNext, nil
+		b.wires.columnBytes -= p.bytes
+		b.pointReused++
+		b.private(decodeStage, -p.bytes)
+		b.commit(decodeStage)
+	}
+	return p
 }
 
 func wireClass(n int) (int, int) {
@@ -81,12 +179,28 @@ func (l *decodeLease) recycle(data []byte) {
 	l.bytes -= size
 }
 
-func (b *ledger) dropScratch() {
-	b.dropBlocks()
-	if b.wires.bytes == 0 {
+// A full flush batch can release many equal-sized pages together.
+// Retain up to half of D in these blocks, separate from the small
+// transient wire buffers. Give it back after four idle windows.
+func (b *ledger) trimColumnBlocks() {
+	c := &b.wires
+	if c.columnBytes == 0 || c.columnBytes <= b.goal(decodeStage)/2 && b.window-c.columnWindow < 4 {
 		return
 	}
-	b.private(decodeStage, -b.wires.bytes)
+	b.private(decodeStage, -c.columnBytes)
+	c.columnBytes = 0
+	clear(c.scans[:])
+	clear(c.dense[:])
+	b.commit(decodeStage)
+}
+
+func (b *ledger) dropScratch() {
+	b.dropIndexes()
+	b.dropBlocks()
+	if b.wires.bytes+b.wires.columnBytes == 0 {
+		return
+	}
+	b.private(decodeStage, -b.wires.bytes-b.wires.columnBytes)
 	b.wires = wireCache{}
 	b.commit(decodeStage)
 }

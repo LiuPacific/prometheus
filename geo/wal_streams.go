@@ -60,7 +60,7 @@ func (c *chunkDisk) readSegment(dir string, id uint64) (segmentHeader, error) {
 	}
 	h := segmentHeader{store: little.Uint64(data[4:]), number: little.Uint64(data[12:]), first: little.Uint64(data[20:]), groups: little.Uint64(data[28:]), writers: int(little.Uint32(data[36:]))}
 	if n != segmentHeaderBytes || !errors.Is(e, io.ErrUnexpectedEOF) || string(data[:4]) != "GS28" || little.Uint32(data[40:]) != crc32.Checksum(data[:40], checksums) ||
-		h.store != c.storeID || h.number != id || h.first == 0 || h.first > math.MaxInt64/16 || h.groups == 0 || h.groups > math.MaxInt/walSlotControlBytes || h.writers < 1 || h.writers > 2 {
+		h.store != c.storeID || h.number != id || h.first == 0 || h.first > math.MaxInt64/16 || h.groups == 0 || h.groups > uint64(math.MaxInt/walSlotControlBytes) || h.writers < 1 || h.writers > 2 {
 		return empty, fmt.Errorf("invalid Geo WAL segment %d", id)
 	}
 	return h, nil

@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -27,10 +28,12 @@ import (
 
 const maxRequestBytes = 1 << 20
 
-// NewQueryHandler serves the project JSON query protocol. The caller guards
+// NewQueryHandler serves JSON queries and typed binary lookups. The caller guards
 // the lifetime of the underlying service while the request is in flight.
 func NewQueryHandler(s *queryservice.Service, concurrency int) http.Handler {
 	slots := make(chan struct{}, max(1, concurrency))
+	streams := make(chan struct{}, cap(slots))
+	buffers := make(lookupBuffers, min(cap(slots), 32))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -38,8 +41,12 @@ func NewQueryHandler(s *queryservice.Service, concurrency int) http.Handler {
 			return
 		}
 		contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err == nil && (contentType == lookupType || contentType == streamType) {
+			serveLookup(w, r, s, slots, streams, buffers, contentType == streamType)
+			return
+		}
 		if err != nil || contentType != "application/json" {
-			writeError(w, http.StatusUnsupportedMediaType, "bad_data", "expected application/json")
+			writeError(w, http.StatusUnsupportedMediaType, "bad_data", "expected application/json or Geo lookup v1")
 			return
 		}
 		ctx, cancel, limits := s.Begin(r.Context())
@@ -91,7 +98,9 @@ func NewQueryHandler(s *queryservice.Service, concurrency int) http.Handler {
 			return
 		}
 		ctx = httputil.ContextFromRequest(ctx, r)
-		result, err := s.Evaluate(ctx, body.Query, start, end, step, limits)
+		buf := buffers.get()
+		defer buffers.put(buf)
+		result, err := s.EvaluateHTTP(ctx, body.Query, start, end, step, limits, buf)
 		if err != nil {
 			numericError(w, err, result.Notes)
 			return
@@ -112,7 +121,7 @@ func NewQueryHandler(s *queryservice.Service, concurrency int) http.Handler {
 				queryError(w, geo.ErrQueryLimit)
 				return
 			}
-		} else {
+		} else if result.JSON == nil {
 			out, err = (v1.JSONCodec{}).Encode(&v1.Response{
 				Status: "success", Data: &v1.QueryData{ResultType: result.Value.Type(), Result: result.Value},
 				Warnings: result.Warnings, Infos: result.Infos,
@@ -129,6 +138,11 @@ func NewQueryHandler(s *queryservice.Service, concurrency int) http.Handler {
 		_ = controller.SetWriteDeadline(deadline)
 		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
 		w.Header().Set("Content-Type", "application/json")
+		if result.JSON != nil {
+			w.Header().Set("Content-Length", strconv.Itoa(result.JSON.Len()))
+			_, _ = result.JSON.WriteTo(w)
+			return
+		}
 		_, _ = w.Write(out)
 	})
 }

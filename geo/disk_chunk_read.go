@@ -32,6 +32,9 @@ func (c *chunkDisk) readQueryRecord(ctx context.Context, n uint64, q *Query, sou
 		if e != nil {
 			return Record{}, 0, e
 		}
+		if q != nil {
+			q.probes.disk++
+		}
 		v, err := mapQueryChunk(c.partDir(p), p, &c.mappings)
 		if err != nil {
 			return Record{}, 0, err
@@ -145,6 +148,9 @@ type latestMatch struct {
 func (c *chunkDisk) latestBetween(ctx context.Context, series string, mint, maxt int64, through uint64, inspect func() error, q *Query) (latestMatch, error) {
 	var best latestMatch
 	err := c.walkTimeIndexes(ctx, through, series, mint, maxt, &best.blockKey, func(idx *keyIndex) error {
+		if q != nil {
+			q.probes.disk++
+		}
 		from := mint
 		if best.lsn != 0 {
 			if best.time == maxt {

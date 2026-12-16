@@ -13,11 +13,12 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 // Charge both the ready queue and sync grouping table per lane.
 // All entries refer to the original, bounded in-flight descriptors.
-const walSlotControlBytes = 432
+const walSlotControlBytes = int(unsafe.Sizeof(walSlot{})) + 4*walItemBytes
 
 type walSyncFile interface {
 	io.Writer
@@ -41,6 +42,8 @@ type walSlot struct {
 	rows                                     []Record
 	items                                    []*item
 	dispatched, returned, completed, blocked time.Time
+	syncStart, syncEnd                       time.Time
+	linger                                   time.Duration
 	done                                     chan struct{}
 	err                                      error
 }
@@ -60,6 +63,10 @@ type walPipeline struct {
 	pageMu                     sync.Mutex // Serializes tail appends with the timer callback.
 	open                       *walPage
 	pages                      []walPage
+	encoding                   chan *walPage
+	pendingFrame               *sync.Cond
+	compactFrames              bool      // Coordinator's hint from completed, ordinary frames.
+	prefixReady                time.Time // Latest WAL/build completion of any earlier group.
 	sealed                     chan *walPage
 	pool                       walBlockPool
 	rows                       walRowCache
@@ -69,7 +76,7 @@ type walPipeline struct {
 	workers                    sync.WaitGroup
 	ring                       []walSlot
 	head, count                int
-	waiting                    map[string][]*item
+	waiting                    map[string]itemQueue
 	defining                   map[string]bool
 	assigned                   uint64
 	segment                    *walSegment
@@ -77,14 +84,23 @@ type walPipeline struct {
 	nextSlot                   uint64
 	segmentBytes, segmentLimit int64
 	beforeSync                 func(uint64) error
+	beforeFrame                func(uint64)
+	traceSync                  func(walSyncCoverage)
+}
+
+// Each independently checksummed frame carries one commit group. Direct
+// publications have no L0. Zero pages denotes the older frame transport.
+type walSyncCoverage struct {
+	firstLSN                uint64
+	pages, groups, l0, rows int
 }
 
 func newWALPipeline(d *disk, o StoreOptions) *walPipeline {
 	p := &walPipeline{
 		pageWait: o.WALPageWait,
-		rows:     walRowCache{limit: o.groupCache() / 4},
+		rows:     walRowCache{limit: o.groupCache()/4 + o.walRowExtra()},
 		disk:     d, assigned: d.last,
-		waiting: make(map[string][]*item), defining: make(map[string]bool),
+		waiting: make(map[string]itemQueue), defining: make(map[string]bool),
 		segmentLimit: int64(o.WALSegmentBytes),
 		writers:      make([]walLane, o.WALWriters),
 		batches:      o.WALSyncBatches, limit: o.WALSyncBytes,
@@ -94,6 +110,11 @@ func newWALPipeline(d *disk, o StoreOptions) *walPipeline {
 	if p.pageWait > 0 {
 		p.pages = make([]walPage, maxPerLane)
 		p.sealed = make(chan *walPage, maxPerLane)
+		if o.ParallelParts {
+			p.encoding = make(chan *walPage, maxPerLane)
+			p.pendingFrame = sync.NewCond(&p.pageMu)
+			p.workers.Go(p.runPageEncoder)
+		}
 	} else {
 		p.ring = make([]walSlot, o.WALInflightGroups)
 		maxPerLane = max(perLane, min(maxPerLane, len(p.ring)))
@@ -259,7 +280,7 @@ func (p *walPipeline) runWriter(id int) {
 // lane, including all later work, even if some bytes reached the file.
 func (p *walPipeline) finishSync(id int, slots []*walSlot, failure error) error {
 	if failure == nil {
-		failure = p.syncGroup(id, slots[0], slices.Values(slots))
+		failure = p.syncGroup(id, slots[0], 0, slices.Values(slots))
 	}
 	completed := time.Now()
 	for _, h := range slots {
@@ -308,7 +329,7 @@ func (p *walPipeline) write(h *walSlot, length int) error {
 	return nil
 }
 
-func (p *walPipeline) syncGroup(id int, first *walSlot, slots iter.Seq[*walSlot]) error {
+func (p *walPipeline) syncGroup(id int, first *walSlot, pages int, slots iter.Seq[*walSlot]) error {
 	if p.beforeSync != nil {
 		if err := p.beforeSync(first.first); err != nil {
 			return err
@@ -317,21 +338,27 @@ func (p *walPipeline) syncGroup(id int, first *walSlot, slots iter.Seq[*walSlot]
 	start := time.Now()
 	err := first.file.Sync()
 	if m := p.disk.metrics; m != nil {
-		elapsed := time.Since(start).Seconds()
+		end := time.Now()
+		elapsed := end.Sub(start).Seconds()
 		m.walSync.Observe(elapsed)
 		m.wait.WithLabelValues("wal_sync").Observe(elapsed)
 		m.writerSeconds.WithLabelValues(strconv.Itoa(id)).Add(elapsed)
 		if err == nil {
-			size, rows, distinct, frames := 0, 0, 0, 0
+			size, distinct := 0, 0
+			coverage := walSyncCoverage{firstLSN: first.first, pages: pages}
 			for h := range slots {
-				frames++
+				h.syncStart, h.syncEnd = start, end
+				coverage.groups++
+				if h.source.build.job != nil {
+					coverage.l0++
+				}
 				if h.stats.first != first.first {
 					h.stats.first = first.first
 					distinct++
 				}
 				size += h.encoded
 				m.walEncodingInput.Add(float64(h.plan.bytes))
-				rows += len(h.rows)
+				coverage.rows += len(h.rows)
 				actual := h.plan
 				actual.bytes = h.encoded
 				h.stats.synced(m, actual)
@@ -340,7 +367,14 @@ func (p *walPipeline) syncGroup(id int, first *walSlot, slots iter.Seq[*walSlot]
 					m.walPackedBytes.Add(float64(h.encoded))
 				}
 			}
-			m.synced(id, distinct, frames, size, rows)
+			m.synced(id, distinct, coverage.groups, size, coverage.rows)
+			m.syncL0.Observe(float64(coverage.l0))
+			if pages > 0 {
+				m.syncPages.Observe(float64(pages))
+			}
+			if p.traceSync != nil {
+				p.traceSync(coverage)
+			}
 		}
 	}
 	return err
@@ -358,7 +392,7 @@ func (p *walPipeline) closeFiles() error {
 func (p *walPipeline) close(s *Store) {
 	p.drain(s)
 	if p.pages != nil {
-		close(p.sealed)
+		p.stopPageWorkers()
 	} else {
 		for i := range p.writers {
 			close(p.writers[i].jobs)
@@ -425,10 +459,12 @@ func (p *walPipeline) deferDependency(ss *seriesSummary, i *item) bool {
 		if !p.defining[name] {
 			return false
 		}
-	} else if ss.pendingRows == 0 || i.record.Time > max(ss.pendingMax, ss.maxTime) && len(p.waiting[name]) == 0 {
+	} else if ss.pendingRows == 0 || i.record.Time > max(ss.pendingMax, ss.maxTime) && p.waiting[name].first == nil {
 		return false
 	}
-	p.waiting[name] = append(p.waiting[name], i)
+	q := p.waiting[name]
+	q.push(i)
+	p.waiting[name] = q
 	return true
 }
 
@@ -454,7 +490,7 @@ func (p *walPipeline) track(h *walSlot) {
 }
 
 func (p *walPipeline) untrack(s *Store, h *walSlot) {
-	var resumed []*item
+	var resumed itemQueue
 	for _, it := range h.items {
 		if !it.fresh {
 			continue
@@ -470,14 +506,15 @@ func (p *walPipeline) untrack(s *Store, h *walSlot) {
 			}
 		}
 		if len(p.waiting) > 0 {
-			if items := p.waiting[r.Series]; len(items) != 0 {
-				resumed = append(resumed, items...)
+			if items := p.waiting[r.Series]; items.first != nil {
+				resumed.join(items)
 				delete(p.waiting, r.Series)
 			}
 		}
 	}
-	if len(resumed) > 0 {
-		s.carry = append(resumed, s.carry...)
+	if resumed.first != nil {
+		resumed.join(s.carry)
+		s.carry = resumed
 	}
 }
 
@@ -496,6 +533,17 @@ func (p *walPipeline) submit(s *Store, g *commitGroup) {
 }
 
 func (p *walPipeline) dispatch(s *Store, g *commitGroup) error {
+	// Do not hold a new reservation while a full worker queue prevents
+	// publication of an earlier, already durable prefix.
+	for s.builders != nil && len(s.builders.jobs) == cap(s.builders.jobs) {
+		p.retireReady(s)
+		if s.failure != nil {
+			return s.failure
+		}
+		if len(s.builders.jobs) == cap(s.builders.jobs) {
+			s.advanceWork()
+		}
+	}
 	if p.segment == nil || p.segmentBytes >= p.segmentLimit {
 		if err := p.openSegment(s); err != nil {
 			return err
@@ -577,7 +625,7 @@ func (p *walPipeline) dispatch(s *Store, g *commitGroup) error {
 	*h = walSlot{
 		first: p.assigned + 1, number: p.nextSlot, seg: p.segment, file: p.files[lane],
 		plan: g.plan, buffer: buf, done: done, source: plan,
-		items: make([]*item, len(g.items)), dispatched: time.Now(),
+		items: make([]*item, len(g.items)), dispatched: time.Now(), linger: g.linger,
 	}
 	planned := h.source.index + h.source.private
 	copy(h.items, g.items)
@@ -588,6 +636,11 @@ func (p *walPipeline) dispatch(s *Store, g *commitGroup) error {
 		s.budget.take(inflightStage, -unused)
 	}
 	p.track(h)
+	if job := h.source.build.job; job != nil {
+		job.items, job.rows = h.items, h.rows
+		job.done = make(chan struct{})
+		s.builders.jobs <- job
+	}
 	p.nextSlot++
 	p.segmentBytes += int64(h.plan.bytes)
 	p.assigned += uint64(len(h.rows))
@@ -615,7 +668,15 @@ func (p *walPipeline) firstDone() <-chan struct{} {
 	if p == nil || p.count == 0 || !p.at(0).blocked.IsZero() {
 		return nil
 	}
-	return p.at(0).done
+	h := p.at(0)
+	if job := h.source.build.job; job != nil {
+		select {
+		case <-h.done:
+			return job.done
+		default:
+		}
+	}
+	return h.done
 }
 
 func (p *walPipeline) retireReady(s *Store) {
@@ -626,11 +687,41 @@ func (p *walPipeline) retireReady(s *Store) {
 		default:
 			return
 		}
+		job := h.source.build.job
+		completed := h.completed
+		if job != nil {
+			select {
+			case <-job.done:
+			default:
+				return
+			}
+			if job.finished.After(completed) {
+				completed = job.finished
+			}
+			if m := s.metrics; m != nil {
+				m.observeStorageStageDuration("l0", "wal_overlap", max(0, min(job.finished.Sub(job.started), h.completed.Sub(job.started))))
+				if !h.syncEnd.IsZero() {
+					begin := max(time.Duration(0), h.syncStart.Sub(job.started))
+					end := min(job.finished.Sub(job.started), h.syncEnd.Sub(job.started))
+					m.observeStorageStageDuration("l0", "sync_overlap", max(0, end-begin))
+					m.observeStorageStageDuration("l0", "after_sync", max(0, job.finished.Sub(h.syncEnd)))
+				}
+			}
+		}
 		ready := time.Now()
 		synced := h.err == nil
 		if m := s.metrics; m != nil {
 			if h.blocked.IsZero() {
-				elapsed := ready.Sub(h.completed).Seconds()
+				// The earliest possible ordered retirement is the maximum
+				// completion of this group and every predecessor. Isolate
+				// that dependency from scheduling and publication work.
+				if job != nil {
+					m.observeStorageStageDuration("l0", "predecessor", max(0, p.prefixReady.Sub(completed)))
+				}
+				if completed.After(p.prefixReady) {
+					p.prefixReady = completed
+				}
+				elapsed := ready.Sub(completed).Seconds()
 				m.walPredecessor.Observe(elapsed)
 				m.wait.WithLabelValues("publication").Observe(elapsed)
 			}
@@ -640,15 +731,18 @@ func (p *walPipeline) retireReady(s *Store) {
 			h.err = s.failure
 		case h.err != nil:
 			h.err = fmt.Errorf("write Geo WAL from LSN %d: %w", h.first, h.err)
+		case job != nil && job.err != nil:
+			h.err = fmt.Errorf("build Geo L0 from LSN %d: %w", h.first, job.err)
 		case h.first != p.disk.last+1 || h.first != s.last+1:
 			h.err = errors.New("non-contiguous Geo WAL publication")
-		case !s.takeActive(&h.source, nil):
+		case !s.opts.ParallelParts && !s.takeActive(&h.source, nil):
 			if h.blocked.IsZero() {
 				h.blocked = ready
 			}
 			s.pressure = true
 			return
 		default:
+			p.observeFrameSize(h.plan.bytes, h.encoded, s.opts.WALBufferBytes)
 			if h.seg == p.segment {
 				p.segmentBytes -= int64(h.plan.bytes - h.encoded)
 			}
@@ -657,6 +751,9 @@ func (p *walPipeline) retireReady(s *Store) {
 			h.source.index = 0
 		}
 		if h.err != nil {
+			if job != nil {
+				s.discardPart(job)
+			}
 			if m := s.metrics; m != nil && synced {
 				m.syncedPending.Sub(float64(len(h.rows)))
 				m.syncedFailed.Add(float64(len(h.rows)))

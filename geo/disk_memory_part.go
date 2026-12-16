@@ -4,7 +4,9 @@
 package geo
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 )
@@ -132,11 +134,28 @@ func (c *chunkDisk) encodeMemoryWindow(w *chunkWriter, inputs []memoryDiskWindow
 			if lsnOrder {
 				return left.lsn(i) < right.lsn(j)
 			}
-			x, y := left.metadata(i), right.metadata(j)
-			return compareMemoryKeys(0, x.Series, x.Time, left.lsn(i), 0, y.Series, y.Time, right.lsn(j)) < 0
+			return compareSingleWindow(&left.rows[i], &right.rows[j]) < 0
 		}
-		for i := len(heap)/2 - 1; i >= 0; i-- {
-			memoryHeapDown(heap, i, less)
+		// A group occupies one interval in the log. Whole, disjoint
+		// intervals can be emitted in order with no per-row heap work.
+		// Age/size based merging can interleave LSNs, so prove it first.
+		disjoint := lsnOrder
+		if lsnOrder {
+			slices.SortFunc(heap, func(a, b memoryMergeCursor) int {
+				return cmp.Compare(inputs[a.part].part.lsn(index(a)), inputs[b.part].part.lsn(index(b)))
+			})
+			for i := 1; i < len(heap); i++ {
+				prev, next := &inputs[heap[i-1].part], &inputs[heap[i].part]
+				if prev.part.lsn(prev.order[len(prev.order)-1]) >= next.part.lsn(next.order[0]) {
+					disjoint = false
+					break
+				}
+			}
+			// Even when intervals overlap, the sorted cursors form a heap.
+		} else {
+			for i := len(heap)/2 - 1; i >= 0; i-- {
+				memoryHeapDown(heap, i, less)
+			}
 		}
 		for len(heap) > 0 {
 			cursor := heap[0]
@@ -166,22 +185,26 @@ func (c *chunkDisk) encodeMemoryWindow(w *chunkWriter, inputs []memoryDiskWindow
 					return err
 				}
 			} else {
-				r := part.metadata(i)
-				if label == nil || r.Series != previous {
-					previous = r.Series
-					label = []byte(r.Series)
+				row := &part.rows[i]
+				if label == nil || row.index.name != previous {
+					previous = row.index.name
+					label = []byte(previous)
 				}
-				if err := w.key(chunkKey{label, r.Time, part.lsn(i)}); err != nil {
+				if err := w.key(chunkKey{label, row.time, row.sequence}); err != nil {
 					return err
 				}
 				input.offsets[i-input.window.start] = w.dictPos
 			}
 			heap[0].at++
 			if heap[0].at == input.window.end-input.window.start {
+				if disjoint {
+					heap = heap[1:]
+					continue
+				}
 				heap[0] = heap[len(heap)-1]
 				heap = heap[:len(heap)-1]
 			}
-			if len(heap) > 0 {
+			if !disjoint && len(heap) > 1 {
 				memoryHeapDown(heap, 0, less)
 			}
 		}

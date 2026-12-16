@@ -22,6 +22,7 @@ import (
 
 	"github.com/golang/snappy"
 	"github.com/prometheus/common/model"
+	"go.uber.org/atomic"
 
 	"github.com/prometheus/prometheus/geo/writepb"
 	v2 "github.com/prometheus/prometheus/geo/writepb/v2"
@@ -114,6 +115,7 @@ type Receiver struct {
 	limits                StoreOptions
 	budget                *ledger
 	labels                *labelCache
+	queryOptions          atomic.Pointer[ReceiverOptions]
 	mu                    sync.Mutex
 	opts                  *ReceiverOptions
 	inflight              int
@@ -154,6 +156,9 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 	}
 	r.mu.Lock()
 	r.opts = &opts
+	// A reader only needs the immutable schema generation. Do not wait
+	// for a burst of decoder admissions or a budget reclamation here.
+	r.queryOptions.Store(&opts)
 	r.wakeAdmissions()
 	r.mu.Unlock()
 	return nil
@@ -161,9 +166,7 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 
 // QuerySchemas returns the immutable schema snapshot used by a new query.
 func (r *Receiver) QuerySchemas() map[string]MetricSchema {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.opts.Metrics
+	return r.queryOptions.Load().Metrics
 }
 
 // A completed decoder releases its execution slot before waiting for queue
@@ -235,15 +238,81 @@ func (l *decodeLease) grow(n int) error {
 	return nil
 }
 
-// Only the head of this bounded FIFO competes for admission. Waking all
-// blocked clients on every slot release causes lock contention and lets
-// newly arrived decoders repeatedly overtake older requests.
-func (r *Receiver) wakeAdmissions() {
-	if head := r.pending.Front(); head != nil {
-		select {
-		case head.Value.(chan struct{}) <- struct{}{}:
-		default:
+type decodeWaiter struct {
+	wake   chan struct{}
+	length int64
+	opts   *ReceiverOptions
+	lease  decodeLease
+}
+
+func (d *decodeWaiter) signal() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+// The caller owns the ledger lock and has checked D and J together.
+func (b *ledger) claimDecode(reserved, needed int) decodeLease {
+	b.private(decodeStage, reserved)
+	b.promise(decodeStage, needed-reserved)
+	b.claimReceipt()
+	b.commit(decodeStage, metadataStage)
+	return decodeLease{b: b, bytes: reserved, promised: needed - reserved, receipt: true}
+}
+
+// A single handoff can populate several available decoder slots. Otherwise
+// each waking goroutine must be scheduled before the next one can run.
+// Grant only a contiguous prefix, under the same locks and admission rules
+// as acquire. Leave unknown lengths, pressure and reload errors to the
+// ordinary head waiter. No eviction, borrowing or I/O in this loop.
+func (r *Receiver) grantDecoders() {
+	b := r.budget
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for range min(8, r.opts.DecodeConcurrency-r.inflight) {
+		e := r.pending.Front()
+		if e == nil {
+			break
 		}
+		d := e.Value.(*decodeWaiter)
+		if d.length < 0 || d.length > int64(min(r.opts.MaxCompressedBytes, r.limits.DecodeBytes)) {
+			break
+		}
+		reserved := int(d.length)
+		needed, receipt := b.decodeFootprint(reserved), b.receiptCost()
+		if needed > b.goal(decodeStage)-b.accounts[decodeStage].used() ||
+			max(0, needed-b.gap(decodeStage))+max(0, receipt-b.gap(metadataStage)) > max(0, b.free()) ||
+			receipt != 0 && !b.permit(metadataStage, receipt, false) || !b.permit(decodeStage, needed, false) {
+			break
+		}
+		d.opts, d.lease = r.opts, b.claimDecode(reserved, needed)
+		r.inflight++
+		r.leaveDecodeQueue(e, reserved)
+		if r.metrics != nil {
+			r.metrics.decoderGrants.Inc()
+		}
+		d.signal()
+	}
+}
+
+func (r *Receiver) leaveDecodeQueue(entry *list.Element, reserved int) {
+	r.waiters--
+	r.waitingBytes -= reserved
+	r.budget.queuedDecoders.Add(-1)
+	r.pending.Remove(entry)
+}
+
+// Called with r.mu held. Unreserved waiters cannot overtake the head.
+func (r *Receiver) wakeAdmissions() {
+	if r.limits.ParallelParts && r.pending.Len() > 1 && r.inflight < r.opts.DecodeConcurrency {
+		r.grantDecoders()
+		if r.inflight >= r.opts.DecodeConcurrency {
+			return
+		}
+	}
+	if head := r.pending.Front(); head != nil {
+		head.Value.(*decodeWaiter).signal()
 	}
 }
 
@@ -265,6 +334,7 @@ func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions,
 	defer r.mu.Unlock()
 	var timer *time.Timer
 	var entry *list.Element
+	var queued *decodeWaiter
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, decodeLease{}, err
@@ -315,13 +385,10 @@ func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions,
 					waiting = decodeStage
 				}
 			default:
-				b.private(decodeStage, reserved)
-				b.promise(decodeStage, needed-reserved)
-				b.claimReceipt()
-				b.commit(decodeStage, metadataStage)
+				lease := b.claimDecode(reserved, needed)
 				b.mu.Unlock()
 				r.inflight++
-				return opts, decodeLease{b: b, bytes: reserved, promised: needed - reserved, receipt: true}, nil
+				return opts, lease, nil
 			}
 			if waiting != noStage {
 				b.beginWait(waiting, time.Now())
@@ -346,27 +413,29 @@ func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions,
 			}
 			r.waiters++
 			r.waitingBytes += reserved
+			r.budget.queuedDecoders.Add(1)
 			timer = time.NewTimer(r.limits.DecodeWait)
-			entry = r.pending.PushBack(make(chan struct{}, 1))
+			queued = &decodeWaiter{wake: make(chan struct{}, 1), length: length}
+			entry = r.pending.PushBack(queued)
 			defer func() {
 				timer.Stop()
-				r.waiters--
-				r.waitingBytes -= reserved
+				if queued.opts != nil {
+					return
+				}
 				head := r.pending.Front() == entry
-				r.pending.Remove(entry)
+				r.leaveDecodeQueue(entry, reserved)
 				if head && r.inflight < r.opts.DecodeConcurrency {
 					r.wakeAdmissions()
 				}
 			}()
 		}
-		wake := entry.Value.(chan struct{})
 		r.mu.Unlock()
 		if pressure {
 			r.budget.waitForCapacity(1)
 		}
 		var err error
 		select {
-		case <-wake:
+		case <-queued.wake:
 		case <-space:
 		case <-ctx.Done():
 			err = ctx.Err()
@@ -379,6 +448,19 @@ func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions,
 			r.budget.waitForCapacity(-1)
 		}
 		r.mu.Lock()
+		if queued.opts != nil {
+			// Cancellation and the deadline may win after a lease has
+			// been granted but before this waiter reacquires r.mu.
+			if err == nil {
+				err = ctx.Err()
+			}
+			if err == nil {
+				return queued.opts, queued.lease, nil
+			}
+			queued.lease.release()
+			r.inflight--
+			r.wakeAdmissions()
+		}
 		if err != nil {
 			return nil, decodeLease{}, err
 		}

@@ -58,39 +58,33 @@ func (s *Store) independentRow(g *commitGroup, spare int) *item {
 		r := &i.record
 		_, seen := blocked[r.Series]
 		blocked[r.Series] = struct{}{}
-		if seen || i == g.items[0] || i.history != nil || s.pipeline.defining[r.Series] || len(s.pipeline.waiting[r.Series]) != 0 {
+		if seen || i == g.items[0] || i.history != nil || s.pipeline.defining[r.Series] || s.pipeline.waiting[r.Series].first != nil {
 			return false
 		}
 		if ss := s.summaries[r.Series]; ss != nil && (ss.pendingRows != 0 || r.Time <= ss.maxTime) {
 			return false
 		}
 		need := r.page.bytes + i.block.bytes + s.opts.walDescriptorBytes() + walItemBytes + walFreshBytes
-		if r.page.bytes+headBaseBytes+headRowBytes <= s.opts.ActiveHeadBytes {
+		if !s.opts.ParallelParts && r.page.bytes+headBaseBytes+headRowBytes <= s.opts.ActiveHeadBytes {
 			need += headBaseBytes + headRowBytes
 		}
 		return need <= spare
 	}
-	for _, q := range []*[]*item{&g.items, &s.carry, &s.history.ready} {
-		for j, i := range *q {
-			if canPass(i) {
-				*q = slices.Delete(*q, j, j+1)
-				return i
-			}
-		}
-	}
-	var pos [2]int
-	for pos[0] < len(s.queues[0]) || pos[1] < len(s.queues[1]) {
-		c := 0
-		if pos[0] == len(s.queues[0]) || pos[1] < len(s.queues[1]) && s.queues[1][pos[1]].ordinal < s.queues[0][pos[0]].ordinal {
-			c = 1
-		}
-		j := pos[c]
-		i := s.queues[c][j]
+	for j, i := range g.items {
 		if canPass(i) {
-			s.queues[c] = slices.Delete(s.queues[c], j, j+1)
+			g.items = slices.Delete(g.items, j, j+1)
 			return i
 		}
-		pos[c]++
+	}
+	for _, q := range []*itemQueue{&s.carry, &s.history.ready, &s.input} {
+		var prev *item
+		for i := q.first; i != nil; i = i.next {
+			if canPass(i) {
+				q.unlink(prev, i)
+				return i
+			}
+			prev = i
+		}
 	}
 	return nil
 }

@@ -65,7 +65,16 @@ func (q *Query) latest(ctx context.Context, series string, maxt int64) (latestMa
 		}
 		return latestMatch{blockKey: k}, nil
 	}
-	err := q.view.visitHead(ctx, series, math.MinInt64, math.MaxInt64, func(ts int64, n uint64) error {
+	s := q.view.s
+	// A bounded L0 or L1 newer than the evaluation instant can be
+	// skipped before touching its row index. Keep the legacy Head's
+	// full traversal and observation budget unchanged.
+	throughTime := int64(math.MaxInt64)
+	if s.opts.ParallelParts {
+		throughTime = maxt
+	}
+	s.indexMu.RLock()
+	err := s.visitResident(series, math.MinInt64, throughTime, q.view.lsn, &q.probes, func(ts int64, n uint64) error {
 		if err := inspect(); err != nil {
 			return err
 		}
@@ -74,6 +83,7 @@ func (q *Query) latest(ctx context.Context, series string, maxt int64) (latestMa
 		}
 		return nil
 	})
+	s.indexMu.RUnlock()
 	if err != nil {
 		return latestMatch{}, err
 	}

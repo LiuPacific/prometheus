@@ -51,11 +51,19 @@ func (s *Service) mixed(ctx context.Context, text string, ast parser.Expr, root 
 		return Result{}, fmt.Errorf("%w: %w", ErrBadData, err)
 	}
 	ex := &execution{
-		service: s, query: q, storage: newHybridQueryable(s.data, ast, at.UnixMilli()),
+		service: s, query: q,
 		text: text, at: at, root: root, limits: limits,
 		uses: make(map[*expr.Node]int), values: make(map[*expr.Node]*stageValue),
 	}
 	ex.countUses(root)
+	// Only native PromQL stages can read virtual series. A pure Geo
+	// projection needs neither the registration maps nor an AST walk.
+	for n := range ex.uses {
+		if n.Op == "native" {
+			ex.storage = newHybridQueryable(s.data, ast, at.UnixMilli())
+			break
+		}
+	}
 	value, err := ex.eval(ctx, root)
 	warnings, infos := ex.notes.AsStrings(text, 10, 10)
 	out := Result{Notes: Notes{warnings, infos}}

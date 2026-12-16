@@ -279,7 +279,7 @@ func TestWALBlockPoolStalledAfterGrowth(t *testing.T) {
 // without attempting to drain them through the Store publication path.
 func closeTestPages(p *walPipeline) {
 	p.flushPage("close")
-	close(p.sealed)
+	p.stopPageWorkers()
 	p.workers.Wait()
 }
 

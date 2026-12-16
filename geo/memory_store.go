@@ -16,6 +16,7 @@ type memoryPartState struct {
 	part   *memoryPart
 	chunks int
 	busy   bool
+	l0     bool
 }
 
 const (
@@ -74,6 +75,9 @@ const (
 func (s *Store) reserveInstall(j *maintenanceJob, assemble func()) installBlock {
 	b := s.budget
 	b.mu.Lock()
+	if j.index > b.goal(partStage)-b.accounts[partStage].used() || j.work > b.free() {
+		b.dropIndexes()
+	}
 	switch {
 	case !b.permit(partStage, j.index, false):
 		b.mu.Unlock()
@@ -129,8 +133,21 @@ func (s *Store) reserveInstall(j *maintenanceJob, assemble func()) installBlock 
 		return status
 	}
 	b.commit(partStage, workStage)
-	s.pendingParts++
+	s.reservePartSlot()
 	return installOK
+}
+
+// The coordinator allocates one slot per output before launching work.
+// Installing the result can only preserve or reduce this total. Sampling
+// pending and visible gauges separately can miss a peak or race a handoff.
+func (s *Store) reservePartSlot() {
+	s.pendingParts++
+	if n := len(s.parts) + s.pendingParts; n > s.peakPartSlots {
+		s.peakPartSlots = n
+		if s.metrics != nil {
+			s.metrics.partSlotPeak.Set(float64(n))
+		}
+	}
 }
 
 func (s *Store) unreserveInstall(j *maintenanceJob) {
@@ -180,6 +197,8 @@ func (s *Store) install(j *maintenanceJob, p *memoryPart) {
 		m.partRows.Observe(float64(p.count()))
 		if j.kind == mergeParts {
 			m.memoryMerges.Inc()
+			m.mergeInputs.Observe(float64(len(j.parts)))
+			m.mergePages.Observe(float64(len(p.pages)))
 		}
 	}
 }
@@ -188,14 +207,17 @@ func (s *Store) releasePart(state *memoryPartState) {
 	p := state.part
 	if p.firstReadable == 0 {
 		for _, pg := range p.pages {
-			pg.share.drop(s.budget, partStage, pg.bytes, 1)
+			s.budget.dropPartPage(pg)
 		}
 	} else {
 		for _, r := range p.rows[p.firstReadable:] {
-			r.page.share.drop(s.budget, partStage, r.page.bytes, 1)
+			s.budget.dropPartPage(r.page)
 		}
 	}
 	s.budget.private(partStage, -memoryPartStateBytes-p.indexBytes)
+	if state.l0 && !s.reclaiming && !s.draining && s.drain == nil {
+		s.budget.saveIndex(p)
+	}
 	state.part = nil
 }
 
@@ -320,7 +342,9 @@ func (s *Store) startMerge(available []*memoryPartState) bool {
 		return false
 	}
 	slices.SortFunc(available, func(a, b *memoryPartState) int {
-		if a.part.bytes == b.part.bytes {
+		// Prefer adjacent L0 ranges. A dense L1 has a direct reverse
+		// index and stays disjoint from its neighbors at flush time.
+		if s.opts.ParallelParts || a.part.bytes == b.part.bytes {
 			return a.part.oldest.Compare(b.part.oldest)
 		}
 		return a.part.bytes - b.part.bytes
@@ -332,7 +356,10 @@ func (s *Store) startMerge(available []*memoryPartState) bool {
 		// Reject an impossible pair before copying the page directory of
 		// even the smallest input. This executes on every scheduling pass.
 		if base.part.bytes > (s.opts.MemoryPartMaxBytes-memoryPartStateBytes)/2 {
-			break
+			if !s.opts.ParallelParts {
+				break
+			}
+			continue
 		}
 		count := 0
 		window := base.part.windows[0].window
@@ -345,7 +372,7 @@ func (s *Store) startMerge(available []*memoryPartState) bool {
 			if !eligible(p) {
 				continue
 			}
-			if count >= s.opts.MemoryMergeMaxInputs || (p.bytes-1)/base.part.bytes >= s.opts.MemoryMergeSizeRatio {
+			if count >= s.opts.MemoryMergeMaxInputs || (max(base.part.bytes, p.bytes)-1)/min(base.part.bytes, p.bytes) >= s.opts.MemoryMergeSizeRatio {
 				break
 			}
 			index := p.indexBytes + memoryPartStateBytes
@@ -386,6 +413,9 @@ func (s *Store) startMerge(available []*memoryPartState) bool {
 		}
 		s.launch(j, func() maintenanceResult {
 			started := time.Now()
+			if s.opts.ParallelParts && s.storage.afterSealStep != nil {
+				s.storage.afterSealStep("memory-merge")
+			}
 			p := mergeMemoryPartsMeasured(inputs, func(stage string, t time.Time) { s.metrics.observeStorageStage("memory_merge", stage, t) })
 			s.metrics.observeStorageStage("memory_merge", "total", started)
 			return maintenanceResult{job: j, part: p}

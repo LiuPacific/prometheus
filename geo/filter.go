@@ -40,14 +40,20 @@ type filterPlan struct {
 	held    int
 }
 
-func (q *Query) prepareFilters(ctx context.Context, schemas map[string]MetricSchema, predicates []Predicate) (_ filterPlan, retErr error) {
-	bytes := 128 * len(predicates)
-	if err := q.ReserveBytes(bytes); err != nil {
-		return filterPlan{}, err
+func (q *Query) prepareFilters(ctx context.Context, schemas map[string]MetricSchema, predicates []Predicate, storage []compiledPredicate) (_ filterPlan, retErr error) {
+	// Supplied storage belongs to an already charged lookup workspace.
+	// Other selectors still pay for their entire compiled plan here.
+	var bytes int
+	if len(predicates) > len(storage) {
+		bytes = 128 * len(predicates)
+		if err := q.ReserveBytes(bytes); err != nil {
+			return filterPlan{}, err
+		}
+		storage = make([]compiledPredicate, len(predicates))
 	}
-	plan := filterPlan{members: make([]compiledPredicate, len(predicates)), held: bytes}
+	plan := filterPlan{members: storage[:len(predicates)], held: bytes}
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && plan.held != 0 {
 			q.ReleaseBytes(plan.held)
 		}
 	}()
@@ -55,7 +61,7 @@ func (q *Query) prepareFilters(ctx context.Context, schemas map[string]MetricSch
 		if err := ctx.Err(); err != nil {
 			return filterPlan{}, err
 		}
-		plan.members[i].Predicate = p
+		plan.members[i] = compiledPredicate{Predicate: p}
 		var err error
 		switch p.Op {
 		case "geo_attr_eq":
@@ -217,7 +223,7 @@ func (g *GeometryResult) finishRow(row Observation, owns bool) error {
 
 // Filter applies an ordered list of predicates in a single pass over an immutable geometry.
 func (q *Query) Filter(ctx context.Context, g *GeometryResult, predicates []Predicate) (_ *GeometryResult, retErr error) {
-	plan, err := q.prepareFilters(ctx, g.schemas, predicates)
+	plan, err := q.prepareFilters(ctx, g.schemas, predicates, nil)
 	if err != nil {
 		return nil, err
 	}

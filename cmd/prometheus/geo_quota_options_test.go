@@ -69,6 +69,9 @@ func TestGeoQuotaFlags(t *testing.T) {
 	adaptive, err := geo.Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	defer adaptive.Close()
+	require.True(t, adaptive.Settings().ParallelParts)
+	require.True(t, adaptive.Settings().SeriesPages)
+	require.Equal(t, (256<<20)/5, adaptive.Settings().QueryCacheBytes)
 	effective = flags.effective(adaptive.Settings())
 	require.Equal(t, 3*time.Millisecond, effective["wal-page-wait"])
 	require.Zero(t, adaptive.Settings().GroupWait)
@@ -83,6 +86,21 @@ func TestGeoQuotaFlags(t *testing.T) {
 	require.Equal(t, "1048576 (auto)", effective["wal-buffer-bytes"])
 	require.Equal(t, 4<<20, effective["wal-buffers-initial-bytes"])
 	require.Equal(t, 16<<20, effective["wal-buffers-bytes"])
+	for _, tc := range []struct {
+		flags []string
+		cache int
+	}{
+		{[]string{"--storage.geo.memory-bytes=134217728"}, 0},
+		{[]string{"--storage.geo.memory-bytes=268435456", "--no-storage.geo.series-pages"}, 0},
+		{[]string{"--storage.geo.memory-bytes=268435456", "--no-storage.geo.series-pages", "--storage.geo.query-cache-bytes=1048576"}, 1 << 20},
+	} {
+		_, settings, err := parse(tc.flags...)
+		require.NoError(t, err)
+		db, err := geo.Open(t.TempDir(), settings)
+		require.NoError(t, err)
+		require.Equal(t, tc.cache, db.Settings().QueryCacheBytes)
+		require.NoError(t, db.Close())
+	}
 	for _, args := range [][]string{nil, {"--storage.geo.wal-writers=1"}} {
 		_, opts, err := parse(args...)
 		require.NoError(t, err)

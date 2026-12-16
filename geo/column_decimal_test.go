@@ -12,6 +12,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDecimalDeltasWideFallback(t *testing.T) {
+	for _, scale := range decimalScales {
+		for _, at := range []int{0, 1, 15, 16, 2047} {
+			for _, n := range []int64{math.MinInt32 - 1, math.MinInt32, math.MaxInt32, math.MaxInt32 + 1, -maxDecimal, maxDecimal} {
+				raw := make([]byte, 2048*8)
+				for i := range 2048 {
+					v := int64(i%5 - 3)
+					if i == at {
+						v = n
+					}
+					little.PutUint64(raw[i*8:], math.Float64bits(float64(v)/scale))
+				}
+				want, valid := wideDecimalDeltas(make([]byte, 0, len(raw)+1), raw, 0)
+				got, ok := decimalDeltas(nil, raw)
+				require.Equal(t, valid, ok)
+				if ok {
+					require.Equal(t, want, got)
+					roundTrip, err := expandDecimalDeltas(got, len(raw))
+					require.NoError(t, err)
+					require.Equal(t, raw, roundTrip)
+				}
+			}
+		}
+	}
+}
+
 func TestDecimalDeltasExact(t *testing.T) {
 	for _, scale := range decimalScales {
 		raw := make([]byte, 0, 64<<10)

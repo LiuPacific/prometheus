@@ -38,6 +38,7 @@ type Notes struct {
 type Result struct {
 	Value    parser.Value
 	Geometry *geo.GeometryResult
+	JSON     *geo.EncodedResult
 	Notes
 	close func()
 }
@@ -88,6 +89,19 @@ func (s *Service) prepare(ctx context.Context, text string, ranged bool) (parser
 // Evaluate executes an instant query, or a range query when step is positive.
 // The caller must close a successful result after consuming it.
 func (s *Service) Evaluate(ctx context.Context, text string, start, end time.Time, step time.Duration, limits Limits) (Result, error) {
+	return s.evaluate(ctx, text, start, end, step, limits, nil)
+}
+
+// EvaluateHTTP allows a geometry-only root to encode into private response
+// pages while its iterator is open. Close the result before reusing buf.
+func (s *Service) EvaluateHTTP(ctx context.Context, text string, start, end time.Time, step time.Duration, limits Limits, buf *geo.LookupBuffer) (Result, error) {
+	if buf == nil {
+		buf = new(geo.LookupBuffer)
+	}
+	return s.evaluate(ctx, text, start, end, step, limits, buf)
+}
+
+func (s *Service) evaluate(ctx context.Context, text string, start, end time.Time, step time.Duration, limits Limits, buf *geo.LookupBuffer) (Result, error) {
 	ast, root, err := s.prepare(ctx, text, step != 0)
 	if err != nil {
 		return Result{}, err
@@ -115,6 +129,20 @@ func (s *Service) Evaluate(ctx context.Context, text string, start, end time.Tim
 		}
 		out.Value, out.close = result.Value, q.Close
 		return out, nil
+	}
+	if buf != nil && (root.Op == "geo" || root.Op == "geo_latest") {
+		q := s.open()
+		// A bare selector has no dependent stages. LookupJSON
+		// already binds it before any storage read. Build parser source
+		// positions only when an error actually needs reporting.
+		json, err := q.LookupJSON(ctx, root.Matchers, start.UnixMilli(), root.MaxAgeMS, buf)
+		if err != nil {
+			if bindErr := expr.Bind(root, q.Bind); bindErr != nil {
+				return Result{}, fmt.Errorf("%w: %w", ErrBadData, bindErr)
+			}
+			return Result{}, atNode(root, err)
+		}
+		return Result{JSON: json, close: json.Release}, nil
 	}
 	return s.mixed(ctx, text, ast, root, start, limits)
 }

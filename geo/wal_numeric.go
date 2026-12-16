@@ -308,6 +308,21 @@ func packIntegerRuns(dst, ints []byte, id byte) ([]byte, bool) {
 			y := int32(little.Uint32(ints[4*first:]))
 			d := int64(y) - int64(x)
 			end := first + 1
+			// Test four consecutive steps together on long runs. Widen
+			// before taking differences, so a wrap from MaxInt32 to
+			// MinInt32 can never look like a step of one. A mismatch
+			// resumes the scalar loop at the first unproved value.
+			for ; end+4 <= limit; end += 4 {
+				word := ints[4*end : 4*end+16]
+				a := int64(int32(little.Uint32(word)))
+				b := int64(int32(little.Uint32(word[4:])))
+				c := int64(int32(little.Uint32(word[8:])))
+				e := int64(int32(little.Uint32(word[12:])))
+				if (a-int64(y)-d)|(b-a-d)|(c-b-d)|(e-c-d) != 0 {
+					break
+				}
+				y = int32(e)
+			}
 			for ; end < limit; end++ {
 				next := int32(little.Uint32(ints[4*end:]))
 				if int64(next)-int64(y) != d {

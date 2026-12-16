@@ -39,6 +39,7 @@ func DefaultQueryLimits() QueryLimits {
 // Query evaluates sequential stages on one immutable snapshot with shared budgets.
 type Query struct {
 	projection             *columnProjection
+	probes                 partProbes
 	columnStats            columnReadStats
 	view                   View
 	schemas                map[string]MetricSchema
@@ -139,7 +140,33 @@ func appendAttribute(dst []byte, name string, v Attribute) []byte {
 	if v.IsText {
 		return appendJSONText(dst, columnStringBytes(v.Text))
 	}
-	n := v.Number
+	return appendJSONNumber(dst, v.Number)
+}
+
+func appendJSONNumber(dst []byte, n float64) []byte {
+	// Coordinates and measured values often have at most three decimal
+	// places. Only use the short form when it round-trips to the same
+	// binary64 value. In this range the ULP is much less than 0.001.
+	if n != 0 && math.Abs(n) < 1<<35 {
+		x := math.Abs(n)
+		units := uint64(x*1000 + 0.5)
+		if float64(units)/1000 == x {
+			if n < 0 {
+				dst = append(dst, '-')
+			}
+			dst = strconv.AppendUint(dst, units/1000, 10)
+			if part := units % 1000; part != 0 {
+				dst = append(dst, '.', '0'+byte(part/100))
+				if part%100 != 0 {
+					dst = append(dst, '0'+byte(part/10%10))
+					if part%10 != 0 {
+						dst = append(dst, '0'+byte(part%10))
+					}
+				}
+			}
+			return dst
+		}
+	}
 	switch {
 	case math.IsNaN(n), math.IsInf(n, 0):
 		dst = append(dst, `{"number":"`...)
@@ -235,17 +262,42 @@ func (g *GeometryResult) drop() {
 // Bind resolves the declared metric set for a selector, even when storage is empty.
 // Returned schemas belong to the immutable request snapshot.
 func (q *Query) Bind(matchers []*labels.Matcher, maxAgeMS *int64) (map[string]MetricSchema, error) {
+	return q.bind(matchers, maxAgeMS, false)
+}
+
+// Only internal, read-only consumers may borrow a single-metric schema
+// map. Public Bind always returns an independent selection.
+func (q *Query) bind(matchers []*labels.Matcher, maxAgeMS *int64, borrow bool) (map[string]MetricSchema, error) {
 	if maxAgeMS != nil && *maxAgeMS < 0 {
 		return nil, fmt.Errorf("%w: negative freshness", ErrInvalidArgument)
 	}
+	var single *labels.Matcher
+	metricFilters := 0
 	for _, m := range matchers {
-		if m.Name == labels.MetricName && m.Type == labels.MatchEqual {
+		if m.Name != labels.MetricName {
+			continue
+		}
+		metricFilters++
+		if m.Type == labels.MatchEqual {
+			single = m
 			if _, ok := q.schemas[m.Value]; !ok {
 				return nil, fmt.Errorf("%w: undeclared Geo metric %q", ErrInvalidArgument, m.Value)
 			}
 		}
 	}
-	chosen := map[string]MetricSchema{}
+	// An exact metric is already resolved, regardless of the number
+	// of declared metrics. Intersections still use the full matcher set.
+	if metricFilters == 1 && single != nil {
+		s := q.schemas[single.Value]
+		if maxAgeMS == nil && s.MaxAge == nil {
+			return nil, fmt.Errorf("%w: metric %q needs max_age or geo_latest(selector, age)", ErrInvalidArgument, single.Value)
+		}
+		if borrow && len(q.schemas) == 1 {
+			return q.schemas, nil
+		}
+		return map[string]MetricSchema{single.Value: s}, nil
+	}
+	var chosen map[string]MetricSchema
 	for name, s := range q.schemas {
 		matches := true
 		for _, m := range matchers {
@@ -260,7 +312,16 @@ func (q *Query) Bind(matchers []*labels.Matcher, maxAgeMS *int64) (map[string]Me
 		if maxAgeMS == nil && s.MaxAge == nil {
 			return nil, fmt.Errorf("%w: metric %q needs max_age or geo_latest(selector, age)", ErrInvalidArgument, name)
 		}
+		if borrow && len(q.schemas) == 1 {
+			return q.schemas, nil
+		}
+		if chosen == nil {
+			chosen = make(map[string]MetricSchema)
+		}
 		chosen[name] = s
+	}
+	if chosen == nil {
+		chosen = make(map[string]MetricSchema)
 	}
 	return chosen, nil
 }
@@ -346,9 +407,10 @@ func spend(left *int, n uint64, what string) error {
 	return nil
 }
 
-func matchesSeries(ls labels.Labels, matchers []*labels.Matcher) bool {
+// The caller has already checked the metric against the bound schema set.
+func matchesBoundSeries(ls labels.Labels, matchers []*labels.Matcher) bool {
 	for _, m := range matchers {
-		if !m.Matches(ls.Get(m.Name)) {
+		if m.Name != labels.MetricName && !m.Matches(ls.Get(m.Name)) {
 			return false
 		}
 	}

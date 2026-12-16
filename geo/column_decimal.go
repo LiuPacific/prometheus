@@ -16,9 +16,8 @@ const maxDecimal = 1 << 52
 
 var decimalScales = [...]float64{1, 10, 100, 1000, 10000, 100000, 1e6, 1e7, 1e8, 1e9}
 
-// Encode a scale index followed by signed varints of successive differences.
-// This is the disk path only. WAL sizing and publication do not re-encode
-// observations or wait for compression decisions.
+// Encode a scale index followed by signed varints of successive differences
+// for immutable disk columns and numeric read pages. WAL framing is separate.
 func decimalDeltas(dst, raw []byte) ([]byte, bool) {
 	if len(raw) < 32 || len(raw)%8 != 0 {
 		return dst, false
@@ -27,7 +26,46 @@ func decimalDeltas(dst, raw []byte) ([]byte, bool) {
 	if cap(dst) < len(raw)+1 {
 		dst = make([]byte, 0, len(raw)+1)
 	}
+	// Prove the common int32 case with the same bitwise inverse as the
+	// WAL. A wider exact value is possible only outside that range. The
+	// fallback starts at the current scale, retaining the original rule
+	// for unsuitable values late in a column.
 	for id, scale := range decimalScales {
+		dst = dst[:1]
+		dst[0] = byte(id)
+		var prev int64
+		for pos := 0; pos < len(raw); pos += 8 {
+			bits := little.Uint64(raw[pos:])
+			v := int64(walInteger(bits, scale))
+			if math.Float64bits(float64(v)/scale) != bits {
+				if math.Abs(math.Float64frombits(bits)*scale) >= math.MaxInt32 {
+					return wideDecimalDeltas(dst, raw, id)
+				}
+				if pos >= 128 {
+					return dst, false
+				}
+				break
+			}
+			dst = appendDecimalStep(dst, v-prev)
+			prev = v
+			if pos+8 == len(raw) {
+				return dst, len(dst) < len(raw)
+			}
+		}
+	}
+	return dst, false
+}
+
+func appendDecimalStep(dst []byte, d int64) []byte {
+	if d >= -64 && d < 64 {
+		return append(dst, byte(uint64(d<<1)^uint64(d>>63)))
+	}
+	return binary.AppendVarint(dst, d)
+}
+
+func wideDecimalDeltas(dst, raw []byte, first int) ([]byte, bool) {
+	for id := first; id < len(decimalScales); id++ {
+		scale := decimalScales[id]
 		dst = dst[:1]
 		dst[0] = byte(id)
 		var prev int64
@@ -43,13 +81,8 @@ func decimalDeltas(dst, raw []byte) ([]byte, bool) {
 				}
 				break
 			}
-			d := v - prev
+			dst = appendDecimalStep(dst, v-prev)
 			prev = v
-			if d >= -64 && d < 64 {
-				dst = append(dst, byte(uint64(d<<1)^uint64(d>>63)))
-			} else {
-				dst = binary.AppendVarint(dst, d)
-			}
 			if pos+8 == len(raw) {
 				return dst, len(dst) < len(raw)
 			}

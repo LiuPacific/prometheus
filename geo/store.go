@@ -74,7 +74,7 @@ type logBackend interface {
 }
 
 type item struct {
-	ordinal         uint64
+	next            *item
 	history         *historyWork
 	summary         *seriesSummary
 	record          Record
@@ -127,8 +127,8 @@ type Store struct {
 	metrics               *storeMetrics
 
 	mu                     sync.Mutex
-	queues                 [2][]*item
-	carry                  []*item // Unselected suffix owned by the commit loop, still charged to its original batches.
+	input                  itemQueue
+	carry                  itemQueue // Unselected suffix owned by the commit loop, still charged to its original batches.
 	requestSeq, enqueueSeq uint64
 	wake                   chan struct{}
 	done                   chan struct{}
@@ -149,11 +149,13 @@ type Store struct {
 	partBlocked, workBlocked, frozenBlocked          time.Time
 	globalBlocked                                    time.Time
 	readySince, lastWrite                            time.Time
+	coalesceUntil                                    time.Time
 	currentBuffer                                    writeBuffer
 	locations                                        map[uint64]*headPage
 	oldestUnflushed, newestUnflushed                 *headPage
 	planGeneration                                   uint64
-	pendingParts                                     int
+	pendingParts, peakPartSlots                      int
+	builders                                         *partBuilders
 	flow                                             partFlow
 	window                                           int64
 	haveWindow, compact, pressure, maintenanceFailed bool
@@ -208,6 +210,10 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 		return nil, err
 	}
 	s.budget.online()
+	if c := s.budget.recent.cache; c != nil && opts.SeriesPages && opts.QueryCacheBytes >= minSeriesCache {
+		c.series = &seriesCache{metrics: s.metrics}
+		s.prepareRecoveredLabels()
+	}
 	s.log, s.storage = d, d
 	d.lookupSeriesID = func(name string) uint64 {
 		s.indexMu.RLock()
@@ -236,6 +242,9 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 	}
 	if opts.Durability == "wal" {
 		s.pipeline = newWALPipeline(d.disk, opts)
+	}
+	if opts.ParallelParts && s.pipeline != nil {
+		s.builders = newPartBuilders(opts.BackgroundConcurrency, opts.MemoryPartsMaxCount)
 	}
 	go s.run()
 	return s, nil
@@ -286,38 +295,32 @@ func (s *Store) signal() {
 	}
 }
 
-func (s *Store) inputBytes() int { return s.opts.InputFragmentBytes }
-
-// Page ownership is accounted separately. A large string belongs to one
-// point and must not change the scheduling class of any of its neighbors.
-func (s *Store) class(r Record, size int) int {
-	if !r.native.scan {
-		size = 64 + len(r.Series) + len(r.CRS) + r.wireBodySize()
-	}
-	if size > max(1, s.inputBytes()/4) {
-		return 1
-	}
-	return 0
-}
-
 type observationID struct {
 	series uint64
 	time   int64
 }
 
 type commitGroup struct {
-	rowLimit int
-	cache    int
-	plan     walPlan
-	ready    [3]int
-	items    []*item
-	fresh    []Record
-	slots    []uint32
-	staged   map[observationID]int
-	newIDs   map[string]uint64
-	bytes    int
-	oldest   time.Time
+	itemLimit int
+	rowLimit  int
+	cache     int
+	plan      walPlan
+	ready     [2]int
+	items     []*item
+	fresh     []Record
+	slots     []uint32
+	epoch     uint32
+	staged    map[observationID]int
+	newIDs    map[string]uint64
+	bytes     int
+	oldest    time.Time
+	linger    time.Duration
 }
+
+// The slot table stays at its original, charged size. A generation tag
+// avoids clearing a quarter MiB on each small group. Very large groups
+// use the existing overflow map for positions that exceed the low bits.
+const groupEpochStep uint32 = 1 << 20
 
 func newCommitGroup(cache int) commitGroup {
 	g := commitGroup{cache: cache, rowLimit: cache / 2, staged: make(map[observationID]int), newIDs: make(map[string]uint64)}
@@ -327,6 +330,20 @@ func newCommitGroup(cache int) commitGroup {
 		g.slots = make([]uint32, 1<<(bits.Len(uint(slots))-1))
 	}
 	return g
+}
+
+// In page mode the coordinator takes at most one block of input
+// descriptors per turn. The WAL takes fresh row blocks from its own
+// bounded list and can transfer them to an encoder. A memory commit
+// always returns the same block to the coordinator.
+func (g *commitGroup) initPartBlocks(wal bool) {
+	n := g.cache / 8 / walItemBytes
+	if !wal {
+		n = min(n, g.rowLimit/recordBytes)
+		g.fresh = make([]Record, 0, n)
+	}
+	g.items = make([]*item, 0, n)
+	g.itemLimit = n
 }
 
 // Find an exact key already staged in this group, or its insertion slot.
@@ -340,12 +357,13 @@ func (g *commitGroup) stagedIndex(k observationID) (index, slot int, found bool)
 		for probe := range 8 {
 			i := (int(hash) + probe) & mask
 			n := g.slots[i]
-			if n == 0 {
-				if uint64(len(g.fresh)) < 1<<32-1 {
+			if n&^(groupEpochStep-1) != g.epoch || n == 0 {
+				if len(g.fresh) < int(groupEpochStep)-1 {
 					return 0, i, false
 				}
 				break
 			}
+			n &= groupEpochStep - 1
 			r := &g.fresh[n-1]
 			if r.SeriesID == k.series && r.Time == k.time {
 				return int(n - 1), i, true
@@ -360,7 +378,7 @@ func (g *commitGroup) stageRecord(k observationID, slot int, r Record) {
 	if slot < 0 {
 		g.staged[k] = len(g.fresh)
 	} else {
-		g.slots[slot] = uint32(len(g.fresh) + 1)
+		g.slots[slot] = g.epoch | uint32(len(g.fresh)+1)
 	}
 	g.fresh = append(g.fresh, r)
 }
@@ -380,7 +398,10 @@ func (g *commitGroup) reset() {
 		clear(g.fresh)
 		g.fresh = g.fresh[:0]
 	}
-	clear(g.slots)
+	g.epoch += groupEpochStep
+	if g.epoch == 0 {
+		clear(g.slots)
+	}
 	if len(g.staged)*96 > g.cache/4-4*len(g.slots) {
 		g.staged = make(map[observationID]int)
 	} else {
@@ -392,8 +413,45 @@ func (g *commitGroup) reset() {
 		clear(g.newIDs)
 	}
 	g.bytes, g.oldest = 0, time.Time{}
+	g.linger = 0
 	g.plan = walPlan{}
-	g.ready = [3]int{}
+	g.ready = [2]int{}
+}
+
+// A WAL page already has a deadline. Memory mode has no such delay to
+// share: dispatch immediately with sparse traffic and respect explicit
+// zero group-wait. Include the decoder queue: after publishing a large
+// group many clients can be waiting to decode with few live receipts.
+// Keep the decision for a short burst, never extend a group's deadline.
+func (s *Store) coalesceWait() time.Duration {
+	const limit = 500 * time.Microsecond
+	if s.pipeline != nil {
+		return min(limit, s.opts.WALPageWait/3)
+	}
+	if s.opts.GroupWait <= 0 || s.budget == nil {
+		return 0
+	}
+	now := time.Now()
+	if !now.Before(s.coalesceUntil) {
+		const threshold = 16
+		active := int(s.budget.queuedDecoders.Load())
+		if active < threshold {
+			s.budget.mu.Lock()
+			active += s.budget.receipts
+			s.budget.mu.Unlock()
+		}
+		if active < threshold {
+			return 0
+		}
+		s.coalesceUntil = now.Add(10 * time.Millisecond)
+	}
+	// A memory source cannot be handed off until its data and
+	// directory syncs complete. Prefer larger groups while completed
+	// and in-flight parts occupy at least half the soft count target.
+	if s.opts.MemoryPartsTargetCount > 0 && len(s.parts)+s.pendingParts >= (s.opts.MemoryPartsTargetCount+1)/2 {
+		return min(1250*time.Microsecond, s.opts.GroupWait)
+	}
+	return min(limit, s.opts.GroupWait)
 }
 
 // Take a bounded prefix of one snapshot. An estimate limits speculative
@@ -402,53 +460,56 @@ func (s *Store) takeAvailable(g *commitGroup) (more, closing bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	wal := s.pipeline != nil
-	if !wal || g.ready == [3]int{} {
+	if !wal || g.ready == [2]int{} {
 		if wal && len(g.fresh) > 0 && (s.closing || time.Until(g.oldest.Add(s.opts.GroupWait)) <= 0) {
 			return false, s.closing
 		}
-		g.ready = [3]int{len(s.queues[0]), len(s.queues[1]), len(s.history.ready)}
+		g.ready = [2]int{s.input.count, s.history.ready.count}
 	}
 	target, total := s.opts.InputFragmentBytes, g.bytes
+	limitItems := g.itemLimit
+	if limitItems != 0 && len(g.fresh) != 0 {
+		// Extending a speculative prefix must not move its row block.
+		limitItems = min(limitItems, len(g.items)+cap(g.fresh)-len(g.fresh))
+	}
+	compact := false
 	if wal {
 		target, total = max(s.opts.WALBufferBytes-g.plan.bytes, s.opts.WALBufferBytes/16), 0
-	}
-	for len(s.carry) > 0 || g.ready != [3]int{} {
-		var i *item
-		source := 0
-		switch {
-		case len(s.carry) > 0:
-			source, i = -1, s.carry[0]
-		case g.ready[2] != 0:
-			source, i = 2, s.history.ready[0]
-		default:
-			// Merge the two bounded classes in admission order. Choosing a
-			// later small observation ahead of an earlier scan can reverse
-			// the winning value at one timestamp. Producers yield between
-			// fragments, so even a hot sequence cannot monopolize admission.
-			if g.ready[0] == 0 || g.ready[1] > 0 && s.queues[1][0].ordinal < s.queues[0][0].ordinal {
-				source = 1
-			}
-			i = s.queues[source][0]
+		if g.plan.bytes == 0 {
+			target = s.frameTarget()
+			compact = target < s.opts.WALBufferBytes
 		}
+	}
+	var timer *time.Timer
+	var deadline time.Time
+snapshot:
+	for s.carry.first != nil || g.ready != [2]int{} {
+		if limitItems != 0 && len(g.items) == limitItems {
+			g.plan.trigger = "descriptors"
+			return false, s.closing
+		}
+		// Admission already serialized both large scans and small points.
+		// Keep that order for same-key conflicts, after the retry prefix.
+		q, source := &s.input, 0
+		switch {
+		case s.carry.first != nil:
+			q, source = &s.carry, -1
+		case g.ready[1] > 0:
+			q, source = &s.history.ready, 1
+		}
+		i := q.first
 		ss := s.itemSummary(i)
 		frame := estimatedFrameBytes(i.record, ss == nil && g.newIDs[i.record.Series] == 0)
 		if total > 0 && frame > target-total {
+			if compact {
+				// Stop staging here but leave the physical page open.
+				g.plan.trigger = "page"
+			}
 			return true, s.closing
 		}
-		if source == -1 {
-			s.carry[0] = nil
-			s.carry = s.carry[1:]
-		} else {
+		q.unlink(nil, i)
+		if source >= 0 {
 			g.ready[source]--
-			q := &s.history.ready
-			if source < 2 {
-				q = &s.queues[source]
-			}
-			(*q)[0] = nil
-			*q = (*q)[1:]
-			if len(*q) == 0 {
-				*q = nil
-			}
 		}
 		if wal && s.pipeline.deferDependency(ss, i) {
 			continue
@@ -459,11 +520,46 @@ func (s *Store) takeAvailable(g *commitGroup) (more, closing bool) {
 			g.oldest = i.batch.queued
 		}
 	}
+	// A page can otherwise end up holding dozens of single-request
+	// frames, each with a separate index. Combine adjacent small inputs
+	// before measuring column lengths. Never wait behind a ready commit.
+	limit, count := 512<<10, 2048
+	if !wal {
+		limit, count = 1<<20, 4096
+	}
+	if s.opts.ParallelParts && !s.closing && !g.oldest.IsZero() && len(g.items) < count && (limitItems == 0 || len(g.items) < limitItems) &&
+		total < min(target, limit) && (!wal || s.opts.WALPageWait > 0) {
+		if deadline.IsZero() {
+			deadline = g.oldest.Add(s.coalesceWait())
+		}
+		if delay := time.Until(deadline); delay > 0 {
+			if timer == nil {
+				timer = time.NewTimer(delay)
+				defer timer.Stop()
+			}
+			start := time.Now()
+			s.mu.Unlock()
+			select {
+			case <-timer.C:
+			case <-s.pipeline.firstDone():
+			case <-s.wake:
+				g.linger += time.Since(start)
+				s.mu.Lock()
+				g.ready = [2]int{s.input.count, s.history.ready.count}
+				goto snapshot
+			}
+			g.linger += time.Since(start)
+			s.mu.Lock()
+		}
+	}
 	return false, s.closing
 }
 
 func (s *Store) run() {
 	defer close(s.done)
+	if s.builders != nil {
+		defer s.builders.close()
+	}
 	if s.pipeline != nil {
 		defer s.pipeline.close(s)
 	}
@@ -471,7 +567,10 @@ func (s *Store) run() {
 	defer tick.Stop()
 	group := newCommitGroup(s.opts.groupCache())
 	if s.pipeline != nil {
-		group.rowLimit -= s.pipeline.rows.limit
+		group.rowLimit -= s.opts.groupCache() / 4
+	}
+	if s.opts.ParallelParts && (s.pipeline == nil || s.pipeline.pages != nil) {
+		group.initPartBlocks(s.pipeline != nil)
 	}
 	for {
 		select {
@@ -496,6 +595,11 @@ func (s *Store) run() {
 		}
 		start := len(group.items)
 		full, closing := s.takeAvailable(&group)
+		if group.linger > 0 && s.builders != nil && s.pipeline != nil {
+			// A completed predecessor may itself have ended coalescing.
+			// Retire it before measuring the next frame's columns.
+			s.pipeline.retireReady(s)
+		}
 		if len(group.items) == 0 {
 			if closing && s.pipeline != nil && s.pipeline.count > 0 {
 				s.pipeline.drain(s)
@@ -583,10 +687,11 @@ func (s *Store) fail(err error) {
 func (s *Store) stage(g *commitGroup, start int) {
 	now := time.Now()
 	selected := g.items[:start]
-	if g.fresh == nil && s.pipeline != nil {
-		g.fresh = s.pipeline.rows.take()
+	if len(g.fresh) == 0 && s.pipeline != nil {
+		g.fresh = s.pipeline.rows.prepare(g.fresh, len(g.items)-start)
+	} else if g.itemLimit == 0 {
+		g.fresh = slices.Grow(g.fresh, len(g.items)-start)
 	}
-	g.fresh = slices.Grow(g.fresh, len(g.items)-start)
 	for _, i := range g.items[start:] {
 		if i.geometry != nil && !i.measured {
 			i.measured = true

@@ -18,6 +18,14 @@ import (
 // StoreOptions configures independent limits. Omitted limits are derived once
 // at open. A zero GroupWait requests immediate dispatch of ready input.
 type StoreOptions struct {
+	// ParallelParts builds immutable parts directly from admitted input.
+	// The command-line server enables it by default. The zero value
+	// preserves the append-buffer path for callers of the Go API.
+	ParallelParts bool
+	// SeriesPages permits on-demand, time-ordered pages within the
+	// query cache. With no explicit cache limit and at least 256 MiB
+	// of Geo memory, enable a reclaimable cache capped at 20%.
+	SeriesPages bool
 	// MemoryPolicy controls target changes. Defaults to adaptive.
 	MemoryPolicy string
 	// StageQuotas is keyed by StageBudgets names, for example "write-queue".
@@ -63,7 +71,7 @@ type StoreOptions struct {
 	FrozenHeadBytes   int
 	MemoryPartsBytes  int
 	// QueryCacheBytes bounds the on-demand cache of decoded archival columns.
-	// Zero disables retention unless QueryCachePercent is set.
+	// Zero uses QueryCachePercent, then the SeriesPages default.
 	QueryCacheBytes                                    int
 	QueryCachePercent                                  int
 	RetiredBytes                                       int
@@ -164,6 +172,16 @@ func detectLimits() hostLimits {
 // previously admitted group. Speculative growth is covered only while in Q.
 func (o StoreOptions) groupCache() int { return min(o.MetadataBytes/16, 2<<20) }
 
+// A run of synced pages can return several descriptor blocks together.
+// Reserve up to four additional MiB in J without enlarging the hash table
+// or individual buffers. At small budgets keep the original reservation.
+func (o StoreOptions) walRowExtra() int {
+	if o.ParallelParts && o.Durability == "wal" && o.MemoryBytes >= 1<<30 {
+		return min(4, o.MetadataBytes/(64<<20)) << 20
+	}
+	return 0
+}
+
 func (o StoreOptions) controlBytes() int {
 	// Coordinator, fixed maps, bounded worker channels and completion slots.
 	scheduling := o.WALInflightGroups * walSlotControlBytes
@@ -172,7 +190,7 @@ func (o StoreOptions) controlBytes() int {
 		// Each frame pays for its own metadata at admission.
 		scheduling = o.WALMaxBuffers * walPageControlBytes
 	}
-	return scheduling + (64 << 10) + quotaControlBytes + requestBytes + o.groupCache() + o.BackgroundConcurrency*1024 + o.WALMaxBuffers*walBufferControlBytes + o.mappingSlots*mappingControlBytes
+	return scheduling + (64 << 10) + quotaControlBytes + requestBytes + o.groupCache() + o.walRowExtra() + o.BackgroundConcurrency*1024 + o.WALMaxBuffers*walBufferControlBytes + o.mappingSlots*mappingControlBytes
 }
 
 func (o StoreOptions) minWork() int {
@@ -250,6 +268,9 @@ func (o StoreOptions) resolve(h hostLimits) (StoreOptions, error) {
 			*value = fallback
 		}
 	}
+	if o.SeriesPages && o.QueryCacheBytes == 0 && o.QueryCachePercent == 0 && t >= 256<<20 {
+		o.QueryCachePercent = 20
+	}
 	if o.QueryCachePercent < 0 || o.QueryCachePercent >= 100 {
 		return empty, errors.New("configured Geo query-cache-percent must be between 1 and 99 when enabled")
 	}
@@ -280,7 +301,20 @@ func (o StoreOptions) resolve(h hostLimits) (StoreOptions, error) {
 	auto(&o.MemoryPartsBytes, 16*u)
 	auto(&o.RetiredBytes, 2*u)
 	auto(&o.MetadataBytes, 8*u)
+	if o.ParallelParts && o.Durability == "memory" {
+		// No physical WAL page bounds these groups. A fixed 1 MiB
+		// quantum keeps scans together when part slots are occupied by
+		// a disk sync. The queue and install limits can still cut it.
+		auto(&o.InputFragmentBytes, 1<<20)
+	}
 	auto(&o.InputFragmentBytes, 256<<10)
+	largeParts := o.ParallelParts && t >= 1<<30 && o.MemoryPartsBytes >= 384<<20
+	if largeParts {
+		// Two disk jobs (including a directory sync) may be blocked
+		// together. Admit one more bounded workspace so that the L0
+		// merge can still release slots. Keep at most two disk builders.
+		auto(&o.BackgroundConcurrency, 3)
+	}
 	auto(&o.BackgroundConcurrency, 2)
 	auto(&o.FlushConcurrency, min(2, o.BackgroundConcurrency))
 	auto(&o.FlushPublishBatches, 2)
@@ -288,6 +322,14 @@ func (o StoreOptions) resolve(h hostLimits) (StoreOptions, error) {
 	auto(&o.FlushWorkBytes, 16<<20)
 	auto(&o.BuildWorkBytes, 4<<20)
 	auto(&o.InstallReserveBytes, 4<<20)
+	if largeParts {
+		// Byte-heavy scans hit the payload limit much earlier than
+		// points hit the row limit. Amortize directory and data syncs
+		// when P can hold several such batches. Smaller budgets and
+		// explicit limits retain their existing bounds.
+		auto(&o.FlushBatchBytes, 96<<20)
+		auto(&o.MemoryMergeMaxInputs, 16)
+	}
 	auto(&o.FlushBatchBytes, 48<<20)
 	auto(&o.FlushBatchRows, 131072)
 	auto(&o.FlushOpenFiles, min(h.files, max(minOpenFiles, h.files/2)))
@@ -323,6 +365,10 @@ func (o StoreOptions) resolve(h hostLimits) (StoreOptions, error) {
 	auto(&o.ActiveBufferBytes, max(1, o.ActiveHeadBytes/16))
 	if o.ActiveBufferBytes < 1 || o.ActiveBufferBytes > o.ActiveHeadBytes {
 		return empty, errors.New("configured Geo active-buffer-bytes must fit active-head-bytes")
+	}
+	if o.ParallelParts {
+		auto(&o.MemoryPartsTargetCount, 64)
+		auto(&o.MemoryMergeSizeRatio, 16)
 	}
 	auto(&o.MemoryPartsTargetCount, 16)
 	n, p := o.MemoryPartsTargetCount, o.MemoryPartsBytes
@@ -406,6 +452,13 @@ func (o StoreOptions) resolve(h hostLimits) (StoreOptions, error) {
 		if o.WALInflightGroups < 1 || o.WALInflightGroups > o.MetadataBytes/walSlotControlBytes || o.WALInflightBytes < 1 || o.WALInflightBytes > t || o.WALSyncBytes < 1 || o.WALSyncBatches < 1 || o.WALSegmentBytes < 1 {
 			return empty, errors.New("invalid Geo WAL inflight, segment or sync limits")
 		}
+	}
+	if o.ParallelParts {
+		// There is no append or freeze stage. In particular, do not
+		// withhold their floors from the visible read sources.
+		o.ActiveHeadBytes, o.FrozenHeadBytes, o.ActiveBufferBytes = 0, 0, 0
+		o.autoActiveBuffer = false
+		o.floors[activeStage], o.floors[frozenStage] = 0, 0
 	}
 	if err := o.resolveQuotas(h.files); err != nil {
 		return empty, err

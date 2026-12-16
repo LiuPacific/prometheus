@@ -1,0 +1,72 @@
+// Copyright The Prometheus Authors
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package geoprometheus.read.v1;
+
+option go_package = "github.com/prometheus/prometheus/geo/readpb/v1;v1";
+
+// One instant or an ascending series of evenly spaced evaluations against
+// one snapshot. Select a metric and a finite set of nonempty label values.
+// One request and one response per turn, no pipelining required.
+message LookupRequest {
+  string metric = 1;
+  string label = 2;
+  repeated string values = 3;
+  int64 start_ms = 4;
+  optional int64 max_age_ms = 5;  // Absent uses the declared metric default.
+  uint32 steps = 6;               // Zero and one both mean one instant.
+  int64 step_ms = 7;              // Positive for multiple evaluations.
+  Count count = 8;                // Absent returns full geometry.
+}
+
+// Count all members or those whose numeric field is >= ge. Absent fields
+// and NaNs do not match. Point has one member. Empty scans have none.
+message Count {
+  string field = 1;
+  double ge = 2;
+}
+
+message LookupResponse {
+  repeated Row rows = 1;
+  // Empty on success. Errors never accompany a partial set of rows.
+  string error = 2;
+  uint32 status_code = 3; // HTTP error category for a framed response.
+}
+
+message Row {
+  enum Kind {
+    MISSING = 0;
+    STALE = 1;
+    POINT = 2;
+    MULTIPOINT = 3;
+    COUNT = 4;
+  }
+  Kind kind = 1;
+  repeated Label labels = 2;
+  int64 evaluation_ms = 3;
+  int64 observation_ms = 4; // Absent for MISSING.
+  string crs = 5;
+  repeated double x = 6;
+  repeated double y = 7;
+  repeated Column obs_attrs = 8;
+  repeated Column point_attrs = 9;
+  uint64 count = 10; // Only for COUNT.
+}
+
+message Label {
+  string name = 1;
+  string value = 2;
+}
+
+// One payload, in the stored member order. Dense unless positions or the
+// low-bit-first presence bitmap is supplied. Observations use one position.
+// Fixed64 carries IEEE 754 binary64 bits including signed zeros and NaNs.
+message Column {
+  string name = 1;
+  repeated fixed32 positions = 2;
+  repeated fixed64 bitmap = 3;
+  repeated fixed64 number_bits = 4;
+  repeated string texts = 5;
+}

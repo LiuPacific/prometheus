@@ -70,6 +70,7 @@ func (s *Store) checkDrain() {
 		}
 		s.budget.mu.Lock()
 		s.budget.dropBlocks()
+		s.budget.dropIndexes()
 		s.budget.mu.Unlock()
 		s.drain.err = s.failure
 		close(s.drain.done)

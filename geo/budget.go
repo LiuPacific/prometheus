@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"go.uber.org/atomic"
 )
 
 type stage uint8
@@ -61,13 +63,17 @@ type ledger struct {
 	guardEvents                    uint64
 	guardPeak                      int
 	wires                          wireCache
+	pointRequested, pointReused    uint64
+	scanRequested, scanReused      uint64
 	blocks                         queueCache
+	indexes                        partIndexCache
 	mu                             sync.Mutex
 	accounts                       [stageCount]account
 	total, limit, peak             int
 	pressureWaiters                int
 	wake                           chan<- struct{}
 	lastOwned, receipts            int
+	queuedDecoders                 atomic.Int64
 	released                       uint64
 	minimumWork, progress, install int
 	base                           int

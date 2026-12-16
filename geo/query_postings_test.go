@@ -69,7 +69,7 @@ func TestSelectivePostingsSnapshotsAndEviction(t *testing.T) {
 	var left, right string
 	for i := range rows {
 		key := fmt.Sprintf("s%d", i)
-		b := s.postings.bucket(key)
+		b := int(s.postings.hash(key) >> 32)
 		if other := buckets[b]; other != "" {
 			left, right = other, key
 			break
@@ -95,6 +95,47 @@ func TestSelectivePostingsSnapshotsAndEviction(t *testing.T) {
 	s.postings.clear(s.budget)
 	require.Equal(t, used-cost, s.budget.snapshot()[metadataStage].used())
 	query(s.Snapshot(), 300, 1, 0)
+}
+
+func TestPostingsOverflowPageQuota(t *testing.T) {
+	opts := testOptions("memory")
+	s := &Store{opts: opts, budget: newLedger(opts), summaries: map[string]*seriesSummary{}}
+	// Force a single chain across a page boundary, independent of the hash.
+	for i := range 1026 {
+		name := fmt.Sprintf("s%d", i)
+		ls := labels.FromStrings("zone", "west", "sensor", name)
+		ss := &seriesSummary{seriesIndex: seriesIndex{id: uint64(i + 1), name: name}}
+		ss.parsedLabels.Store(&ls)
+		s.summaries[name] = ss
+	}
+	s.last = uint64(len(s.summaries))
+	before := s.budget.snapshot()[metadataStage].used()
+	read := func(v View, zone string, n int) {
+		t.Helper()
+		seen := make(map[string]bool)
+		require.NoError(t, v.visitPostingKeys(t.Context(), "zone", []string{zone}, func(name string, _ *seriesSummary) error {
+			require.False(t, seen[name])
+			seen[name] = true
+			return nil
+		}))
+		require.Len(t, seen, n)
+	}
+	read(s.Snapshot(), "west", 1026)
+	charge := s.postings.bytes
+	require.Positive(t, charge)
+	require.NotNil(t, s.postings.links[1])
+	require.Equal(t, before+charge, s.budget.snapshot()[metadataStage].used())
+	read(s.Snapshot(), "east", 0)
+	read(View{s: s, lsn: 789}, "west", 789)
+	read(s.Snapshot(), "west", 1026)
+	s.postings.clear(s.budget)
+	// The final overflow page cannot fit. No partial table may survive.
+	s.opts.MetadataBytes = 16 * (charge - 1)
+	read(s.Snapshot(), "west", 1026)
+	require.Nil(t, s.postings.heads)
+	require.Nil(t, s.postings.links)
+	require.Zero(t, s.postings.count)
+	require.Equal(t, before, s.budget.snapshot()[metadataStage].used())
 }
 
 func TestCatalogTimeBoundsAndDrainedQueues(t *testing.T) {

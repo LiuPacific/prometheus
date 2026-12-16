@@ -23,13 +23,34 @@ import (
 type equalityPostings struct {
 	mu    sync.RWMutex
 	label string
-	heads []*posting
-	links []posting
+	heads []*postingLinks
+	links []*postingLinks
+	count int
+	mask  uint32
 	bytes int
 }
-type posting struct {
-	summary *seriesSummary
-	next    *posting
+
+// Each bucket holds its first posting inline. Only collisions need
+// another page lookup. Zero is the end of a chain. The caller must
+// still compare the complete labels on every potential hit.
+type (
+	postingLinks [1024]posting
+	posting      struct {
+		summary   *seriesSummary
+		next, tag uint32
+	}
+)
+
+func (p *equalityPostings) head(b uint32) *posting {
+	return &p.heads[b/1024][b%1024]
+}
+
+func (p *equalityPostings) link(id uint32) *posting {
+	if id == 0 {
+		return nil
+	}
+	i := id - 1
+	return &p.links[i/1024][i%1024]
 }
 
 // Called under indexMu.RLock, before claiming a new series definition.
@@ -43,45 +64,65 @@ func (p *equalityPostings) drop(b *ledger) {
 	if p.bytes != 0 {
 		p.label, p.heads, p.links = "", nil, nil
 		b.take(metadataStage, -p.bytes)
-		p.bytes = 0
+		p.bytes, p.count, p.mask = 0, 0, 0
 	}
 }
 
-func (p *equalityPostings) bucket(value string) int {
-	return int(xxhash.Sum64String(value)) & (len(p.heads) - 1)
+func (p *equalityPostings) hash(value string) uint64 {
+	h := xxhash.Sum64String(value)
+	return uint64(uint32(h)&p.mask)<<32 | h>>32
 }
 
 // The visitor has already populated the immutable parsed label sets. Only
 // build from a complete dictionary, never the prefix of an older snapshot.
 func (p *equalityPostings) fill(ctx context.Context, s *Store, label string) {
 	n := len(s.summaries)
-	if s.budget == nil || n < 64 || len(label) > 256 || n > s.opts.MetadataBytes/32 || !p.mu.TryLock() {
+	if s.budget == nil || n < 64 || len(label) > 256 || n > s.opts.MetadataBytes/32 || uint64(n) > 1<<31 || !p.mu.TryLock() {
 		return
 	}
 	defer p.mu.Unlock()
-	if len(p.links) == n && p.label == label {
+	if p.count == n && p.label == label {
 		return
 	}
 	p.drop(s.budget)
 	slots := 1 << bits.Len(uint(n-1))
-	cost := n*int(unsafe.Sizeof(posting{})) + slots*int(unsafe.Sizeof((*posting)(nil))) + len(label) + 128
-	if cost > s.opts.MetadataBytes/16 || !s.budget.takeNew(metadataStage, cost) {
+	h, l := (slots-1)/1024+1, (n-1)/1024+1
+	const page = int(unsafe.Sizeof(postingLinks{}))
+	limit := s.opts.MetadataBytes / 16
+	cost := h*page + (h+l)*int(unsafe.Sizeof(uintptr(0))) + len(label) + 128
+	if cost > limit || !s.budget.takeNew(metadataStage, cost) {
 		return
 	}
-	p.bytes = cost
-	p.heads = make([]*posting, slots)
-	p.links = make([]posting, n)
-	i := 0
+	p.bytes, p.mask = cost, uint32(slots-1)
+	p.heads = make([]*postingLinks, h)
+	for i := range p.heads {
+		p.heads[i] = new(postingLinks)
+	}
+	p.links = make([]*postingLinks, l)
+	var overflow uint32
 	for _, ss := range s.summaries {
 		ls := ss.parsedLabels.Load()
 		if ls == nil || ctx.Err() != nil {
 			p.drop(s.budget)
 			return
 		}
-		b := p.bucket(ls.Get(label))
-		p.links[i] = posting{summary: ss, next: p.heads[b]}
-		p.heads[b] = &p.links[i]
-		i++
+		hash := p.hash(ls.Get(label))
+		head := p.head(uint32(hash >> 32))
+		if head.summary != nil {
+			if overflow%1024 == 0 {
+				if p.bytes+page > limit || !s.budget.takeNew(metadataStage, page) {
+					p.drop(s.budget)
+					return
+				}
+				p.bytes += page
+				p.links[overflow/1024] = new(postingLinks)
+			}
+			overflow++
+			*p.link(overflow) = *head
+			head.next = overflow
+		}
+		head.summary, head.tag = ss, uint32(hash)
+		p.count++
 	}
 	p.label = strings.Clone(label)
 }
@@ -89,10 +130,11 @@ func (p *equalityPostings) fill(ctx context.Context, s *Store, label string) {
 // Only positive finite matchers select a subset of buckets. A missing
 // label maps to the same bucket as the empty value. Prefer equality over a
 // set, so adding a regexp to a selective query does not increase its cost.
-func postingKey(matchers []*labels.Matcher) (string, []string) {
+func postingKey(matchers []*labels.Matcher, key *[1]string) (string, []string) {
 	for _, m := range matchers {
 		if m.Type == labels.MatchEqual && m.Value != "" && m.Name != labels.MetricName {
-			return m.Name, []string{m.Value}
+			key[0] = m.Value
+			return m.Name, key[:]
 		}
 	}
 	for _, m := range matchers {
@@ -105,8 +147,7 @@ func postingKey(matchers []*labels.Matcher) (string, []string) {
 	return "", nil
 }
 
-func (v View) visitMatchingSeries(ctx context.Context, matchers []*labels.Matcher, visit func(string, *seriesSummary) error) error {
-	label, values := postingKey(matchers)
+func (v View) visitPostingKeys(ctx context.Context, label string, values []string, visit func(string, *seriesSummary) error) error {
 	if len(values) == 0 {
 		return v.visitSeriesSummaries(ctx, visit)
 	}
@@ -115,22 +156,39 @@ func (v View) visitMatchingSeries(ctx context.Context, matchers []*labels.Matche
 	defer s.indexMu.RUnlock()
 	p := &s.postings
 	p.mu.RLock()
-	if p.label == label && len(p.heads) > 0 && len(p.links) == len(s.summaries) {
+	if p.label == label && len(p.heads) > 0 && p.count == len(s.summaries) {
 		defer p.mu.RUnlock()
-		// Distinct literals can hash to the same chain. Visit each chain
-		// once, then let the caller recheck all matchers for each series.
-		buckets := make([]int, len(values))
-		for i, v := range values {
-			buckets[i] = p.bucket(v)
+		// Group by bucket and retain a second 32 bits for a negative
+		// test before following a pointer to a possibly cold summary.
+		var small [8]uint64
+		keys := small[:0]
+		if len(values) > len(small) {
+			keys = make([]uint64, 0, len(values))
 		}
-		if len(buckets) > 1 {
-			slices.Sort(buckets)
-			buckets = slices.Compact(buckets)
+		for _, v := range values {
+			keys = append(keys, p.hash(v))
 		}
-		for _, b := range buckets {
-			for link := p.heads[b]; link != nil; link = link.next {
+		if len(keys) > 1 {
+			slices.Sort(keys)
+			keys = slices.Compact(keys)
+		}
+		for len(keys) > 0 {
+			b := uint32(keys[0] >> 32)
+			end := 1
+			for end < len(keys) && uint32(keys[end]>>32) == b {
+				end++
+			}
+			for link := p.head(b); link != nil && link.summary != nil; link = p.link(link.next) {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+				if link.tag != uint32(keys[0]) {
+					if end == 1 {
+						continue
+					}
+					if _, ok := slices.BinarySearch(keys[1:end], uint64(b)<<32|uint64(link.tag)); !ok {
+						continue
+					}
 				}
 				ss := link.summary
 				if ss.id <= v.lsn {
@@ -139,6 +197,7 @@ func (v View) visitMatchingSeries(ctx context.Context, matchers []*labels.Matche
 					}
 				}
 			}
+			keys = keys[end:]
 		}
 		return ctx.Err()
 	}

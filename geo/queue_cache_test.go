@@ -87,3 +87,40 @@ func TestQueueCacheWaitsForFinalReference(t *testing.T) {
 	require.Zero(t, b.accounts[queueStage].used())
 	require.Nil(t, b.blocks.slots[n])
 }
+
+// Input pages, returned frame suffixes and resumed definitions use the
+// same links. Removing an independent row must not reorder its neighbors
+// or retain another request via a completed descriptor.
+func TestInputQueueHandoff(t *testing.T) {
+	var q, rest itemQueue
+	var rows [6]item
+	for j := range rows {
+		rows[j].record.Time = int64(j)
+		if j < 2 {
+			q.push(&rows[j])
+		} else {
+			rest.push(&rows[j])
+		}
+	}
+	rest.unlink(&rows[2], &rows[3])
+	require.Nil(t, rows[3].next)
+	rest.unlink(&rows[4], &rows[5])
+	require.Same(t, &rows[4], rest.last)
+	q.join(rest)
+	q.push(&rows[5])
+	q.join(itemQueue{})
+	require.Equal(t, 5, q.count)
+	for j, i := range takeInputRows(&q, 5) {
+		require.Same(t, &rows[[]int{0, 1, 2, 4, 5}[j]], i)
+		require.Nil(t, i.next)
+	}
+	require.Empty(t, q)
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		for j := range rows {
+			q.push(&rows[j])
+		}
+		for q.first != nil {
+			q.unlink(nil, q.first)
+		}
+	}))
+}

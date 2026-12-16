@@ -67,6 +67,13 @@ const (
 // A queued row may be dispatched as a frame on its own. The handoff
 // cannot rely on extra global credit for a page-mode frame descriptor.
 func (o *StoreOptions) queueReservationBytes() int {
+	if o.ParallelParts {
+		need := partBuildBytes(1, 1, 1)
+		if o.Durability == "wal" {
+			need += o.walDescriptorBytes() + walItemBytes + walFreshBytes
+		}
+		return max(need, queuePlanBytes)
+	}
 	if o.WALPageWait > 0 {
 		return max(queuePlanBytes, headBaseBytes+headRowBytes+o.walDescriptorBytes()+walItemBytes+walFreshBytes)
 	}
@@ -324,7 +331,11 @@ func (s *Store) prepareInput(rows []Record, d *decodeLease) error {
 				return errors.New("incomplete point column page")
 			}
 		} else {
-			pg = &memoryPage{scan: r.native, sourceBytes: r.nativeBytes()}
+			pg = r.page
+			if pg == nil || pg.scan != r.native {
+				pg = &memoryPage{scan: r.native}
+			}
+			pg.sourceBytes = r.nativeBytes()
 			pg.bytes = int(unsafe.Sizeof(memoryPage{})) + pg.sourceBytes
 		}
 		for j := range n {
@@ -561,6 +572,7 @@ func (s *Store) wakeAdmission() {
 // stage can reference a newly decoded page until it is in a visible queue.
 func (s *Store) enqueueRows(rows []Record, batch *writeBatch, cached *queueBlock) {
 	var points, scans int
+	s.enqueueSeq += uint64(len(rows))
 	if s.metrics != nil {
 		s.trackQueue(batch, len(rows))
 	}
@@ -584,14 +596,10 @@ func (s *Store) enqueueRows(rows []Record, batch *writeBatch, cached *queueBlock
 		items := block.items
 		for j, r := range rows[:n] {
 			i := &items[j]
-			s.enqueueSeq++
-			i.ordinal = s.enqueueSeq
 			i.record, i.batch, i.block, i.stage = r, batch, block, queueStage
 			i.summary, r.native.known = r.native.known, nil
-			if s.metrics != nil || r.native.scan {
-				i.queuedBytes = r.size()
-			}
 			if s.metrics != nil {
+				i.queuedBytes = r.size()
 				if r.native.scan {
 					i.geometry = &s.metrics.scan
 					scans += i.queuedBytes
@@ -600,8 +608,7 @@ func (s *Store) enqueueRows(rows []Record, batch *writeBatch, cached *queueBlock
 					points += i.queuedBytes
 				}
 			}
-			c := s.class(r, i.queuedBytes)
-			s.queues[c] = append(s.queues[c], i)
+			s.input.push(i)
 		}
 		rows = rows[n:]
 	}

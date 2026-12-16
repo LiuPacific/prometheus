@@ -17,8 +17,11 @@ import (
 // A scan owns its columns independently of the HTTP request. Moving a record
 // between the queue, Head and an immutable part moves only the reference.
 type memberColumns struct {
-	x, y  []float64
-	attrs []memoryAttributeColumn
+	// Only receiver-owned, fixed-shape numeric blocks are reusable. A
+	// block joins the free list after its last part and reader let go.
+	sizeClass uint8
+	x, y      []float64
+	attrs     []memoryAttributeColumn
 	// A projected read may omit both coordinate columns.
 	count int
 	// Estimate only the packed member payload for WAL admission. The planner

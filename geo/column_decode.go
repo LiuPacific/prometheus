@@ -16,10 +16,31 @@ import (
 )
 
 type columnProjection struct {
+	first  string
 	fields map[string]bool
 	xy     bool
 	schema MetricSchema
 }
+
+// A numeric count or attribute projection usually needs zero or one
+// column. Build a map only when a second distinct field is requested.
+func (p *columnProjection) include(name string) {
+	if p.first == "" {
+		p.first = name
+		return
+	}
+	if name != p.first {
+		if p.fields == nil {
+			p.fields = make(map[string]bool)
+		}
+		p.fields[name] = true
+	}
+}
+
+func (p *columnProjection) wants(name string) bool {
+	return p.first != "" && p.first == name || p.fields[name]
+}
+
 type columnReadStats struct{ columns, values, bytes, skipped int }
 
 func decodeColumnRows(raw []byte) ([]Record, error) {
@@ -43,6 +64,7 @@ func decodeColumnRow(raw []byte, index int, q *Query) (Record, error) {
 
 type columnReader struct {
 	cache       *columnCacheRead
+	page        *columnReadPage
 	match       *historyComparison
 	validation  *columnValidation
 	q           *Query
@@ -169,7 +191,11 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 		})
 		d.rows = one.rows[:]
 		d.rows[0].native = &one.observation
+	case d.page != nil && count <= maxDiskPageRows && d.m <= scanPageMembers:
+		d.page.used = count
+		d.rows = d.page.rows[:count:count]
 	default:
+		d.page = nil
 		d.rows = make([]Record, count)
 	}
 	first, lastRow := 0, n
@@ -214,6 +240,10 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 		r := &d.rows[i-d.first]
 		r.SeriesID = id
 		r.Time = ts
+		if d.page != nil {
+			d.page.initRow(r, i-d.first, shape == 2, total)
+			continue
+		}
 		if r.native == nil {
 			r.native = &nativeObservation{}
 		}
@@ -496,7 +526,7 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 			if err := validateNativeAttrs(a[:], fields, c.scope == columnObservation); err != nil {
 				return c.visit(lo, hi, func(int, int) error { return fmt.Errorf("%w: %w", ErrQuery, err) })
 			}
-			keep = c.scope == columnMember && p.fields[c.name]
+			keep = c.scope == columnMember && p.wants(c.name)
 		}
 		if !keep {
 			d.q.columnStats.skipped++
@@ -621,6 +651,7 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 	row := d.first
 	last := -1
 	var target *memoryAttributeColumn
+	var previous string
 	var steps stepCursor
 	return c.visit(lo, hi, func(pos, k int) error {
 		if d.q != nil {
@@ -648,7 +679,16 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 				if err := d.reserve(int(end - start)); err != nil {
 					return err
 				}
-				str = string(data[start:end])
+				// The archive builder commonly sees a single CRS for the
+				// entire column. Share the copied string within this page,
+				// never a slice of the mapping or a decompression buffer.
+				// The logical charge above still applies to each value.
+				if d.page != nil && previous == string(data[start:end]) {
+					str = previous
+				} else {
+					str = string(data[start:end])
+					previous = str
+				}
 			}
 			if c.scope >= columnObservation && !utf8.ValidString(str) {
 				return errColumnPage
@@ -691,7 +731,18 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 				if err := d.reserve(8 * o.memberCount()); err != nil {
 					return err
 				}
-				*vec = make([]float64, o.memberCount())
+				if d.page != nil {
+					values := d.page.x[:]
+					if c.scope == columnY {
+						values = d.page.y[:]
+					}
+					// Coordinate columns are dense. The descriptor and
+					// row extents were checked before entering this loop.
+					end := offsets.at(row + 1)
+					*vec = values[offsets.at(row):end:end]
+				} else {
+					*vec = make([]float64, o.memberCount())
+				}
 			}
 			(*vec)[pos-offsets.at(row)] = f
 			return nil
@@ -737,9 +788,13 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 			if sparse && length != o.memberCount() {
 				target.positions = make([]uint32, 0, length)
 			}
-			if text {
+			switch {
+			case text:
 				target.texts = make([]string, 0, length)
-			} else {
+			case d.page != nil && !sparse && len(*attrs) == 1:
+				start := offsets.at(row)
+				target.numbers = d.page.numbers[start : start : start+length]
+			default:
 				target.numbers = make([]uint64, 0, length)
 			}
 		}

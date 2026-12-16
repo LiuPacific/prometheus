@@ -245,6 +245,9 @@ func TestCommitGroupIndexCollisionsAndReset(t *testing.T) {
 	for _, cache := range []int{0, 1024, 2 << 20} {
 		group := newCommitGroup(cache)
 		require.LessOrEqual(t, len(group.slots)*4, cache/8)
+		// Start just before wrap. An old slot must never index a new
+		// generation, even if rows were transferred out before reset.
+		group.epoch = ^(groupEpochStep - 1)
 		for epoch := range 3 {
 			var keys []observationID
 			for i := range 32 {

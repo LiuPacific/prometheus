@@ -350,7 +350,8 @@ func TestQueueFairnessAtFullCapacity(t *testing.T) {
 	scan := &nativeObservation{scan: true, columns: testColumns(), attrs: []nativeAttr{{name: "text", isText: true, text: strings.Repeat("x", 1024)}}}
 	scan.finishSizes()
 	empty := Record{Series: "scan", Time: 1, native: scan}
-	require.NotEqual(t, s.class(sample[0], sample[0].size()), s.class(empty, empty.size()))
+	require.LessOrEqual(t, 64+len(sample[0].Series)+len(sample[0].CRS)+sample[0].wireBodySize(), s.opts.InputFragmentBytes/4)
+	require.Greater(t, empty.size(), s.opts.InputFragmentBytes/4)
 	front := wait(t.Context(), []Record{empty})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

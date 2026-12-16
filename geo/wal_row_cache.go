@@ -3,12 +3,14 @@
 
 package geo
 
+import "math/bits"
+
 // The coordinator alone borrows cleared, exact-type slices. Together with
-// the active candidate they may retain at most the existing row portion
-// (half) of the precharged coordinator cache. Live groups pay I for their
-// entire capacity until the writer and ordered publisher have both finished.
+// the active candidate they retain at most the precharged row portion
+// of the coordinator cache plus the dedicated WAL allowance in J. Live
+// groups pay I for their entire capacity until both consumers finish.
 type walRowCache struct {
-	free                [4][]Record
+	free                [16][]Record
 	count, bytes, limit int
 }
 
@@ -23,12 +25,40 @@ func (c *walRowCache) put(rows []Record) {
 	c.bytes += size
 }
 
-func (c *walRowCache) take() []Record {
-	if c.count == 0 {
-		return nil
+// Match an empty candidate to a whole block before staging. An arbitrary
+// larger block will often exceed the transfer allowance, forcing the
+// writer to copy the entire prefix. Never grow an undersized idle block.
+func (c *walRowCache) prepare(rows []Record, need int) []Record {
+	if need == 0 || cap(rows) >= need && cap(rows)-need <= need {
+		return rows
 	}
+	c.put(rows)
+	best := -1
+	for i, block := range c.free[:c.count] {
+		if n := cap(block); n >= need && n-need <= need && (best < 0 || n < cap(c.free[best])) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		return c.remove(best)
+	}
+	// Uniform classes serve adjacent batch sizes. When the traffic
+	// changes, let a miss displace old blocks, within the original J
+	// reservation. Exceptional sizes never displace the working set.
+	if need > c.limit/recordBytes {
+		return make([]Record, 0, need)
+	}
+	size := min(1<<bits.Len(uint(need-1)), c.limit/recordBytes)
+	for c.count == len(c.free) || size*recordBytes > c.limit-c.bytes {
+		c.remove(0)
+	}
+	return make([]Record, 0, size)
+}
+
+func (c *walRowCache) remove(i int) []Record {
+	rows := c.free[i]
 	c.count--
-	rows := c.free[c.count]
+	c.free[i] = c.free[c.count]
 	c.free[c.count] = nil
 	c.bytes -= cap(rows) * recordBytes
 	return rows

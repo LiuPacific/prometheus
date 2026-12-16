@@ -152,6 +152,13 @@ func TestPartFlushPredictionAndLowWater(t *testing.T) {
 	require.Equal(t, "count", trigger(8, 10))
 	require.Equal(t, "reclaim", trigger(5, 10))
 	require.Empty(t, trigger(4, 10))
+	s.opts.ParallelParts = true
+	require.Equal(t, "count", trigger(8, 10))
+	require.Empty(t, trigger(7, 10))
+	require.Equal(t, "capacity", trigger(8, 60))
+	require.Equal(t, "reclaim", trigger(5, 41))
+	require.Empty(t, trigger(4, 10))
+	s.opts.ParallelParts = false
 	require.Equal(t, "capacity", trigger(1, 60))
 	require.Equal(t, "reclaim", trigger(1, 41))
 	require.Empty(t, trigger(1, 40))

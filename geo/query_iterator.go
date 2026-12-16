@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/prometheus/prometheus/model/labels"
 )
@@ -156,20 +158,59 @@ func (v attributeView) Text(name string) (string, bool) {
 }
 
 type observationCandidate struct {
-	name   string
-	labels labels.Labels
+	id, latest uint64
+	name       string
+	labels     labels.Labels
+}
+
+// A typical equality or short literal set fits inline. Broad selectors add
+// whole pages. Sorting swaps candidates in place without a flat replica.
+type candidatePage [64]observationCandidate
+
+type candidateList struct {
+	small         [8]observationCandidate
+	pages         []*candidatePage
+	count, cursor int
+}
+
+func (c *candidateList) at(i int) *observationCandidate {
+	if i < len(c.small) {
+		return &c.small[i]
+	}
+	i -= len(c.small)
+	return &c.pages[i/64][i%64]
+}
+
+func (c *candidateList) Len() int { return c.count }
+func (c *candidateList) Less(i, j int) bool {
+	return labels.Compare(c.at(i).labels, c.at(j).labels) < 0
+}
+
+func (c *candidateList) Swap(i, j int) {
+	x, y := c.at(i), c.at(j)
+	*x, *y = *y, *x
+}
+
+func (c *candidateList) order() {
+	if c.count <= len(c.small) {
+		slices.SortFunc(c.small[:c.count], func(a, b observationCandidate) int { return labels.Compare(a.labels, b.labels) })
+		return
+	}
+	sort.Sort(c)
 }
 
 // ObservationIterator selects the latest visible observation per matching series.
 // Use it sequentially with its Query, and Close it when abandoning iteration.
 type ObservationIterator struct {
 	projection *columnProjection
+	lookup     *LookupBuffer
+	scanHeld   bool
 	query      *Query
 	ctx        context.Context
 	chosen     map[string]MetricSchema
 	atMS       int64
 	maxAgeMS   int64 // Negative selects the metric's configured age.
-	candidates []observationCandidate
+	candidates candidateList
 	indexBytes int
 	current    ObservationView
 	unpin      func()
@@ -181,18 +222,50 @@ type ObservationIterator struct {
 // Select binds the selector and prepares candidates on this query's snapshot.
 // It reads no observation bodies. The caller must Close a successful iterator.
 func (q *Query) Select(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64) (*ObservationIterator, error) {
-	chosen, err := q.Bind(matchers, maxAgeMS)
+	chosen, err := q.bind(matchers, maxAgeMS, true)
 	if err != nil {
 		return nil, err
 	}
-	return q.selectBound(ctx, matchers, atMS, maxAgeMS, chosen)
+	return q.selectBound(ctx, matchers, atMS, maxAgeMS, chosen, nil, new(ObservationIterator))
 }
 
-func (q *Query) selectBound(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, chosen map[string]MetricSchema) (*ObservationIterator, error) {
+type literalSet struct {
+	label  string
+	values []string // sorted, nonempty literals
+}
+
+func (ss *seriesSummary) decodeLabels() (*labels.Labels, error) {
+	var parsed labels.Labels
+	if err := json.Unmarshal([]byte(ss.name), &parsed); err != nil {
+		return nil, err
+	}
+	ss.parsedLabels.CompareAndSwap(nil, &parsed)
+	return ss.parsedLabels.Load(), nil
+}
+
+// The label dictionary already pays for each parsed identity. Decode short
+// canonical keys at open so the first selective query need not hold the
+// index read lock across thousands of JSON parses. Leave opaque or long
+// series to the usual on-demand parser. No observations or postings are read.
+func (s *Store) prepareRecoveredLabels() {
+	const scratch = 64 << 10
+	if len(s.summaries) == 0 || !s.budget.takeNew(metadataStage, scratch) {
+		return
+	}
+	defer s.budget.take(metadataStage, -scratch)
+	for _, ss := range s.summaries {
+		if len(ss.name) <= 4096 && strings.HasPrefix(ss.name, "{") {
+			// A malformed key must still fail on use, as in a live store.
+			_, _ = ss.decodeLabels()
+		}
+	}
+}
+
+func (q *Query) selectBound(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, chosen map[string]MetricSchema, set *literalSet, it *ObservationIterator) (*ObservationIterator, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	it := &ObservationIterator{query: q, ctx: ctx, chosen: chosen, atMS: atMS, maxAgeMS: -1}
+	*it = ObservationIterator{query: q, ctx: ctx, chosen: chosen, atMS: atMS, maxAgeMS: -1}
 	if maxAgeMS != nil {
 		it.maxAgeMS = *maxAgeMS
 	}
@@ -203,11 +276,11 @@ func (q *Query) selectBound(ctx context.Context, matchers []*labels.Matcher, atM
 	if s == nil {
 		return nil, fmt.Errorf("%w: GeoStore is unavailable", ErrQuery)
 	}
-	if err := it.selectSeries(s, matchers); err != nil {
+	if err := it.selectSeries(s, matchers, set); err != nil {
 		it.Close()
 		return nil, err
 	}
-	slices.SortFunc(it.candidates, func(a, b observationCandidate) int { return labels.Compare(a.labels, b.labels) })
+	it.candidates.order()
 	if err := ctx.Err(); err != nil {
 		it.Close()
 		return nil, err
@@ -215,14 +288,22 @@ func (q *Query) selectBound(ctx context.Context, matchers []*labels.Matcher, atM
 	return it, nil
 }
 
-func (it *ObservationIterator) selectSeries(s *Store, matchers []*labels.Matcher) error {
+func (it *ObservationIterator) selectSeries(s *Store, matchers []*labels.Matcher, set *literalSet) error {
 	s.filesMu.RLock()
 	defer s.filesMu.RUnlock()
 	if s.closed {
 		return errClosed
 	}
 	q := it.query
-	err := q.view.visitMatchingSeries(it.ctx, matchers, func(name string, summary *seriesSummary) error {
+	var label string
+	var values []string
+	var key [1]string
+	if set != nil {
+		label, values = set.label, set.values
+	} else {
+		label, values = postingKey(matchers, &key)
+	}
+	err := q.view.visitPostingKeys(it.ctx, label, values, func(name string, summary *seriesSummary) error {
 		if err := spend(&q.left.MaxBytes, uint64(len(name)), "series index bytes"); err != nil {
 			return err
 		}
@@ -233,39 +314,52 @@ func (it *ObservationIterator) selectSeries(s *Store, matchers []*labels.Matcher
 				return err
 			}
 			defer q.ReleaseBytes(temporary)
-			var parsed labels.Labels
-			if err := json.Unmarshal([]byte(name), &parsed); err != nil {
+			var err error
+			cached, err = summary.decodeLabels()
+			if err != nil {
 				return err
 			}
-			summary.parsedLabels.CompareAndSwap(nil, &parsed)
-			cached = summary.parsedLabels.Load()
 		}
 		ls := *cached
-		if _, ok := it.chosen[ls.Get(labels.MetricName)]; !ok || !matchesSeries(ls, matchers) {
+		if _, ok := it.chosen[ls.Get(labels.MetricName)]; !ok || !matchesBoundSeries(ls, matchers) {
 			return nil
+		}
+		if set != nil {
+			if _, ok := slices.BinarySearch(set.values, ls.Get(set.label)); !ok {
+				return nil
+			}
 		}
 		if err := spend(&q.left.MaxSeries, 1, "series"); err != nil {
 			return err
 		}
-		// Summary keys are unique and cached labels are immutable. The reservation
-		// covers the growing candidate slice; sorting runs in place.
-		return it.addCandidate(name, ls, 96+len(name))
+		// Copy the latest LSN under indexMu. A matching row can prove
+		// freshness even if only part of the archive was promoted.
+		return it.addCandidate(summary.id, summary.latestLSN, name, ls, 96+len(name))
 	})
-	if err == nil && len(it.candidates) == 0 {
+	if err == nil && set == nil && it.candidates.cursor == it.candidates.count {
 		if ls, ok := expectedKey(it.chosen, matchers); ok {
 			// An empty internal series name represents a key that never reported.
-			err = it.addCandidate("", ls, 96+labelContentBytes(ls))
+			err = it.addCandidate(0, 0, "", ls, 96+labelContentBytes(ls))
 		}
 	}
 	return err
 }
 
-func (it *ObservationIterator) addCandidate(name string, ls labels.Labels, bytes int) error {
+func (it *ObservationIterator) addCandidate(id, latest uint64, name string, ls labels.Labels, bytes int) error {
+	c := &it.candidates
+	addPage := c.count == len(c.small)+len(c.pages)*len(candidatePage{})
+	if addPage {
+		bytes += int(unsafe.Sizeof(candidatePage{})) + 16
+	}
 	if err := it.query.ReserveBytes(bytes); err != nil {
 		return err
 	}
 	it.indexBytes += bytes
-	it.candidates = append(it.candidates, observationCandidate{name: name, labels: ls})
+	if addPage {
+		c.pages = append(c.pages, new(candidatePage))
+	}
+	*c.at(c.count) = observationCandidate{id: id, latest: latest, name: name, labels: ls}
+	c.count++
 	return nil
 }
 
@@ -276,12 +370,12 @@ func (it *ObservationIterator) Next() bool {
 		return false
 	}
 	it.releaseRow()
-	if it.err = it.ctx.Err(); it.err != nil || len(it.candidates) == 0 {
+	if it.err = it.ctx.Err(); it.err != nil || it.candidates.cursor == it.candidates.count {
 		it.Close()
 		return false
 	}
-	c := it.candidates[0]
-	it.candidates = it.candidates[1:]
+	c := *it.candidates.at(it.candidates.cursor)
+	it.candidates.cursor++
 	it.current.Labels = c.labels
 	if it.err = it.readCandidate(c); it.err != nil {
 		it.Close()
@@ -360,7 +454,14 @@ func (it *ObservationIterator) loadCandidate(c observationCandidate, schema Metr
 		q.projection = it.projection
 		defer func() { q.projection = nil }()
 	}
-	key, err := q.latest(it.ctx, c.name, it.atMS)
+	age := it.maxAgeMS
+	if age < 0 {
+		age = time.Duration(*schema.MaxAge).Milliseconds()
+	}
+	key, found, err := it.cachedSeries(c, age)
+	if err == nil && !found {
+		key, err = q.latest(it.ctx, c.name, it.atMS)
+	}
 	if err != nil {
 		return Record{}, err
 	}
@@ -369,10 +470,6 @@ func (it *ObservationIterator) loadCandidate(c observationCandidate, schema Metr
 		return Record{}, nil
 	}
 	it.current.Time = key.time
-	age := it.maxAgeMS
-	if age < 0 {
-		age = time.Duration(*schema.MaxAge).Milliseconds()
-	}
 	if it.atMS >= math.MinInt64+age && key.time < it.atMS-age {
 		it.current.Status = "stale"
 		return Record{}, nil
@@ -400,6 +497,7 @@ func (q *Query) readArchived(ctx context.Context, series string, n uint64, sourc
 	record, _, err := s.log.readQueryRecord(ctx, n, q, source)
 	q.archiveSeries = ""
 	if err == nil && s.budget != nil {
+		s.requestSeriesPages()
 		if source != nil {
 			s.budget.recent.reads[2].Add(1)
 		} else {
@@ -440,7 +538,7 @@ func (it *ObservationIterator) Close() {
 	}
 	it.closed = true
 	it.releaseRow()
-	it.candidates = nil
+	it.candidates = candidateList{}
 	it.query.ReleaseBytes(it.indexBytes)
 	it.indexBytes = 0
 }

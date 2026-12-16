@@ -124,6 +124,10 @@ func (s *Store) latestCandidate(series string, at int64, through uint64) (blockK
 // Readers hold indexMu while collecting keys. Only entries from the requested
 // series are traversed, even in a mixed-schema buffer.
 func (s *Store) visitHeadRows(series string, mint, maxt int64, through uint64, visit func(int64, uint64) error) error {
+	return s.visitResident(series, mint, maxt, through, nil, visit)
+}
+
+func (s *Store) visitResident(series string, mint, maxt int64, through uint64, probes *partProbes, visit func(int64, uint64) error) error {
 	ss := s.summaries[series]
 	if ss == nil {
 		return nil
@@ -137,6 +141,15 @@ func (s *Store) visitHeadRows(series string, mint, maxt int64, through uint64, v
 		}
 	}
 	for _, part := range s.parts {
+		if b := part.part.bounds; b.first != 0 && (b.first > through || b.maxt < mint || b.mint > maxt) {
+			if probes != nil {
+				probes.skipped++
+			}
+			continue
+		}
+		if probes != nil {
+			probes.visit(part)
+		}
 		if err := part.part.visitSeries(series, mint, maxt, through, visit); err != nil {
 			return err
 		}

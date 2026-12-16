@@ -16,7 +16,12 @@ func (o StoreOptions) fitsInput(payload, block, n int) bool {
 		return false
 	}
 	first := headBaseBytes + headRowBytes
-	if payload+first > o.ActiveHeadBytes {
+	if o.ParallelParts {
+		if n > 1 && (payload+partIndexSize(1, 1, 1) > o.MemoryPartMaxBytes || payload+partBuildBytes(1, 1, 1) > o.MemoryPartsBytes) {
+			return false
+		}
+		first = 0
+	} else if payload+first > o.ActiveHeadBytes {
 		if n > 1 {
 			return false
 		}

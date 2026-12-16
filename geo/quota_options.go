@@ -174,6 +174,11 @@ func (o *StoreOptions) resolveQuotas(files int) error {
 		frozenStage: 16 * b, partStage: 32 * b, retiredStage: b, metadataStage: 4 * b, cacheStage: 8 * b,
 		workStage: o.minWork() + (min(o.FlushConcurrency, 2)-1)*o.FlushWorkBytes,
 	}
+	if o.SeriesPages && o.QueryCacheBytes > 0 {
+		// Only a soft target. Page allocation starts with a read and
+		// still yields to writer and global memory pressure.
+		goals[cacheStage] = max(goals[cacheStage], min(o.QueryCacheBytes, o.MemoryBytes/5))
+	}
 	if n := 4096 + partIndexSize(1, 1, 1) + 16; o.BuildWorkBytes < n {
 		return fmt.Errorf("configured Geo build-work-bytes %d below minimum %d (short by %d bytes)", o.BuildWorkBytes, n, n-o.BuildWorkBytes)
 	}

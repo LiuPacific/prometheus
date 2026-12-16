@@ -21,6 +21,15 @@ func (s *Store) borrowResident(n uint64, q *Query, projection *columnProjection)
 	}
 	if !ok {
 		for _, part := range s.parts {
+			if b := part.part.bounds; b.first != 0 && (n < b.first || n > b.last) {
+				if q != nil {
+					q.probes.skipped++
+				}
+				continue
+			}
+			if q != nil {
+				q.probes.visit(part)
+			}
 			if i, found := part.part.findLSN(n); found {
 				r, page, ok = part.part.borrowed(i), part.part.rows[i].page, true
 				if q != nil {
@@ -109,7 +118,7 @@ func copySize(r Record, projection *columnProjection) int {
 			total += 8 * (len(m.x) + len(m.y))
 		}
 		for j := range m.attrs {
-			if projection == nil || projection.fields[m.attrs[j].name] {
+			if projection == nil || projection.wants(m.attrs[j].name) {
 				total += memoryAttributeBytes(m.attrs[j : j+1 : j+1])
 			}
 		}
@@ -171,7 +180,7 @@ func ownedRecord(r Record, projection *columnProjection) Record {
 		}
 		n := 0
 		for j := range m.attrs {
-			if projection == nil || projection.fields[m.attrs[j].name] {
+			if projection == nil || projection.wants(m.attrs[j].name) {
 				n++
 			}
 		}
@@ -179,7 +188,7 @@ func ownedRecord(r Record, projection *columnProjection) Record {
 			columns.attrs = make([]memoryAttributeColumn, 0, n)
 		}
 		for _, a := range m.attrs {
-			if projection != nil && !projection.fields[a.name] {
+			if projection != nil && !projection.wants(a.name) {
 				continue
 			}
 			a.name = strings.Clone(a.name)

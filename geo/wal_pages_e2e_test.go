@@ -185,10 +185,16 @@ func checkPageReplay(t *testing.T, s *Store, opts StoreOptions, dir string, name
 // its own deadline. Fifteen sealed pages share the next Sync. The first
 // page can return to the free pool only after its ordered publication.
 func TestWALPageSharedSyncBacklog(t *testing.T) {
+	t.Run("head", func(t *testing.T) { testPageSyncBacklog(t, false) })
+	t.Run("parallel", func(t *testing.T) { testPageSyncBacklog(t, true) })
+}
+
+func testPageSyncBacklog(t *testing.T, parallel bool) {
 	for _, tc := range []string{"replay", "failure"} {
 		t.Run(tc, func(t *testing.T) {
 			opts := StoreOptions{
-				MemoryBytes: 1 << 30, WALWriters: 1, WALBuffers: 4, WALBufferBytes: 1 << 20,
+				ParallelParts: parallel,
+				MemoryBytes:   1 << 30, WALWriters: 1, WALBuffers: 4, WALBufferBytes: 1 << 20,
 				GroupWait: 3 * time.Millisecond, WALPageWait: 3 * time.Millisecond,
 				WALInflightGroups: 1, WALSyncBatches: 1, WALSyncBytes: 1,
 				ActiveMaxAge: time.Hour, FlushInterval: time.Hour, Registerer: prometheus.NewRegistry(),
@@ -198,6 +204,8 @@ func TestWALPageSharedSyncBacklog(t *testing.T) {
 			require.NoError(t, err)
 			defer s.Close()
 			const count = 16
+			trace := make(chan walSyncCoverage, count)
+			s.pipeline.traceSync = func(c walSyncCoverage) { trace <- c }
 			started := make(chan uint64, count)
 			first, rest := make(chan struct{}), make(chan struct{})
 			releaseFirst := sync.OnceFunc(func() { close(first) })
@@ -259,6 +267,18 @@ func TestWALPageSharedSyncBacklog(t *testing.T) {
 				return
 			}
 			checkPageSyncHistogram(t, s.metrics, 2, count)
+			for _, n := range []int{1, count - 1} {
+				got := <-trace
+				t.Logf("sync first=%d pages=%d groups=%d L0=%d rows=%d", got.firstLSN, got.pages, got.groups, got.l0, got.rows)
+				require.Equal(t, n, got.pages)
+				require.Equal(t, n, got.groups)
+				require.Equal(t, n, got.rows)
+				if parallel {
+					require.Equal(t, n, got.l0)
+				} else {
+					require.Zero(t, got.l0)
+				}
+			}
 			require.EqualValues(t, count, s.Snapshot().lsn)
 			checkPageReplay(t, s, opts, dir, names)
 		})

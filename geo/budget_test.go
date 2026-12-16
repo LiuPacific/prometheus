@@ -507,6 +507,9 @@ func BenchmarkPublicationPlan(b *testing.B) {
 	}{{"points", 128, 50, 2048, false}, {"scans", 320, 1, 4096, false}, {"resumed", 64, 16, 256, true}} {
 		b.Run(tc.name, func(b *testing.B) {
 			opts := testOptions("wal")
+			// Measure the complete frame. The initial adaptive target for a
+			// 128 MiB store admits only a prefix of the 6,400-point fixture.
+			opts.goals[inflightStage] = opts.WALInflightBytes
 			s := &Store{opts: opts, budget: newLedger(opts), pipeline: &walPipeline{}}
 			g := &commitGroup{items: make([]*item, tc.pages*tc.rows)}
 			for i := range tc.pages {

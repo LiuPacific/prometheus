@@ -182,7 +182,7 @@ func (s *Store) advancePart(v flushSelection) {
 	}
 	for i := v.start; i < v.end; i++ {
 		row := &p.rows[i]
-		row.page.share.drop(s.budget, partStage, row.page.bytes, 1)
+		s.budget.dropPartPage(row.page)
 		p.logicalBytes -= row.payload
 		*row = memoryPartRow{sequence: row.sequence}
 	}
@@ -237,7 +237,7 @@ func (s *Store) releaseSources(batch *flushBatch) {
 	}
 	batch.sources = nil
 	s.removeConsumed()
-	b.commit(activeStage, frozenStage, partStage, retiredStage, cacheStage)
+	b.commit(activeStage, frozenStage, partStage, retiredStage, cacheStage, decodeStage)
 	released := before - b.total
 	b.mu.Unlock()
 	if released > 0 {

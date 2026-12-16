@@ -35,7 +35,52 @@ type labelCache struct {
 type labelShard struct {
 	mu      sync.RWMutex
 	entries map[string][]seriesKey
+	headers map[string]*batchHeader
 	bytes   int
+}
+
+// A header is the immutable labels and reference vector of one validated
+// batch. Never put a timestamp, a schema pointer, or a body in this cache.
+// Identical wire bytes can bypass decoding these vectors the second time.
+type batchHeader struct {
+	metric   string
+	geometry v2.Geometry
+	keys     []seriesKey
+	refs     []uint32
+}
+
+func (c *labelCache) header(data []byte) (*labelShard, *batchHeader) {
+	s := &c.shards[xxhash.Sum64(data)%uint64(len(c.shards))]
+	s.mu.RLock()
+	header := s.headers[string(data)]
+	s.mu.RUnlock()
+	return s, header
+}
+
+func (c *labelCache) remember(s *labelShard, data []byte, b *v2.Batch, keys []seriesKey) {
+	size := 256 + len(data) + len(b.Metric) + len(b.Series)*4 + cap(keys)*int(unsafe.Sizeof(seriesKey{}))
+	limit := c.limit / len(c.shards)
+	if size > limit || !c.bind(keys) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.headers[string(data)] != nil {
+		return
+	}
+	if s.bytes+size > limit {
+		s.drop(c.budget)
+	}
+	if !c.budget.takeNew(metadataStage, size) {
+		return
+	}
+	if s.headers == nil {
+		s.headers = make(map[string]*batchHeader)
+	}
+	h := &batchHeader{metric: b.Metric, geometry: b.Geometry, keys: keys, refs: make([]uint32, len(b.Series))}
+	copy(h.refs, b.Series)
+	s.headers[string(data)] = h
+	s.bytes += size
 }
 
 type seriesKey struct {
@@ -208,8 +253,10 @@ func v2SeriesKeys(b *v2.Batch, opts *ReceiverOptions, reserve nativeReservation)
 		if hit := shard.entries[string(signature)]; hit != nil {
 			return hit, nil
 		}
-		if shard.entries == nil || shard.bytes+cost > cache.limit/len(cache.shards) {
+		if shard.bytes+cost > cache.limit/len(cache.shards) {
 			shard.drop(cache.budget)
+		}
+		if shard.entries == nil {
 			shard.entries = make(map[string][]seriesKey)
 		}
 		if !cache.budget.takeNew(metadataStage, cost) {
@@ -223,6 +270,7 @@ func v2SeriesKeys(b *v2.Batch, opts *ReceiverOptions, reserve nativeReservation)
 
 func (s *labelShard) drop(b *ledger) {
 	s.entries = nil
+	s.headers = nil
 	if s.bytes != 0 {
 		b.take(metadataStage, -s.bytes)
 		s.bytes = 0

@@ -6,6 +6,7 @@ package geo
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -19,28 +20,46 @@ type PreparedSelection struct {
 	ctx      context.Context
 	schemas  map[string]MetricSchema
 	plan     filterPlan
+	columns  columnProjection
 	iterator *ObservationIterator
 	metrics  *storeMetrics
 	before   QueryLimits
+	probes   partProbes
 	start    time.Time
+}
+
+// The bound iterator and the stage have the same lifetime. A framed
+// reader may reuse this space only after finish has released the row.
+type selectionBuffer struct {
+	stage    PreparedSelection
+	iterator ObservationIterator
+	filter   []compiledPredicate
 }
 
 // PrepareSelection binds and validates predicates before preparing the storage
 // selector. Observation bodies are first read by Geometry or Projected.
 func (q *Query) PrepareSelection(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, predicates []Predicate) (*PreparedSelection, error) {
-	chosen, err := q.Bind(matchers, maxAgeMS)
+	return q.prepareSelection(ctx, matchers, atMS, maxAgeMS, predicates, nil, new(selectionBuffer))
+}
+
+func (q *Query) prepareSelection(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, predicates []Predicate, set *literalSet, buf *selectionBuffer) (*PreparedSelection, error) {
+	chosen, err := q.bind(matchers, maxAgeMS, true)
 	if err != nil {
 		return nil, err
 	}
-	stage := &PreparedSelection{query: q, ctx: ctx, schemas: chosen}
-	stage.plan, err = q.prepareFilters(ctx, chosen, predicates)
-	if err != nil {
-		return nil, err
+	stage := &buf.stage
+	*stage = PreparedSelection{query: q, ctx: ctx, schemas: chosen}
+	if len(predicates) != 0 {
+		stage.plan, err = q.prepareFilters(ctx, chosen, predicates, buf.filter)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(chosen) != 0 && q.view.s != nil && q.view.s.metrics != nil {
 		stage.metrics, stage.before, stage.start = q.view.s.metrics, q.left, time.Now()
+		stage.probes = q.probes
 	}
-	stage.iterator, err = q.selectBound(ctx, matchers, atMS, maxAgeMS, chosen)
+	stage.iterator, err = q.selectBound(ctx, matchers, atMS, maxAgeMS, chosen, set, &buf.iterator)
 	if err != nil {
 		stage.finish(err)
 		return nil, err
@@ -60,10 +79,13 @@ func (p *PreparedSelection) finish(err error) {
 		p.iterator.Close()
 		p.iterator = nil
 	}
-	p.query.ReleaseBytes(p.plan.held)
+	if p.plan.held != 0 {
+		p.query.ReleaseBytes(p.plan.held)
+	}
 	p.plan = filterPlan{}
 	if p.metrics != nil {
-		p.metrics.observeQuery("latest", p.start, p.before, p.query.left, err)
+		p.metrics.observeQuery(p.start, p.before, p.query.left, err)
+		p.metrics.observeParts(p.probes, p.query.probes)
 	}
 }
 
@@ -147,18 +169,7 @@ func (p *PreparedSelection) Projected(field *string, maxSamples int) (_ []Sample
 			return nil, err
 		}
 	}
-	projection := &columnProjection{fields: make(map[string]bool, len(p.plan.members)+1)}
-	if field != nil {
-		projection.fields[*field] = true
-	}
-	for _, filter := range p.plan.members {
-		if filter.polygon != nil {
-			projection.xy = true
-		} else {
-			projection.fields[filter.Field] = true
-		}
-	}
-	p.iterator.projection = projection
+	p.projectColumns(field)
 	out, err := p.query.newProjectionSamples(maxSamples, 0)
 	if err != nil {
 		return nil, err
@@ -169,30 +180,8 @@ func (p *PreparedSelection) Projected(field *string, maxSamples int) (_ []Sample
 		if v.Status != "" {
 			continue
 		}
-		row := Observation{Labels: v.Labels, Time: v.Time, CRS: v.CRS, Type: v.Type}
-		var value float64
-		emit := field == nil
-		var err error
-		if field == nil && len(p.plan.members) == 0 && v.columns != nil {
-			if check := v.columns.validate(p.schemas[v.Labels.Get(labels.MetricName)].PointAttributes); check != nil {
-				return nil, fmt.Errorf("%w: %s at %d: %w", ErrQuery, v.Labels, v.Time, check)
-			}
-			value = float64(v.columns.len())
-			err = spend(&p.query.left.MaxResults, uint64(v.columns.len()), "geometry members")
-		} else {
-			err = p.visitMatches(v, &row, func(point PointView) error {
-				if field == nil {
-					value++
-				} else {
-					value, emit = point.Number(*field)
-				}
-				return nil
-			})
-		}
+		value, emit, err := p.project(v, field)
 		if err != nil {
-			return nil, err
-		}
-		if err := spend(&p.query.left.MaxResults, 1, "geometry rows"); err != nil {
 			return nil, err
 		}
 		if emit {
@@ -208,6 +197,73 @@ func (p *PreparedSelection) Projected(field *string, maxSamples int) (_ []Sample
 		return nil, err
 	}
 	return out.values, nil
+}
+
+func (p *PreparedSelection) projectColumns(field *string) {
+	projection := &p.columns
+	if field != nil {
+		projection.include(*field)
+	}
+	for _, filter := range p.plan.members {
+		if filter.polygon != nil {
+			projection.xy = true
+		} else {
+			projection.include(filter.Field)
+		}
+	}
+	p.iterator.projection = projection
+}
+
+// A single numeric threshold does not need coordinates, ranks or a cursor
+// for each member. Absent values never pass but still cost one operation.
+// At the budget boundary use the ordinary ordered checks so the first
+// error and the charged prefix remain exactly the same.
+func (p *PreparedSelection) project(v ObservationView, field *string) (float64, bool, error) {
+	left, filters := &p.query.left, p.plan.members
+	var value float64
+	emit := field == nil
+	if emit && v.columns != nil && (len(filters) == 0 ||
+		len(filters) == 1 && filters[0].Op == "geo_attr_ge" && v.columns.len() <= min(left.MaxMembers, left.MaxResults)) {
+		if err := v.columns.validate(p.schemas[v.Labels.Get(labels.MetricName)].PointAttributes); err != nil {
+			return 0, false, fmt.Errorf("%w: %s at %d: %w", ErrQuery, v.Labels, v.Time, err)
+		}
+		n := v.columns.len()
+		if len(filters) == 1 {
+			left.MaxMembers -= n
+			n = 0
+			if col, ok := v.columns.find(filters[0].Field); ok {
+				threshold := filters[0].Number
+				for i, bits := range col.numbers {
+					if i%1024 == 0 {
+						if err := p.ctx.Err(); err != nil {
+							return 0, false, err
+						}
+					}
+					if math.Float64frombits(bits) >= threshold {
+						n++
+					}
+				}
+			}
+		}
+		if err := spend(&left.MaxResults, uint64(n), "geometry members"); err != nil {
+			return 0, false, err
+		}
+		value = float64(n)
+	} else {
+		row := Observation{Labels: v.Labels, Time: v.Time, CRS: v.CRS, Type: v.Type}
+		err := p.visitMatches(v, &row, func(point PointView) error {
+			if field == nil {
+				value++
+			} else {
+				value, emit = point.Number(*field)
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	return value, emit, spend(&left.MaxResults, 1, "geometry rows")
 }
 
 // Visit each member once, validating even fields that the predicates omit.

@@ -44,7 +44,7 @@ const historyWorkers = 2
 type historyQueue struct {
 	keys          map[observationID]*historyWork
 	pending       []*historyWork
-	ready         []*item
+	ready         itemQueue
 	results       chan historyResult
 	cancellations atomic.Bool
 	reading       [historyWorkers]*historyRead
@@ -197,11 +197,15 @@ func (s *Store) receiveHistory(res historyResult) {
 			i.equal = res.equal[j]
 		}
 	}
-	h.ready = append(h.ready, res.items...)
+	for _, i := range res.items {
+		h.ready.push(i)
+	}
 	if w.lsn == 0 {
 		// Everyone behind this ticket observes the same absence. The first
 		// successful commit supplies its real LSN to any unfinished waiter.
-		h.ready = append(h.ready, w.waiting...)
+		for _, i := range w.waiting {
+			h.ready.push(i)
+		}
 		w.waiting = nil
 	} else {
 		h.schedule(w)

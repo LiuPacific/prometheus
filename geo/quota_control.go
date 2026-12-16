@@ -449,6 +449,10 @@ func (b *ledger) adjust(now time.Time, frozen time.Duration, stopping, autoBuild
 	}
 	b.lastFrozen = frozen
 	b.truncated, b.buildCount = 0, 0
+	b.trimColumnBlocks()
+	if b.indexes.bytes > b.goal(partStage)/8 || b.window-b.indexes.window >= 4 {
+		b.dropIndexes()
+	}
 	if b.wires.bytes > b.goal(decodeStage)/16 || b.blocks.bytes > b.goal(queueStage)/16 {
 		b.dropScratch()
 	}
@@ -465,6 +469,9 @@ func (b *ledger) baselineUse(s stage) int {
 	}
 	if s == queueStage {
 		return b.blocks.bytes
+	}
+	if s == partStage {
+		return b.indexes.bytes
 	}
 	return 0
 }

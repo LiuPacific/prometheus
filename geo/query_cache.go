@@ -75,6 +75,7 @@ type columnFill struct {
 }
 
 type columnCache struct {
+	series         *seriesCache
 	shards         [cacheShards]columnShard
 	seed           maphash.Seed
 	maxItem        int
@@ -466,6 +467,15 @@ func (b *ledger) trimRecent() {
 	}
 	c.paused.Store(true)
 	b.mu.Unlock()
+	if c.series != nil {
+		if n := c.series.drop(); n != 0 {
+			b.returnBlocks(n)
+			if n >= need {
+				return
+			}
+			need -= n
+		}
+	}
 	total := len(c.shards[0].slots) * cacheShards
 	if c.remaining == 0 {
 		c.remaining = total

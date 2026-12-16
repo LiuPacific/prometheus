@@ -325,6 +325,27 @@ func TestIndexedIntegerRuns(t *testing.T) {
 	}
 }
 
+func TestIndexedIntegerRunWrap(t *testing.T) {
+	for _, sign := range []int64{1, -1} {
+		for split := 2; split <= 9; split++ {
+			raw := make([]byte, 0, 8*stepGroup)
+			for i := range stepGroup {
+				x := int32(sign * (math.MaxInt32 + 1 + int64(i-split)))
+				raw = little.AppendUint64(raw, math.Float64bits(float64(x)))
+			}
+			packed, ok := packFixedColumn(slices.Clone(raw))
+			require.True(t, ok)
+			c := columnDescriptor{data: packed, count: stepGroup}
+			require.NoError(t, c.parseFixed())
+			require.Equal(t, runWidth, c.width)
+			var cur stepCursor
+			for i := range stepGroup {
+				require.Equal(t, little.Uint64(raw[i*8:]), cur.valueAt(&c, i))
+			}
+		}
+	}
+}
+
 func TestInvalidIntegerRuns(t *testing.T) {
 	raw := make([]byte, 0, 129*8)
 	for k := range 129 {

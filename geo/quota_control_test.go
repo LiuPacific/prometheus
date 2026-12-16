@@ -607,6 +607,16 @@ func TestQuotaIndivisibleDefinitions(t *testing.T) {
 	}
 }
 
+// Detach the same prefix that the coordinator takes in production.
+func takeInputRows(q *itemQueue, n int) []*item {
+	out := make([]*item, n)
+	for j := range out {
+		out[j] = q.first
+		q.unlink(nil, q.first)
+	}
+	return out
+}
+
 func TestQuotaGuardNoExtension(t *testing.T) {
 	for _, mode := range []string{"memory", "wal"} {
 		o, err := (StoreOptions{MemoryBytes: 256 << 20, Durability: mode, DecodeWait: 10 * time.Millisecond}).resolve(detectLimits())
@@ -634,8 +644,8 @@ func TestQuotaGuardNoExtension(t *testing.T) {
 		_, err = s.transferFragment(t.Context(), b2, next, nil)
 		require.ErrorIs(t, err, ErrBusy)
 		require.Zero(t, b.progressUsed)
-		s.complete(s.queues[0], ErrBusy)
-		s.queues[0] = nil
+		s.complete(takeInputRows(&s.input, s.input.count), ErrBusy)
+		require.Empty(t, s.input)
 		s.finishRequest(b1)
 		b.dropScratch()
 		require.True(t, b.take(frozenStage, b.free()))
@@ -646,7 +656,7 @@ func TestQuotaGuardNoExtension(t *testing.T) {
 		checkQuotaLedger(t, b)
 		s.unpinReadPage(p)
 		require.Zero(t, b.progressUsed)
-		s.complete(s.queues[0], ErrBusy)
+		s.complete(takeInputRows(&s.input, s.input.count), ErrBusy)
 		s.finishRequest(b2)
 		checkQuotaLedger(t, b)
 	}
@@ -703,9 +713,9 @@ func TestQuotaEqualPointBursts(t *testing.T) {
 				consume := func() {
 					service := 40*time.Millisecond + time.Duration(finished)*4*time.Millisecond
 					require.Less(t, service, quotaPeriod)
-					oldest := s.queues[0][:width]
+					oldest := takeInputRows(&s.input, width)
 					require.Same(t, batches[finished], oldest[0].batch)
-					s.queues[0] = s.queues[0][width:]
+
 					s.complete(oldest, nil)
 					require.NoError(t, <-batches[finished].done)
 					finished++
@@ -741,7 +751,7 @@ func TestQuotaEqualPointBursts(t *testing.T) {
 					consume()
 				}
 				b.dropBlocks()
-				require.Empty(t, s.queues[0])
+				require.Empty(t, s.input)
 				require.Equal(t, base, b.charge())
 			}
 			b.adjust(b.lastTick.Add(quotaPeriod), 0, false, false)
@@ -1143,7 +1153,7 @@ func TestQuotaFragmentFitsCompletePages(t *testing.T) {
 			require.Equal(t, 2*width, got)
 			checkQuotaLedger(t, b)
 			s.endInput(batch, nil)
-			s.complete(s.queues[0], nil)
+			s.complete(takeInputRows(&s.input, s.input.count), nil)
 			require.NoError(t, <-batch.done)
 			b.dropBlocks()
 			require.Equal(t, held, b.accounts[queueStage].used())

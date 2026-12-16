@@ -145,16 +145,69 @@ func preflightV2(data []byte, opts *ReceiverOptions, reserve nativeReservation) 
 type packedScan struct {
 	x, y    []byte
 	numbers map[*v2.Column][]byte
+	header  *batchHeader
+	prefix  []byte
+	shard   *labelShard
+}
+
+// Preflight has checked the wire types, dimensions and total cardinality.
+// Require one contiguous prefix containing only batch fields 1 through 6.
+// In particular, reject a late reference vector or a second metric field
+// after the timestamp. Those need the full protobuf merge semantics.
+func decodeBatchHeader(raw []byte, b *v2.Batch, cache *labelCache) (packedScan, error) {
+	if cache == nil || len(raw) < 256 {
+		return unmarshalV2Batch(raw, b)
+	}
+	end := 0
+	for rest := raw; len(rest) > 0; {
+		before := len(rest)
+		f, err := nextField(&rest)
+		if err != nil {
+			return packedScan{}, err
+		}
+		if f.num <= 6 {
+			if end != 0 {
+				return unmarshalV2Batch(raw, b)
+			}
+			continue
+		}
+		if end == 0 {
+			end = len(raw) - before
+			if end < 256 || end > cache.limit/len(cache.shards) {
+				return unmarshalV2Batch(raw, b)
+			}
+		}
+	}
+	if end == 0 {
+		return unmarshalV2Batch(raw, b)
+	}
+	shard, h := cache.header(raw[:end])
+	if h == nil {
+		xy, err := unmarshalV2Batch(raw, b)
+		xy.prefix, xy.shard = raw[:end], shard
+		return xy, err
+	}
+	xy, err := unmarshalColumns(raw[end:], b, h.geometry)
+	if err != nil {
+		return packedScan{}, err
+	}
+	b.Metric, b.Geometry = h.metric, h.geometry
+	b.Count, b.SeriesCount, b.Series = uint32(len(h.refs)), uint32(len(h.keys)), h.refs
+	xy.header = h
+	return xy, nil
 }
 
 // Extract only adjacent, nonempty X and Y fields with unambiguous dimensions.
 // Protobuf also permits split packed fields, unpacked doubles and arbitrary
 // field order. Leave those entirely to the generated decoder.
 func unmarshalV2Batch(raw []byte, b *v2.Batch) (packedScan, error) {
+	return unmarshalColumns(raw, b, v2.Geometry_GEOMETRY_UNSPECIFIED)
+}
+
+func unmarshalColumns(raw []byte, b *v2.Batch, geometry v2.Geometry) (packedScan, error) {
 	options := proto.UnmarshalOptions{DiscardUnknown: true}
 	var xy packedScan
 	var prefix, suffix []byte
-	var multi bool
 	for rest := raw; len(rest) > 0; {
 		before := rest
 		f, err := nextField(&rest)
@@ -163,10 +216,7 @@ func unmarshalV2Batch(raw []byte, b *v2.Batch) (packedScan, error) {
 		}
 		switch f.num {
 		case 2:
-			multi = f.value == uint64(v2.Geometry_MULTIPOINT)
-			if !multi {
-				return packedScan{}, options.Unmarshal(raw, b)
-			}
+			geometry = v2.Geometry(f.value)
 		case 10:
 			if xy.x != nil || f.typ != protowire.BytesType || len(f.data) == 0 || len(f.data)%8 != 0 {
 				return packedScan{}, options.Unmarshal(raw, b)
@@ -182,7 +232,7 @@ func unmarshalV2Batch(raw []byte, b *v2.Batch) (packedScan, error) {
 			suffix = rest
 		}
 	}
-	if !multi || xy.y == nil {
+	if xy.y == nil || geometry != v2.Geometry_MULTIPOINT && (geometry != v2.Geometry_POINT || len(xy.x) == 8) {
 		return packedScan{}, options.Unmarshal(raw, b)
 	}
 	if err := options.Unmarshal(prefix, b); err != nil {
@@ -207,7 +257,7 @@ func (p *packedScan) attributes(raw []byte, b *v2.Batch) error {
 		if err != nil {
 			return err
 		}
-		if f.num != 13 || f.typ != protowire.BytesType || len(f.data) < 512 {
+		if f.num != 13 || f.typ != protowire.BytesType || len(f.data) < 256 {
 			continue
 		}
 		col, values, err := packedMemberColumn(f.data)
@@ -246,7 +296,7 @@ func packedMemberColumn(raw []byte) (*v2.Column, []byte, error) {
 		if f.num != 7 {
 			continue
 		}
-		if values != nil || f.typ != protowire.BytesType || len(f.data) < 512 || len(f.data)%8 != 0 {
+		if values != nil || f.typ != protowire.BytesType || len(f.data) < 256 || len(f.data)%8 != 0 {
 			return nil, nil, nil
 		}
 		values, head, tail = f.data, raw[:len(raw)-len(before)], rest
@@ -276,27 +326,96 @@ func (p packedScan) members(b *v2.Batch, start, end int) (*memberColumns, error)
 	n := end - start
 	coords := make([]float64, 2*n)
 	m := &memberColumns{x: coords[:n:n], y: coords[n:]}
+	return m, p.fillXY(b, m, start, end)
+}
+
+func (p packedScan) fillXY(b *v2.Batch, m *memberColumns, start, end int) error {
 	if p.x == nil {
 		copy(m.x, b.X[start:end])
 		copy(m.y, b.Y[start:end])
-		return m, nil
+		return nil
 	}
 	x, y := p.x[start*8:end*8], p.y[start*8:end*8]
-	for i := range n {
-		a := math.Float64frombits(little.Uint64(x[i*8:]))
-		b := math.Float64frombits(little.Uint64(y[i*8:]))
-		if !validXY(a, b) {
-			return nil, errors.New("point requires finite x and y")
+	for i := range end - start {
+		a, c := little.Uint64(x[i*8:]), little.Uint64(y[i*8:])
+		const exponent = uint64(0x7ff0000000000000)
+		if a&exponent == exponent || c&exponent == exponent {
+			return errors.New("point requires finite x and y")
 		}
-		// Normalize both signs of zero before comparing observations.
-		if a != 0 {
-			m.x[i] = a
-		}
-		if b != 0 {
-			m.y[i] = b
+		// Overwrite every slot, including either sign of zero.
+		m.x[i], m.y[i] = math.Float64frombits(normalizeZero(a)), math.Float64frombits(normalizeZero(c))
+	}
+	return nil
+}
+
+func normalizeZero(bits uint64) uint64 {
+	if bits == 1<<63 {
+		return 0
+	}
+	return bits
+}
+
+// All dimensions, locations and types have been validated. Use one block
+// per observation only for equal, dense numeric shapes. Empty or variable
+// scans and sparse or text fields continue through the general decoder.
+func scanClass(b *v2.Batch) int {
+	n := int(b.Offsets[1])
+	if n < 8 || n > 1024 || n&(n-1) != 0 || len(b.PointAttrs) > scanFields {
+		return 0
+	}
+	for i, end := range b.Offsets[1:] {
+		if int(end)-int(b.Offsets[i]) != n {
+			return 0
 		}
 	}
-	return m, nil
+	if !denseNumeric(b, b.Offsets[len(b.Offsets)-1]) {
+		return 0
+	}
+	return bits.Len(uint(n)) - 3
+}
+
+func denseNumeric(b *v2.Batch, n uint32) bool {
+	for _, c := range b.PointAttrs {
+		if c.Kind != v2.Kind_NUMBER || c.Positions != nil || c.Count != n {
+			return false
+		}
+	}
+	return true
+}
+
+func denseColumns(n, fields int) memberColumns {
+	coords := make([]float64, 2*n)
+	m := memberColumns{x: coords[:n:n], y: coords[n:]}
+	if fields != 0 {
+		m.attrs = make([]memoryAttributeColumn, fields)
+		numbers := make([]uint64, n*fields)
+		for j := range fields {
+			m.attrs[j].numbers = numbers[j*n : (j+1)*n : (j+1)*n]
+		}
+	}
+	return m
+}
+
+func (p packedScan) fillDense(b *v2.Batch, layout *nativeLayout, m *memberColumns, start, end int) error {
+	n := end - start
+	if err := p.fillXY(b, m, start, end); err != nil {
+		return err
+	}
+	for j, c := range b.PointAttrs {
+		a := &m.attrs[j]
+		a.name = layout.point[c.Name]
+		if packed := p.numbers[c]; packed != nil {
+			raw := packed[start*8 : end*8]
+			for k := range n {
+				a.numbers[k] = normalizeZero(little.Uint64(raw[k*8:]))
+			}
+		} else {
+			for k, value := range c.Numbers[start:end] {
+				a.numbers[k] = math.Float64bits(value)
+			}
+		}
+	}
+	return nil
 }
 
 func decodeV2Records(data []byte, opts *ReceiverOptions, lease *decodeLease, reserve nativeReservation) ([]Record, error) {
@@ -321,7 +440,7 @@ func decodeV2Records(data []byte, opts *ReceiverOptions, lease *decodeLease, res
 	for len(data) > 0 {
 		f, _ := nextField(&data) // Preflight checked this exact buffer.
 		var b v2.Batch
-		xy, err := unmarshalV2Batch(f.data, &b)
+		xy, err := decodeBatchHeader(f.data, &b, opts.labelCache)
 		if err != nil {
 			return nil, err
 		}
@@ -357,6 +476,23 @@ func decodeV2Records(data []byte, opts *ReceiverOptions, lease *decodeLease, res
 		start += n
 	}
 	return out, nil
+}
+
+func (p packedScan) seriesKeys(b *v2.Batch, opts *ReceiverOptions, reserve nativeReservation) ([]seriesKey, error) {
+	if p.header != nil {
+		return p.header.keys, nil
+	}
+	if p.shard == nil {
+		return v2SeriesKeys(b, opts, reserve)
+	}
+	// A batch uses only one directory, sharing the same metadata credit.
+	miss := *opts
+	miss.labelCache = nil
+	keys, err := v2SeriesKeys(b, &miss, reserve)
+	if err == nil {
+		opts.labelCache.remember(p.shard, p.prefix, b, keys)
+	}
+	return keys, err
 }
 
 // Validate all three domains separately. An explicitly present column with no
@@ -420,10 +556,12 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 	if err := validateV2Columns(b.PointAttrs, m, &schema, false, xy.numbers, reserve); err != nil {
 		return err
 	}
-	keys, err := v2SeriesKeys(b, opts, reserve)
+	keys, err := xy.seriesKeys(b, opts, reserve)
 	if err != nil {
 		return err
 	}
+	var class int
+	var idle *memoryPage
 	if scan {
 		// Isolate the data of each scan. A small retained scan must never
 		// keep the entire decoded request or another scan alive.
@@ -432,6 +570,20 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 		}
 		if err := reserve.take(m * 16); err != nil {
 			return err
+		}
+		if lease != nil && lease.b != nil {
+			class = scanClass(b)
+		}
+		if class != 0 {
+			fields := len(b.PointAttrs)
+			need := (8*uint64(m)+uint64(n)*uint64(unsafe.Sizeof(memoryAttributeColumn{})))*uint64(fields) + uint64(n)*uint64(unsafe.Sizeof(memoryPage{}))
+			if need > math.MaxInt {
+				return ErrTooLarge
+			}
+			if err := reserve.take(int(need)); err != nil {
+				return err
+			}
+			idle = lease.b.takeScans(class, fields, n)
 		}
 	}
 	for i, ref := range b.Series {
@@ -443,11 +595,28 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 		if !scan && n > 1 {
 			continue
 		}
-		o := &nativeObservation{scan: scan, known: keys[ref].known}
+		var o *nativeObservation
+		if idle != nil {
+			rows[i].page = idle
+			o = idle.scan
+			idle, idle.idleNext = idle.idleNext, nil
+			o.known = keys[ref].known
+		} else {
+			o = &nativeObservation{scan: scan, known: keys[ref].known}
+		}
 		rows[i].native = o
 		if scan {
 			start, end := b.Offsets[i], b.Offsets[i+1]
-			o.columns, err = xy.members(b, int(start), int(end))
+			if class != 0 {
+				if o.columns == nil {
+					m := denseColumns(int(end-start), len(b.PointAttrs))
+					m.sizeClass = uint8(class)
+					o.columns = &m
+				}
+				err = xy.fillDense(b, layout, o.columns, int(start), int(end))
+			} else {
+				o.columns, err = xy.members(b, int(start), int(end))
+			}
 			if err != nil {
 				return err
 			}
@@ -456,7 +625,7 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 		}
 	}
 	if !scan && n > 1 {
-		return decodePointPages(b, rows, keys, layout, opts.MaxObservationBytes, lease, reserve)
+		return decodePointPages(b, rows, keys, layout, opts.MaxObservationBytes, lease, reserve, xy)
 	}
 	for _, c := range b.ObsAttrs {
 		if err := addV2Attrs(rows, c, layout.observation[c.Name], true, reserve); err != nil {
@@ -464,6 +633,9 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 		}
 	}
 	for _, c := range b.PointAttrs {
+		if class != 0 {
+			break
+		}
 		if scan {
 			err = addV2ScanColumn(rows, b.Offsets, c, layout.point[c.Name], xy.numbers[c], reserve)
 		} else {
@@ -717,60 +889,94 @@ func v2ColumnSlice(c *v2.Column, name string, start, end uint32, from, to int, p
 
 // Keep Point attributes in columns from the protobuf boundary to Head. Only
 // the small per-row identity and canonical length enter the admission queue.
-func decodePointPages(b *v2.Batch, rows []Record, keys []seriesKey, layout *nativeLayout, limit int, lease *decodeLease, reserve nativeReservation) error {
+func decodePointPages(b *v2.Batch, rows []Record, keys []seriesKey, layout *nativeLayout, limit int, lease *decodeLease, reserve nativeReservation, xy packedScan) error {
+	dense := lease != nil && lease.b != nil && len(b.ObsAttrs) == 0 && len(b.PointAttrs) <= pointFields && denseNumeric(b, b.Count)
 	for start := 0; start < len(rows); start += memoryPointPageRows {
 		end := min(start+memoryPointPageRows, len(rows))
 		n := end - start
 		if err := reserve.take(16*n + int(unsafe.Sizeof(memoryPage{}))); err != nil {
 			return err
 		}
-		p := &memoryPage{}
-		if n == len(rows) && cap(b.X) == n && cap(b.Y) == n {
-			p.x, p.y = b.X, b.Y
+		var geometry, observation []int
+		var uniform int
+		var p *memoryPage
+		if dense {
+			fields := len(b.PointAttrs)
+			if err := reserve.take(fields * (int(unsafe.Sizeof(memoryAttributeColumn{})) + 8*n)); err != nil {
+				return err
+			}
+			p = lease.b.takePointPage(n, fields)
+			if p == nil {
+				m := denseColumns(n, fields)
+				p = &memoryPage{x: m.x, y: m.y, point: m.attrs, reusablePoint: true}
+			}
+			if err := xy.fillDense(b, layout, &memberColumns{x: p.x, y: p.y, attrs: p.point}, start, end); err != nil {
+				return err
+			}
+			width := 0
+			for _, c := range p.point {
+				width += wireAttrsSize([]nativeAttr{{name: c.name}})
+			}
+			// Dense numeric members have identical wire lengths. Keep
+			// the per-row size page exclusive to genuinely variable input.
+			uniform = 2 + protowire.SizeBytes(18+width)
 		} else {
-			p.x, p.y = slices.Clone(b.X[start:end]), slices.Clone(b.Y[start:end])
-		}
-		var geometry, observation [memoryPointPageRows]int
-		for _, scope := range []struct {
-			fields []*v2.Column
-			names  map[string]string
-			dst    *[]memoryAttributeColumn
-			sizes  []int
-			obs    bool
-		}{{b.ObsAttrs, layout.observation, &p.observation, observation[:n], true}, {b.PointAttrs, layout.point, &p.point, geometry[:n], false}} {
-			for _, c := range scope.fields {
-				if c.Count == 0 {
-					continue
-				}
-				lo, hi := start, end
-				if c.Positions != nil {
-					lo, _ = slices.BinarySearch(c.Positions, uint32(start))
-					hi, _ = slices.BinarySearch(c.Positions, uint32(end))
-				}
-				if lo == hi {
-					continue
-				}
-				col, err := v2ColumnSlice(c, scope.names[c.Name], uint32(start), uint32(end), lo, hi, nil, reserve)
+			var sizes [2][memoryPointPageRows]int
+			geometry, observation = sizes[0][:n], sizes[1][:n]
+			p = &memoryPage{}
+			switch {
+			case xy.x != nil:
+				m, err := xy.members(b, start, end)
 				if err != nil {
 					return err
 				}
-				col.compact(n)
-				if err = pushNative(scope.dst, col, reserve); err != nil {
-					return err
-				}
-				a := [1]nativeAttr{{name: col.name, isText: col.isText}}
-				width := wireAttrsSize(a[:])
-				col.visitRange(0, n, func(pos, k int) bool {
-					if col.isText {
-						a[0].text = col.texts[k]
-						width = wireAttrsSize(a[:])
-						if scope.obs && col.name == "crs" {
-							rows[start+pos].CRS = a[0].text
-						}
+				p.x, p.y = m.x, m.y
+			case n == len(rows) && cap(b.X) == n && cap(b.Y) == n:
+				p.x, p.y = b.X, b.Y
+			default:
+				p.x, p.y = slices.Clone(b.X[start:end]), slices.Clone(b.Y[start:end])
+			}
+			for _, scope := range []struct {
+				fields []*v2.Column
+				names  map[string]string
+				dst    *[]memoryAttributeColumn
+				sizes  []int
+				obs    bool
+			}{{b.ObsAttrs, layout.observation, &p.observation, observation[:n], true}, {b.PointAttrs, layout.point, &p.point, geometry[:n], false}} {
+				for _, c := range scope.fields {
+					if c.Count == 0 {
+						continue
 					}
-					scope.sizes[pos] += width
-					return true
-				})
+					lo, hi := start, end
+					if c.Positions != nil {
+						lo, _ = slices.BinarySearch(c.Positions, uint32(start))
+						hi, _ = slices.BinarySearch(c.Positions, uint32(end))
+					}
+					if lo == hi {
+						continue
+					}
+					col, err := v2ColumnSlice(c, scope.names[c.Name], uint32(start), uint32(end), lo, hi, xy.numbers[c], reserve)
+					if err != nil {
+						return err
+					}
+					col.compact(n)
+					if err = pushNative(scope.dst, col, reserve); err != nil {
+						return err
+					}
+					a := [1]nativeAttr{{name: col.name, isText: col.isText}}
+					width := wireAttrsSize(a[:])
+					col.visitRange(0, n, func(pos, k int) bool {
+						if col.isText {
+							a[0].text = col.texts[k]
+							width = wireAttrsSize(a[:])
+							if scope.obs && col.name == "crs" {
+								rows[start+pos].CRS = a[0].text
+							}
+						}
+						scope.sizes[pos] += width
+						return true
+					})
+				}
 			}
 		}
 		p.bytes = int(unsafe.Sizeof(*p)) + 8*(cap(p.x)+cap(p.y)) + memoryAttributeBytes(p.observation) + memoryAttributeBytes(p.point)
@@ -789,7 +995,10 @@ func decodePointPages(b *v2.Batch, rows []Record, keys []seriesKey, layout *nati
 			o.pointPage = p
 			o.pointSlot = uint32(j)
 			o.retainedBytes = int(unsafe.Sizeof(*o))
-			o.wireFieldsBytes = 2 + observation[j] + protowire.SizeBytes(18+geometry[j])
+			o.wireFieldsBytes = uniform
+			if !dense {
+				o.wireFieldsBytes = 2 + observation[j] + protowire.SizeBytes(18+geometry[j])
+			}
 			if r.wireBodySize() > limit {
 				return ErrTooLarge
 			}

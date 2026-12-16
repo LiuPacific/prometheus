@@ -11,7 +11,7 @@ import (
 
 const (
 	groupDescriptorBytes = 128
-	walPageFrameBytes    = 448
+	walPageFrameBytes    = (int(unsafe.Sizeof(walSlot{})) + 63) &^ 63
 	walItemBytes         = int(unsafe.Sizeof((*item)(nil)))
 	recordBytes          = int(unsafe.Sizeof(Record{}))
 	walFreshBytes        = recordBytes + 64
@@ -27,9 +27,11 @@ func (o *StoreOptions) walDescriptorBytes() int {
 }
 
 type publication struct {
+	build                    partReservation
 	pages                    []*headPage
 	index, private, retained int
 	direct                   bool
+	partSlotsFull            bool
 	waiting                  stage
 }
 
@@ -37,6 +39,9 @@ type publication struct {
 // balance is relevant only at publication, or for the memory-only path.
 // Existing item and geometry arrays move by reference, not by copying rows.
 func (s *Store) planPublication(g *commitGroup) (publication, int, int) {
+	if s.opts.ParallelParts {
+		return s.planPart(g)
+	}
 	b := s.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -142,12 +147,14 @@ func (s *Store) planPublication(g *commitGroup) (publication, int, int) {
 // excluded observation. Its earlier tentative ID must never survive the cut.
 func (s *Store) returnSuffix(g *commitGroup, cut, rows int) {
 	tail := g.items[cut:]
+	var next itemQueue
 	for _, i := range tail {
+		next.push(i)
 		i.err = nil
 		i.fresh = false
 	}
-	next := make([]*item, 0, len(tail)+len(s.carry))
-	s.carry = append(append(next, tail...), s.carry...)
+	next.join(s.carry)
+	s.carry = next
 	clear(tail)
 	g.items = g.items[:cut]
 	clear(g.fresh[rows:])
@@ -193,6 +200,10 @@ func (s *Store) reservePrefix(g *commitGroup) (publication, error) {
 			if n == 0 {
 				return plan, nil
 			}
+			if s.opts.ParallelParts {
+				s.reservePart(&plan, g)
+				return plan, nil
+			}
 			if s.pipeline == nil {
 				if !plan.direct {
 					plan.pages = preparePages(s.last+1, g.fresh, g.items)
@@ -226,7 +237,12 @@ func (s *Store) reservePrefix(g *commitGroup) (publication, error) {
 			started = time.Now()
 			if m := s.metrics; m != nil {
 				resource := "active"
-				if s.pipeline != nil {
+				switch {
+				case plan.partSlotsFull:
+					resource = "part_slots"
+				case plan.waiting == partStage:
+					resource = "memory_parts"
+				case s.pipeline != nil:
 					resource = "wal_inflight"
 				}
 				defer m.observeWait(resource, started)
@@ -237,31 +253,41 @@ func (s *Store) reservePrefix(g *commitGroup) (publication, error) {
 		}
 		if s.pipeline != nil {
 			before := s.pipeline.count
-			if before == 0 {
+			if before == 0 && plan.waiting != partStage {
 				return publication{}, ErrTooLarge
 			}
-			head := s.pipeline.at(0)
-			s.pipeline.retireReady(s)
-			if before > s.pipeline.count || head != s.pipeline.at(0) {
-				continue
+			if before > 0 {
+				head := s.pipeline.at(0)
+				s.pipeline.retireReady(s)
+				if before > s.pipeline.count || head != s.pipeline.at(0) {
+					continue
+				}
 			}
-			if !g.items[0].yielded && s.trySmallerGroup(g, &checked) {
+			if plan.waiting != partStage && !g.items[0].yielded && s.trySmallerGroup(g, &checked) {
 				g.plan = walPlan{trigger: "admission", sealed: time.Now()}
 				if err := g.plan.add(s.assignedLSN()+1, g.fresh); err != nil {
 					return publication{}, err
 				}
 				continue
 			}
-		} else {
+		}
+		// Count pressure is rechecked by the scheduler after draining
+		// completed jobs. A stale pressure flag here could force a tiny
+		// disk batch just after the previous one released many slots.
+		if !plan.partSlotsFull && (s.pipeline == nil || plan.waiting == partStage) {
 			s.pressure = true
 		}
-		if plan.waiting != noStage {
+		// A count cap cannot be relieved by growing the byte target.
+		// Record it separately and keep it out of quota feedback.
+		if plan.waiting == noStage || plan.partSlotsFull {
+			s.advanceWork()
+		} else {
 			s.budget.mu.Lock()
 			s.budget.beginWait(plan.waiting, time.Now())
 			s.budget.mu.Unlock()
+			s.advanceWork()
+			s.budget.endWait(plan.waiting)
 		}
-		s.advanceWork()
-		s.budget.endWait(plan.waiting)
 	}
 }
 
@@ -296,7 +322,13 @@ func (s *Store) publishGroup(g *commitGroup) {
 	if len(g.fresh) > 0 {
 		plan, err := s.reservePrefix(g)
 		if err == nil && len(g.fresh) > 0 {
+			if job := plan.build.job; job != nil {
+				job.items = g.items
+			}
 			err = s.publish(plan, g.fresh)
+			if err != nil && plan.build.job != nil {
+				s.discardPart(plan.build.job)
+			}
 		}
 		if err != nil {
 			if !errors.Is(err, ErrBusy) && !errors.Is(err, ErrTooLarge) {
@@ -312,6 +344,9 @@ func (s *Store) publishGroup(g *commitGroup) {
 // A direct publication is reserved for an indivisible observation larger
 // than an empty A. It reaches the durable root before it can be acknowledged.
 func (s *Store) publish(plan publication, rows []Record) error {
+	if plan.build.job != nil {
+		return s.publishPart(plan.build.job, rows)
+	}
 	started := time.Now()
 	first := s.last + 1
 	if plan.direct {

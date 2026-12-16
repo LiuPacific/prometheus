@@ -30,6 +30,8 @@ func registerGeoFlags(app *kingpin.Application, o *geo.StoreOptions) geoFlags {
 		return serverOnlyFlag(app, "storage.geo."+name, help).IsSetByUser(v)
 	}
 	flag("durability", "Acknowledge after sync and publication (wal) or publication only (memory).").Default("wal").EnumVar(&o.Durability, "wal", "memory")
+	flag("parallel-parts", "Publish immutable memory parts directly, in parallel with WAL preparation and sync. Disable to use active and frozen buffers.").Default("true").BoolVar(&o.ParallelParts)
+	flag("series-pages", "Build time-ordered numeric pages on demand. With at least 256 MiB of Geo memory and no explicit cache setting, allow up to 20% for the reclaimable query cache. Disable this flag to keep caching off unless explicitly configured.").Default("true").BoolVar(&o.SeriesPages)
 	number := func(name, help string, value *int) {
 		flag(name, help).IntVar(value)
 		g.validate = append(g.validate, func() error {
@@ -65,7 +67,7 @@ func registerGeoFlags(app *kingpin.Application, o *geo.StoreOptions) geoFlags {
 	number("decode-bytes", "Maximum retained bytes for decoding and decoded input awaiting transfer.", &o.DecodeBytes)
 	number("write-queue-bytes", "Maximum bytes held by the Geo write queue.", &o.WriteQueueBytes)
 	number("decode-waiters", "Maximum requests waiting for a decoder. Defaults to four per decoder.", &o.DecodeWaiters)
-	number("input-fragment-bytes", "Target input scheduling quantum in bytes.", &o.InputFragmentBytes)
+	number("input-fragment-bytes", "Target input scheduling quantum in bytes (1 MiB for parallel parts in memory mode, 256 KiB otherwise).", &o.InputFragmentBytes)
 	number("wal-writers", "Number of WAL writers (1 or 2).", &o.WALWriters)
 	number("wal-buffers", "Initial and minimum number of physical WAL buffers across writers (default 4).", &o.WALBuffers)
 	number("wal-max-buffers", "Maximum number of physical WAL buffers across writers. Defaults to four times the initial count, subject to byte limits.", &o.WALMaxBuffers)
@@ -92,8 +94,8 @@ func registerGeoFlags(app *kingpin.Application, o *geo.StoreOptions) geoFlags {
 	number("active-head-bytes", "Maximum bytes retained by published active write buffers.", &o.ActiveHeadBytes)
 	number("frozen-head-bytes", "Maximum bytes retained by frozen buffers.", &o.FrozenHeadBytes)
 	number("memory-parts-bytes", "Maximum bytes retained by all in-memory parts.", &o.MemoryPartsBytes)
-	number("query-cache-bytes", "Maximum bytes for the on-demand column cache within the GeoStore budget. Overrides query-cache-percent. Disabled by default.", &o.QueryCacheBytes)
-	number("query-cache-percent", "Share of the GeoStore budget for the on-demand column cache, from 1 to 99. Disabled by default.", &o.QueryCachePercent)
+	number("query-cache-bytes", "Maximum bytes for the on-demand column cache within the GeoStore budget. Overrides query-cache-percent. See series-pages for automatic settings.", &o.QueryCacheBytes)
+	number("query-cache-percent", "Share of the GeoStore budget for the on-demand column cache, from 1 to 99. See series-pages for automatic settings.", &o.QueryCachePercent)
 	number("recovery-bytes", "Limit on additional workspace for recovering the database.", &o.RecoveryBytes)
 	number("retired-bytes", "Maximum retired and potentially retired bytes held by queries.", &o.RetiredBytes)
 	number("metadata-bytes", "Byte limit for series definitions, caches and control structures.", &o.MetadataBytes)
@@ -159,6 +161,8 @@ func (g geoFlags) check() error {
 func (g geoFlags) effective(o geo.StoreOptions) map[string]any {
 	values := map[string]any{
 		"durability":                o.Durability,
+		"parallel-parts":            o.ParallelParts,
+		"series-pages":              o.SeriesPages,
 		"memory-policy":             o.MemoryPolicy,
 		"recovery-bytes":            o.RecoveryBytes,
 		"wal-buffers-bytes":         o.WALBuffersBytes,

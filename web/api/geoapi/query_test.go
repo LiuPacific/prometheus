@@ -69,6 +69,21 @@ func TestQueryErrors(t *testing.T) {
 	require.Contains(t, w.Body.String(), `"errorType":"execution"`)
 }
 
+func TestQuerySelectorBindingError(t *testing.T) {
+	s := queryservice.NewService(expr.NewParser(parser.Options{}), nil, nil, func() *geo.Query {
+		return geo.NewQuery(geo.View{}, nil, geo.DefaultQueryLimits())
+	}, (&nativeEngineProbe{}).limits)
+	for _, text := range []string{"geo(unknown_car)", "geo_latest(unknown_car,1m)", "geo_count(geo(unknown_car))"} {
+		at := time.UnixMilli(123)
+		_, want := s.Evaluate(t.Context(), text, at, at, 0, queryservice.Limits{})
+		_, got := s.EvaluateHTTP(t.Context(), text, at, at, 0, queryservice.Limits{}, nil)
+		require.ErrorIs(t, want, queryservice.ErrBadData)
+		require.ErrorContains(t, want, "undeclared Geo metric")
+		require.ErrorIs(t, got, queryservice.ErrBadData)
+		require.EqualError(t, got, want.Error())
+	}
+}
+
 func TestQueryCancellationAndReadTimeout(t *testing.T) {
 	p := expr.NewParser(parser.Options{})
 	open := func() *geo.Query { t.Fatal("canceled request opened storage"); return nil }

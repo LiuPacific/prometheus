@@ -5,7 +5,7 @@ package geo
 
 import "unsafe"
 
-// Each bucket contains item arrays of exactly one Point page length.
+// Each bucket contains item arrays of exactly one input page length.
 // Geometry never enters this cache. Only a page's final completion can
 // return the array, even if it was split between several WAL groups.
 type queueCache struct {
@@ -20,7 +20,7 @@ func idleBlockBytes(n int) int { return blockBytes + n*int(unsafe.Sizeof(item{})
 // Ledger-only eviction can discard the lists without touching any item.
 func (b *ledger) cacheBlock(block *queueBlock) {
 	n := len(block.items)
-	if n < 2 || n > memoryPointPageRows || block.share.payer != noStage {
+	if n == 0 || n == 1 && !reusableScan(block.items[0].record) || n > memoryPointPageRows || block.share.payer != noStage {
 		return
 	}
 	charge := idleBlockBytes(n)
@@ -45,11 +45,13 @@ func (b *ledger) reuseBlocks(rows []Record) *queueBlock {
 	next := &first
 	for len(rows) > 0 {
 		page := rows[0].pointStorage()
-		if page == nil {
+		n := 1
+		if page != nil {
+			n = len(page.x)
+		} else if !reusableScan(rows[0]) {
 			rows = rows[1:]
 			continue
 		}
-		n := len(page.x)
 		if n > 0 && n <= memoryPointPageRows {
 			if blk := b.blocks.slots[n]; blk != nil {
 				b.blocks.slots[n] = blk.next
@@ -64,6 +66,10 @@ func (b *ledger) reuseBlocks(rows []Record) *queueBlock {
 		rows = rows[n:]
 	}
 	return first
+}
+
+func reusableScan(r Record) bool {
+	return r.native != nil && r.native.scan && r.native.columns != nil && r.native.columns.sizeClass != 0
 }
 
 func (b *ledger) dropBlocks() {

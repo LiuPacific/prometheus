@@ -27,6 +27,7 @@ type stageMetrics struct {
 	mappingHits, mappingMisses              prometheus.Counter
 	mappedBytes                             prometheus.Gauge
 	decodeBlocked                           *prometheus.CounterVec
+	decoderGrants                           prometheus.Counter
 	decoding                                *decodeBacklog
 	walOldest, syncedPending, directDurable prometheus.Gauge
 	syncedFailed                            prometheus.Counter
@@ -35,7 +36,9 @@ type stageMetrics struct {
 	activeRows, frozenRows                  prometheus.Gauge
 	freezeRows, freezeBytes, freezeAge      *prometheus.HistogramVec
 	partBuilds                              *prometheus.CounterVec
+	partSlotPeak                            prometheus.Gauge
 	partSize, partRows                      prometheus.Histogram
+	mergeInputs, mergePages                 prometheus.Histogram
 	queue, backlog, age                     *prometheus.GaugeVec
 	reservation, actual, wait               *prometheus.HistogramVec
 	lastObservation                         time.Time
@@ -51,6 +54,7 @@ func newStageMetrics(f promauto.Factory, seconds []float64) stageMetrics {
 	states := f.NewGaugeVec(prometheus.GaugeOpts{Name: "head_observations", Help: "Visible observations in each independently admitted write stage."}, []string{"state"})
 	pool := f.NewGaugeVec(prometheus.GaugeOpts{Name: "wal_pool_blocks", Help: "Physical encoding blocks per writer. Peak busy is the highest occupancy on any lane. Growth samples refer to the lane that triggered the last expansion."}, []string{"kind"})
 	m := stageMetrics{
+		partSlotPeak:     f.NewGauge(prometheus.GaugeOpts{Name: "memory_part_slots_peak", Help: "Maximum combined count of visible memory parts and reserved output slots, including pending merges."}),
 		walBusyPeak:      pool.WithLabelValues("peak_busy"),
 		walGrowBusy:      pool.WithLabelValues("busy_at_growth"),
 		walGrowFrom:      pool.WithLabelValues("before_growth"),
@@ -68,6 +72,7 @@ func newStageMetrics(f promauto.Factory, seconds []float64) stageMetrics {
 		mappedBytes:      f.NewGauge(prometheus.GaugeOpts{Name: "query_cached_mapping_bytes", Help: "Virtual bytes of retained immutable file mappings, independent of resident memory."}),
 		walEncodingInput: f.NewCounter(prometheus.CounterOpts{Name: "wal_encoding_input_bytes_total", Help: "Raw column frame bytes, before optional fixed-width encoding, for successfully synchronized WAL slots."}),
 		decodeBlocked:    f.NewCounterVec(prometheus.CounterOpts{Name: "decode_rejections_total", Help: "HTTP decode capacity rejections by the resource or expansion step that failed."}, []string{"cause"}),
+		decoderGrants:    f.NewCounter(prometheus.CounterOpts{Name: "decode_handoffs_total", Help: "Queued decoders given a slot and its byte and receipt reservations before being woken."}),
 		decoding:         &decodeBacklog{},
 		walOldest:        f.NewGauge(prometheus.GaugeOpts{Name: "wal_oldest_uncovered_seconds", Help: "Age since dispatch or publication of the oldest WAL observation awaiting durable Part coverage."}),
 		walReturn:        f.NewHistogram(prometheus.HistogramOpts{Name: "wal_buffer_return_to_publish_seconds", Help: "Delay from completing the WAL write to publication. Page mode retains the block through ordered publication.", Buckets: seconds}),
@@ -80,6 +85,8 @@ func newStageMetrics(f promauto.Factory, seconds []float64) stageMetrics {
 		partBuilds:  f.NewCounterVec(prometheus.CounterOpts{Name: "memory_part_builds_total", Help: "Initial memory part builds dispatched, by the first boundary ending input selection."}, []string{"limit"}),
 		partSize:    f.NewHistogram(prometheus.HistogramOpts{Name: "memory_part_size_bytes", Help: "Standalone memory part size at installation.", Buckets: sizes}),
 		partRows:    f.NewHistogram(prometheus.HistogramOpts{Name: "memory_part_observations", Help: "Observations per memory part at installation.", Buckets: rows}),
+		mergeInputs: f.NewHistogram(prometheus.HistogramOpts{Name: "memory_merge_inputs", Help: "Input parts per completed memory merge.", Buckets: rows}),
+		mergePages:  f.NewHistogram(prometheus.HistogramOpts{Name: "memory_merge_pages", Help: "Distinct immutable payload pages reused per completed memory merge.", Buckets: rows}),
 		queue:       f.NewGaugeVec(prometheus.GaugeOpts{Name: "stage_queue_length", Help: "Pending units per stage. Active counts rows still charged to A. Frozen counts sealed pages awaiting build or flush, including pages still charged to A."}, []string{"stage"}),
 		backlog:     f.NewGaugeVec(prometheus.GaugeOpts{Name: "stage_queue_bytes", Help: "Queued payload or physical bytes per stage."}, []string{"stage"}),
 		age:         f.NewGaugeVec(prometheus.GaugeOpts{Name: "stage_oldest_age_seconds", Help: "Age of oldest waiting unit per stage."}, []string{"stage"}),
@@ -88,7 +95,7 @@ func newStageMetrics(f promauto.Factory, seconds []float64) stageMetrics {
 		wait:        hist("stage_wait_seconds", "Wait for a required stage resource.", "stage", seconds),
 	}
 	// Keep a genuine zero distinct from a missing scrape.
-	for _, key := range []string{"decode", "write_queue", "wal_inflight", "wal_groups", "wal_buffer", "wal_encoder", "wal_writer", "wal_sync", "wal_rotate", "publication", "active", "frozen", "memory_parts", "background", "global"} {
+	for _, key := range []string{"decode", "write_queue", "wal_inflight", "wal_groups", "wal_buffer", "wal_encoder", "wal_writer", "wal_sync", "wal_rotate", "publication", "active", "frozen", "memory_parts", "part_slots", "background", "global"} {
 		m.wait.WithLabelValues(key)
 	}
 	for _, limit := range []string{"input", "target", "part_size", "workspace"} {
@@ -136,6 +143,9 @@ func (m *storeMetrics) observeLedger(b *ledger) {
 	m.registry.MustRegister(newColumnCacheCollector(b))
 	m.registry.MustRegister(&ledgerCollector{
 		ledger:       b,
+		pointPages:   prometheus.NewDesc("prometheus_geo_dense_point_pages_total", "Dense numeric Point pages obtained by the receiver.", []string{"source"}, nil),
+		indexes:      prometheus.NewDesc("prometheus_geo_l0_index_blocks_total", "Exact-length row and reverse-index blocks acquired by L0 builders.", []string{"source"}, nil),
+		scans:        prometheus.NewDesc("prometheus_geo_scan_blocks_total", "Dense numeric member blocks obtained by the receiver.", []string{"source"}, nil),
 		changes:      prometheus.NewDesc("prometheus_geo_quota_changes_bytes_total", "Target bytes granted, returned or rolled back.", []string{"stage", "action"}, nil),
 		attempts:     prometheus.NewDesc("prometheus_geo_quota_checks_total", "Admission decisions and limiting resource.", []string{"stage", "kind"}, nil),
 		wait:         prometheus.NewDesc("prometheus_geo_quota_wait_seconds_total", "Union of intervals waiting for a stage target.", []string{"stage"}, nil),
@@ -151,7 +161,7 @@ func (m *storeMetrics) observeLedger(b *ledger) {
 }
 
 type ledgerCollector struct {
-	blocks                                      *prometheus.Desc
+	blocks, scans, pointPages, indexes          *prometheus.Desc
 	changes, attempts, wait                     *prometheus.Desc
 	ledger                                      *ledger
 	guardEvents, guardSeconds, receipts, stalls *prometheus.Desc
@@ -159,6 +169,9 @@ type ledgerCollector struct {
 }
 
 func (c *ledgerCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.pointPages
+	ch <- c.indexes
+	ch <- c.scans
 	ch <- c.changes
 	ch <- c.attempts
 	ch <- c.wait
@@ -189,7 +202,10 @@ func (c *ledgerCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	overlap, progress, install, build := b.overlap, b.progressUsed, b.installUsed, b.buildLimit
 	now := time.Now()
-	idle, blocks, released := b.wires.bytes, b.blocks.bytes, b.released
+	idle, blocks, released := b.wires.bytes+b.wires.columnBytes, b.blocks.bytes, b.released
+	requested, reused := b.scanRequested, b.scanReused
+	pointRequested, pointReused := b.pointRequested, b.pointReused
+	indexRequested, indexReused, indexIdle := b.indexes.requests, b.indexes.reuse, b.indexes.bytes
 	limit, peak, charged, promised := b.limit, b.peak, b.charge(), b.total-b.overlap
 	elastic, guards := b.free(), b.progress+b.install
 	guardElapsed, guardEvents, guardPeak := b.guardElapsed, b.guardEvents, b.guardPeak
@@ -198,6 +214,12 @@ func (c *ledgerCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	receipts, waiters, retention := b.receipts, b.pressureWaiters, b.retentionRoom()
 	b.mu.Unlock()
+	ch <- prometheus.MustNewConstMetric(c.pointPages, prometheus.CounterValue, float64(pointRequested-pointReused), "new")
+	ch <- prometheus.MustNewConstMetric(c.pointPages, prometheus.CounterValue, float64(pointReused), "reused")
+	ch <- prometheus.MustNewConstMetric(c.indexes, prometheus.CounterValue, float64(indexRequested-indexReused), "new")
+	ch <- prometheus.MustNewConstMetric(c.indexes, prometheus.CounterValue, float64(indexReused), "reused")
+	ch <- prometheus.MustNewConstMetric(c.scans, prometheus.CounterValue, float64(requested-reused), "new")
+	ch <- prometheus.MustNewConstMetric(c.scans, prometheus.CounterValue, float64(reused), "reused")
 	ch <- prometheus.MustNewConstMetric(c.guardEvents, prometheus.CounterValue, float64(guardEvents))
 	ch <- prometheus.MustNewConstMetric(c.guardSeconds, prometheus.CounterValue, guardElapsed.Seconds())
 	ch <- prometheus.MustNewConstMetric(c.receipts, prometheus.GaugeValue, float64(receipts))
@@ -226,8 +248,8 @@ func (c *ledgerCollector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.stage, prometheus.GaugeValue, float64(values[k]), stageNames[s], name)
 		}
 	}
-	values := [...]int{limit, charged, owned, promised - owned, charged - promised, peak, max(0, elastic), guards, max(0, -elastic), b.base, idle, blocks, guardPeak, retention, overlap, progress, install, charged + guards - progress - install, build}
-	for k, name := range [...]string{"limit", "charged", "owned", "reserved", "protected", "peak", "elastic_free", "guard_limit", "guard_used", "system_limit", "decode_idle", "write_queue_idle", "guard_peak", "retention_free", "overlap", "progress_used", "install_used", "inclusive", "build_target"} {
+	values := [...]int{limit, charged, owned, promised - owned, charged - promised, peak, max(0, elastic), guards, max(0, -elastic), b.base, idle, blocks, guardPeak, retention, overlap, progress, install, charged + guards - progress - install, build, indexIdle}
+	for k, name := range [...]string{"limit", "charged", "owned", "reserved", "protected", "peak", "elastic_free", "guard_limit", "guard_used", "system_limit", "decode_idle", "write_queue_idle", "guard_peak", "retention_free", "overlap", "progress_used", "install_used", "inclusive", "build_target", "part_index_idle"} {
 		ch <- prometheus.MustNewConstMetric(c.total, prometheus.GaugeValue, float64(values[k]), name)
 	}
 }
@@ -295,11 +317,31 @@ func (s *Store) observeBacklog() {
 	report("frozen", s.ready.length, s.readyBytes, oldest)
 	oldest = time.Time{}
 	size := 0
+	var levels [2]int
+	var sizes [2]int
+	var ages [2]time.Time
 	for _, p := range s.parts {
 		if oldest.IsZero() || p.part.oldest.Before(oldest) {
 			oldest = p.part.oldest
 		}
 		size += p.part.logicalBytes
+		i := 1
+		if p.l0 {
+			i = 0
+		}
+		levels[i]++
+		sizes[i] += p.part.logicalBytes
+		if ages[i].IsZero() || p.part.oldest.Before(ages[i]) {
+			ages[i] = p.part.oldest
+		}
+	}
+	if s.opts.ParallelParts {
+		report("l0", levels[0], sizes[0], ages[0])
+		report("l1", levels[1], sizes[1], ages[1])
+		// One reserved slot per pending publication, including a merge
+		// output while all of its source parts are still readable.
+		m.queue.WithLabelValues("part_install").Set(float64(s.pendingParts))
+		m.backlog.WithLabelValues("part_install").Set(float64(accounts[partStage].reserved))
 	}
 	report("memory_parts", len(s.parts), size, oldest)
 	var age [2]time.Time

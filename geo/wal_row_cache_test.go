@@ -38,13 +38,59 @@ func TestWALDescriptorCapacity(t *testing.T) {
 			cache.put(rows)
 			cache.put(make([]Record, 1))
 			require.Equal(t, cache.limit, cache.bytes)
-			again := cache.take()
+			again := cache.prepare(nil, cap(rows))
 			require.Same(t, &rows[0], &again[:cap(again)][0])
 			for _, r := range again[:cap(again)] {
 				require.Equal(t, Record{}, r)
 			}
 			require.Zero(t, cache.bytes)
-			require.Nil(t, cache.take())
+			require.Zero(t, cache.count)
 		}
 	}
+}
+
+func TestWALDescriptorClasses(t *testing.T) {
+	c := walRowCache{limit: 2048 * recordBytes}
+	for _, n := range []int{512, 64, 256, 128} {
+		c.put(make([]Record, n))
+	}
+	for _, n := range []int{129, 63, 400, 2, 16, 2000, 2001, 257, 65536, 2, 0} {
+		rows := c.prepare(nil, n)
+		require.Empty(t, rows)
+		require.GreaterOrEqual(t, cap(rows), n)
+		require.LessOrEqual(t, cap(rows), 2*n)
+		if n == 129 {
+			require.Equal(t, 256, cap(rows))
+		}
+		for _, r := range rows[:cap(rows)] {
+			if r != (Record{}) {
+				t.Fatal("stale WAL value")
+			}
+		}
+		for i := range n {
+			rows = append(rows, Record{Series: "input", Time: int64(i)})
+		}
+		c.put(rows)
+		require.LessOrEqual(t, c.bytes, c.limit)
+		var total int
+		for _, v := range c.free {
+			total += cap(v) * recordBytes
+		}
+		require.Equal(t, total, c.bytes)
+	}
+}
+
+func TestWALDescriptorReservation(t *testing.T) {
+	o := StoreOptions{MemoryBytes: 1 << 30, MetadataBytes: 256 << 20, Durability: "wal"}
+	base := o.controlBytes()
+	o.ParallelParts = true
+	require.Equal(t, 4<<20, o.walRowExtra())
+	require.Equal(t, base+o.walRowExtra(), o.controlBytes())
+	o.MetadataBytes = 127 << 20
+	require.Equal(t, 1<<20, o.walRowExtra())
+	o.Durability = "memory"
+	require.Zero(t, o.walRowExtra())
+	o.Durability = "wal"
+	o.MemoryBytes--
+	require.Zero(t, o.walRowExtra())
 }

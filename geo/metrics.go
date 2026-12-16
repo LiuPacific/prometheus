@@ -22,7 +22,7 @@ type storeMetrics struct {
 	compactPublishing atomic.Bool
 	flushMetrics
 	pageSeals                                                                   *prometheus.CounterVec
-	pageFrames, pageFill, pageWait, syncPages                                   prometheus.Histogram
+	pageFrames, pageFill, pageWait, syncPages, syncL0                           prometheus.Histogram
 	slotFill, freeWait, writerWait, dispatchDuration                            prometheus.Histogram
 	syncBuffers, syncEncoded, syncObservations                                  prometheus.Histogram
 	writerFrames, writerBytes, writerRows, writerSeconds                        *prometheus.CounterVec
@@ -43,8 +43,13 @@ type storeMetrics struct {
 	historySpill, historyScratch, oldestUnflushed, unflushedBytes               prometheus.Gauge
 	walSync, groupBytes, groupObservations, checkpoint                          prometheus.Histogram
 	rejected                                                                    *prometheus.CounterVec
-	queries                                                                     *prometheus.HistogramVec
-	queryObservations, queryMembers                                             *prometheus.CounterVec
+	querySuccess, queryError                                                    prometheus.Observer
+	queryObservations, queryMembers                                             prometheus.Counter
+	queryL0, queryL1, queryDisk                                                 prometheus.Observer
+	querySkipped                                                                prometheus.Counter
+	seriesPageBytes, seriesPageRows, seriesBuilding                             prometheus.Gauge
+	seriesHits, seriesLocators                                                  prometheus.Counter
+	seriesBuilds                                                                *prometheus.CounterVec
 	storageStage                                                                *prometheus.HistogramVec
 	memoryParts, memoryPartBytes, workers                                       prometheus.Gauge
 	memoryMerges                                                                prometheus.Counter
@@ -81,11 +86,25 @@ func newStoreMetrics() *storeMetrics {
 		outputs.WithLabelValues(operation)
 	}
 	slotLabels := []string{"writer", "slot"}
+	// Resolve the fixed labels once. A query can then update the counters
+	// without repeatedly looking up or locking their metric vectors.
+	duration := f.NewHistogramVec(prometheus.HistogramOpts{Name: "query_duration_seconds", Help: "Time spent reading geometry from a request snapshot.", Buckets: seconds}, []string{"kind", "result"})
+	queryObservations := f.NewCounterVec(prometheus.CounterOpts{Name: "query_observations_total", Help: "Observation candidates charged to Geo query budgets."}, []string{"kind"})
+	queryMembers := f.NewCounterVec(prometheus.CounterOpts{Name: "query_members_total", Help: "Member visits charged to Geo query budgets."}, []string{"kind"})
+	parts := f.NewHistogramVec(prometheus.HistogramOpts{Name: "query_part_probes", Help: "Index or payload part probes per Geo selection, including repeated visits. An exact disk read under the same index lease counts once.", Buckets: append([]float64{0}, prometheus.ExponentialBuckets(1, 2, 15)...)}, []string{"level"})
 	return &storeMetrics{
+		querySuccess:        duration.WithLabelValues("latest", "success"),
+		queryError:          duration.WithLabelValues("latest", "error"),
+		queryObservations:   queryObservations.WithLabelValues("latest"),
+		queryMembers:        queryMembers.WithLabelValues("latest"),
+		queryL0:             parts.WithLabelValues("l0"),
+		queryL1:             parts.WithLabelValues("l1"),
+		queryDisk:           parts.WithLabelValues("disk"),
 		stageMetrics:        newStageMetrics(f, seconds),
 		flushMetrics:        newFlushMetrics(f, seconds),
 		pageWait:            f.NewHistogram(prometheus.HistogramOpts{Name: "wal_page_wait_seconds", Help: "Active waits for additional WAL frames on an open page.", Buckets: seconds}),
 		syncPages:           f.NewHistogram(prometheus.HistogramOpts{Name: "wal_sync_pages", Help: "Sealed pages per successful sync in WAL page mode, counting reuse of a physical block separately.", Buckets: []float64{1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128}}),
+		syncL0:              f.NewHistogram(prometheus.HistogramOpts{Name: "wal_sync_l0_groups", Help: "Groups with a reserved L0 per successful WAL sync, before ordered publication. Excludes direct and legacy groups.", Buckets: []float64{0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128}}),
 		pageFrames:          f.NewHistogram(prometheus.HistogramOpts{Name: "wal_page_frames", Help: "Encoded frames per sealed WAL page, including streamed observations.", Buckets: []float64{1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 128, 256, 512, 1024}}),
 		pageFill:            f.NewHistogram(prometheus.HistogramOpts{Name: "wal_page_fill_ratio", Help: "Fraction of a sealed non-streaming WAL page occupied by encoded frames.", Buckets: []float64{.1, .25, .5, .75, .9, 1}}),
 		pageSeals:           f.NewCounterVec(prometheus.CounterOpts{Name: "wal_page_seals_total", Help: "Geo WAL pages sealed by trigger before writing."}, []string{"reason"}),
@@ -149,13 +168,17 @@ func newStoreMetrics() *storeMetrics {
 		groupObservations:   f.NewHistogram(prometheus.HistogramOpts{Name: "wal_group_observations", Help: "New observations per successfully synced WAL group.", Buckets: prometheus.ExponentialBuckets(1, 2, 15)}),
 		checkpoint:          f.NewHistogram(prometheus.HistogramOpts{Name: "checkpoint_duration_seconds", Help: "Time spent building, validating and publishing a checkpoint and reclaiming its WAL.", Buckets: seconds}),
 		rejected:            rejected,
-		queries:             f.NewHistogramVec(prometheus.HistogramOpts{Name: "query_duration_seconds", Help: "Time spent reading geometry from a request snapshot.", Buckets: seconds}, []string{"kind", "result"}),
 		decodedColumns:      f.NewCounter(prometheus.CounterOpts{Name: "query_decoded_columns_total", Help: "Disk column payloads decoded by Geo observations."}),
 		decodedColumnBytes:  f.NewCounter(prometheus.CounterOpts{Name: "query_decoded_column_bytes_total", Help: "Uncompressed bytes of selected Geo disk column payloads, including neighboring values."}),
 		decodedColumnValues: f.NewCounter(prometheus.CounterOpts{Name: "query_decoded_column_values_total", Help: "Stored scalar and text values visited by Geo column reads."}),
 		skippedColumns:      f.NewCounter(prometheus.CounterOpts{Name: "query_skipped_columns_total", Help: "Geo disk column payloads skipped by projection."}),
-		queryObservations:   f.NewCounterVec(prometheus.CounterOpts{Name: "query_observations_total", Help: "Observation candidates charged to Geo query budgets."}, []string{"kind"}),
-		queryMembers:        f.NewCounterVec(prometheus.CounterOpts{Name: "query_members_total", Help: "Member visits charged to Geo query budgets."}, []string{"kind"}),
+		seriesPageBytes:     f.NewGauge(prometheus.GaugeOpts{Name: "query_series_page_bytes", Help: "Bytes owned by published time-ordered query pages, including the index."}),
+		seriesPageRows:      f.NewGauge(prometheus.GaugeOpts{Name: "query_series_page_rows", Help: "Archived observations indexed by time-ordered query pages."}),
+		seriesBuilding:      f.NewGauge(prometheus.GaugeOpts{Name: "query_series_page_building", Help: "Whether an on-demand query page build is in progress."}),
+		seriesHits:          f.NewCounter(prometheus.CounterOpts{Name: "query_series_page_hits_total", Help: "Observations served from numeric series pages."}),
+		seriesLocators:      f.NewCounter(prometheus.CounterOpts{Name: "query_series_locator_hits_total", Help: "Timestamp lookups served from series pages, including locators requiring a separate body read."}),
+		seriesBuilds:        f.NewCounterVec(prometheus.CounterOpts{Name: "query_series_page_builds_total", Help: "Completed on-demand query page builds by outcome."}, []string{"result"}),
+		querySkipped:        f.NewCounter(prometheus.CounterOpts{Name: "query_part_skips_total", Help: "Memory indexes skipped by time or LSN bounds during Geo selections."}),
 	}
 }
 
@@ -179,12 +202,31 @@ func (m *storeMetrics) observePartPublication(operation string, outputs int) {
 	}
 }
 
-func (m *storeMetrics) observeQuery(kind string, start time.Time, before, after QueryLimits, err error) {
-	result := "success"
+func (m *storeMetrics) observeQuery(start time.Time, before, after QueryLimits, err error) {
+	result := m.querySuccess
 	if err != nil {
-		result = "error"
+		result = m.queryError
 	}
-	m.queries.WithLabelValues(kind, result).Observe(time.Since(start).Seconds())
-	m.queryObservations.WithLabelValues(kind).Add(float64(before.MaxObservations - after.MaxObservations))
-	m.queryMembers.WithLabelValues(kind).Add(float64(before.MaxMembers - after.MaxMembers))
+	result.Observe(time.Since(start).Seconds())
+	m.queryObservations.Add(float64(before.MaxObservations - after.MaxObservations))
+	m.queryMembers.Add(float64(before.MaxMembers - after.MaxMembers))
+}
+
+type partProbes struct{ l0, l1, disk, skipped int }
+
+func (p *partProbes) visit(part *memoryPartState) {
+	if part.l0 {
+		p.l0++
+	} else {
+		p.l1++
+	}
+}
+
+func (m *storeMetrics) observeParts(before, after partProbes) {
+	m.queryL0.Observe(float64(after.l0 - before.l0))
+	m.queryL1.Observe(float64(after.l1 - before.l1))
+	m.queryDisk.Observe(float64(after.disk - before.disk))
+	if after.skipped > before.skipped {
+		m.querySkipped.Add(float64(after.skipped - before.skipped))
+	}
 }

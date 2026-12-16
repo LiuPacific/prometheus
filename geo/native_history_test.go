@@ -218,7 +218,7 @@ func TestConcurrentScanBackfillAcrossGroups(t *testing.T) {
 			require.Eventually(t, func() bool {
 				s.mu.Lock()
 				defer s.mu.Unlock()
-				return s.budget.snapshot()[queueStage].held == len(waiters)*charge && len(s.queues[1]) == 0
+				return s.budget.snapshot()[queueStage].held == len(waiters)*charge && s.input.count == 0
 			}, 5*time.Second, time.Millisecond)
 			before := s.Snapshot()
 			gate.release()

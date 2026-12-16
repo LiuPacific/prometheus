@@ -27,6 +27,7 @@ const memoryPointPageRows = 256
 // shared pages. sourceBytes describes scan columns borrowed from the input
 // rows, which remain immutable for as long as a part or reader references them.
 type memoryPart struct {
+	bounds          partBounds
 	rows            []memoryPartRow
 	byLSN           []int
 	windows         []memoryPartWindow
@@ -38,6 +39,14 @@ type memoryPart struct {
 	sourceBytes     int
 	firstReadable   int
 	logicalBytes    int // Logical row bytes, independent of shared page ownership.
+}
+
+// Bounds describe the complete immutable part and remain conservative
+// after a partial flush. A zero first LSN means the builder did not supply
+// bounds. In that case the ordinary row index is authoritative.
+type partBounds struct {
+	first, last uint64
+	mint, maxt  int64
 }
 
 type memoryPartRow struct {
@@ -61,7 +70,9 @@ type memoryPartWindow struct {
 // page retains the complete original observation, including an empty scan.
 type memoryPage struct {
 	// Detached at enqueue, before any row can become visible.
-	inputs *decodeArray[nativeObservation]
+	inputs        *decodeArray[nativeObservation]
+	idleNext      *memoryPage
+	reusablePoint bool
 	// Only the coordinator marks input pages during publication and part
 	// selection. The ledger lock protects share. Payloads are immutable.
 	selected    uint64
@@ -377,11 +388,20 @@ func (p *memoryPart) recordInto(i int, scratch *memoryRecordScratch) Record {
 func (p *memoryPart) lsn(i int) uint64 { return p.rows[i].sequence }
 
 func (p *memoryPart) findLSN(sequence uint64) (int, bool) {
-	if p == nil {
+	if p == nil || len(p.byLSN) == 0 {
 		return 0, false
 	}
-	i := sort.Search(len(p.byLSN), func(i int) bool { return p.lsn(p.byLSN[i]) >= sequence })
-	if i == len(p.byLSN) || p.byLSN[i] < p.firstReadable || p.lsn(p.byLSN[i]) != sequence {
+	first, last := p.lsn(p.byLSN[0]), p.lsn(p.byLSN[len(p.byLSN)-1])
+	if sequence < first || sequence > last {
+		return 0, false
+	}
+	// A fresh L0 always covers a dense interval. Merged or replayed
+	// inputs may omit LSNs already persisted by another batch.
+	i := int(sequence - first)
+	if last-first != uint64(len(p.byLSN)-1) {
+		i = sort.Search(len(p.byLSN), func(i int) bool { return p.lsn(p.byLSN[i]) >= sequence })
+	}
+	if i >= len(p.byLSN) || p.byLSN[i] < p.firstReadable || p.lsn(p.byLSN[i]) != sequence {
 		return 0, false
 	}
 	return p.byLSN[i], true
@@ -474,7 +494,8 @@ func mergeMemoryPartsMeasured(parts []*memoryPart, observe func(stage string, st
 	started := time.Now()
 	p := &memoryPart{}
 	total := 0
-	positions := make([][]int, len(parts))
+	var first, last uint64
+	bounded := true
 	var heap []memoryMergeCursor
 	maxPages := 0
 	for _, source := range parts {
@@ -491,10 +512,21 @@ func mergeMemoryPartsMeasured(parts []*memoryPart, observe func(stage string, st
 		if total == 0 || part.oldest.Before(p.oldest) {
 			p.oldest = part.oldest
 		}
+		bounded = bounded && part.bounds.first != 0
+		if total == 0 {
+			p.bounds.mint, p.bounds.maxt = part.bounds.mint, part.bounds.maxt
+		} else {
+			p.bounds.mint = min(p.bounds.mint, part.bounds.mint)
+			p.bounds.maxt = max(p.bounds.maxt, part.bounds.maxt)
+		}
+		low := part.lsn(part.byLSN[0])
+		if total == 0 || low < first {
+			first = low
+		}
+		last = max(last, part.lsn(part.byLSN[part.count()-1]))
 		total += part.count()
 		p.logicalBytes += part.logicalBytes
 		p.localIndexBytes += part.localIndexBytes
-		positions[i] = make([]int, part.count())
 		heap = append(heap, memoryMergeCursor{part: i})
 		for _, page := range part.pages {
 			if _, ok := seen[page]; !ok {
@@ -505,6 +537,17 @@ func mergeMemoryPartsMeasured(parts []*memoryPart, observe func(stage string, st
 	}
 	p.rows = make([]memoryPartRow, total)
 	p.byLSN = make([]int, total)
+	// Distinct inputs contain distinct committed LSNs. In the common
+	// case they form one dense interval and the first merge pass can
+	// scatter the reverse index directly, without per-row scratch.
+	dense := total > 0 && last-first == uint64(total-1)
+	var positions [][]int
+	if !dense {
+		positions = make([][]int, len(parts))
+		for _, cursor := range heap {
+			positions[cursor.part] = make([]int, parts[cursor.part].count())
+		}
+	}
 	initial := slices.Clone(heap)
 	for _, lsnOrder := range []bool{false, true} {
 		heap = append(heap[:0], initial...)
@@ -519,8 +562,10 @@ func mergeMemoryPartsMeasured(parts []*memoryPart, observe func(stage string, st
 			if lsnOrder {
 				return x.sequence < y.sequence
 			}
-			return compareMemoryKeys(geoWindow(x.time), x.index.name, x.time, x.sequence,
-				geoWindow(y.time), y.index.name, y.time, y.sequence) < 0
+			if a, b := geoWindow(x.time), geoWindow(y.time); a != b {
+				return a < b
+			}
+			return compareSingleWindow(x, y) < 0
 		}
 		for i := len(heap)/2 - 1; i >= 0; i-- {
 			memoryHeapDown(heap, i, less)
@@ -532,7 +577,11 @@ func mergeMemoryPartsMeasured(parts []*memoryPart, observe func(stage string, st
 				p.byLSN[out] = positions[cursor.part][oldIndex]
 			} else {
 				p.rows[out] = parts[cursor.part].rows[oldIndex]
-				positions[cursor.part][oldIndex] = out
+				if dense {
+					p.byLSN[p.rows[out].sequence-first] = out
+				} else {
+					positions[cursor.part][oldIndex] = out
+				}
 			}
 			heap[0].at++
 			if heap[0].at == parts[cursor.part].count() {
@@ -543,12 +592,24 @@ func mergeMemoryPartsMeasured(parts []*memoryPart, observe func(stage string, st
 				memoryHeapDown(heap, 0, less)
 			}
 		}
+		if dense {
+			break
+		}
 	}
 	if observe != nil {
 		observe("merge", started)
 	}
 	started = time.Now()
-	p.finishIndex()
+	if bounded && total > 0 {
+		p.bounds.first, p.bounds.last = first, last
+	}
+	if p.bounds.first != 0 && geoWindow(p.bounds.mint) == geoWindow(p.bounds.maxt) {
+		// Reuse the input bounds instead of reading every merged row again.
+		p.windows = []memoryPartWindow{{window: geoWindow(p.bounds.mint), end: total}}
+		p.measureIndex()
+	} else {
+		p.finishIndex()
+	}
 	if observe != nil {
 		observe("index", started)
 	}
@@ -596,7 +657,14 @@ func seriesOrder(pivot, name string) uint64 {
 }
 
 func compareSingleWindow(x, y *memoryPartRow) int {
-	if c := cmp.Compare(x.index.order, y.index.order); c != 0 {
+	if x.index == y.index {
+		if x.time != y.time {
+			return cmp.Compare(x.time, y.time)
+		}
+		return cmp.Compare(x.sequence, y.sequence)
+	}
+	// Standalone recovery rows have no Store pivot or abbreviation.
+	if c := cmp.Compare(x.index.order, y.index.order); c != 0 && x.index.order != 0 && y.index.order != 0 {
 		return c
 	}
 	return compareMemoryKeys(0, x.index.name, x.time, x.sequence, 0, y.index.name, y.time, y.sequence)

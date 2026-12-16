@@ -190,8 +190,8 @@ func TestReadableHandoffAcrossPublicationAndCompaction(t *testing.T) {
 					require.False(t, i.compared, "the worker cannot publish decisions directly")
 				}
 				s.receiveHistory(res)
-				require.Len(t, s.history.ready, 2)
-				for j, i := range s.history.ready {
+				require.Equal(t, 2, s.history.ready.count)
+				for j, i := range takeInputRows(&s.history.ready, 2) {
 					require.Same(t, res.items[j], i)
 					require.True(t, i.compared)
 					require.Equal(t, j == 0, i.equal)
