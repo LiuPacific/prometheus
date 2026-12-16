@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"math"
 	"math/bits"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -64,7 +65,14 @@ func decodeColumnRow(raw []byte, index int, q *Query) (Record, error) {
 	return rows[0], nil
 }
 
+type shapeReadPage struct {
+	row     [1]Record
+	body    nativeObservation
+	columns memberColumns
+}
+
 type columnReader struct {
+	shape       *shapeReadPage
 	cache       *columnCacheRead
 	page        *columnReadPage
 	match       *historyComparison
@@ -103,7 +111,7 @@ func readColumnRange(raw []byte, start, through int, q *Query, borrow bool) ([]R
 
 func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, error) {
 	q, borrow, match := d.q, d.borrow, d.match
-	if len(raw) < 24 || string(raw[:4]) != columnMagic || raw[12]&^(columnDelta|columnPacked) != 0 || raw[13] != 0 || raw[14] != 0 || raw[15] != 0 {
+	if len(raw) < 24 || string(raw[:4]) != columnMagic || raw[12]&^(columnDelta|columnPacked) != 0 || raw[13] > 1 || raw[14] != 0 || raw[15] != 0 {
 		return nil, errColumnPage
 	}
 	n, num := int(little.Uint32(raw[4:])), int(little.Uint32(raw[8:]))
@@ -124,6 +132,13 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 		return nil, errColumnPage
 	}
 	if crc32.Checksum(raw[:end], checksums) != little.Uint32(raw[end:]) {
+		return nil, errColumnPage
+	}
+	topo, rest, err := readTopologyBlock(raw[end+4:], n, raw[13])
+	if err != nil {
+		return nil, err
+	}
+	if topo.offsets != nil && (d.page != nil || d.validation != nil || d.cache != nil || match != nil) {
 		return nil, errColumnPage
 	}
 	count := min(through, n) - start
@@ -184,6 +199,14 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 		if err := d.validation.init(n, d.m); err != nil {
 			return nil, err
 		}
+	case d.shape != nil:
+		if n != 1 || count != 1 || d.m != d.shape.columns.len() {
+			return nil, errColumnPage
+		}
+		d.rows = d.shape.row[:]
+		d.rows[0].native = &d.shape.body
+		d.shape.body.scan = true
+		d.shape.body.columns = &d.shape.columns
 	case d.cache != nil && count == 1:
 		// The query returns one owned row. Keep its observation in the
 		// same allocation and leave multi-row replay storage unchanged.
@@ -211,7 +234,7 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 		size := int(little.Uint32(meta[16*n+4*i:]))
 		shape := meta[20*n+i]
 		total := offsets.at(i+1) - offsets.at(i)
-		if total < 0 || shape == 0 || shape > 2 || shape < 2 && total != int(shape) {
+		if total < 0 || shape == 0 || shape > multiLineBody || shape == pointBody && total != 1 || (shape > scanBody) != (len(topo.row(i)) > 0) {
 			return nil, errColumnPage
 		}
 		ts := int64(little.Uint64(meta[8*n+8*i:]))
@@ -246,21 +269,37 @@ func readColumnSlice(raw []byte, start, through int, d columnReader) ([]Record, 
 			d.page.initRow(r, i-d.first, shape == 2, total)
 			continue
 		}
+		if d.shape != nil {
+			if shape != scanBody {
+				return nil, errColumnPage
+			}
+			continue
+		}
 		if r.native == nil {
 			r.native = &nativeObservation{}
 		}
 		r.native.scan = shape == 2
 		if match != nil {
-			match.same = match.same && match.want.scan == r.native.scan && match.first+total <= match.want.memberCount()
+			match.same = match.same && (match.want.columns != nil) == r.native.scan && match.first+total <= match.want.memberCount()
 		}
-		if shape == 2 {
-			r.native.columns = &memberColumns{count: total}
+		if shape != pointBody {
+			r.native.columns = &memberColumns{count: uint32(total)}
+			if shape > scanBody {
+				t := &topology{kind: shape, data: topo.row(i)}
+				if !t.valid(total) {
+					return nil, errColumnPage
+				}
+				if err := d.reserve(t.residentSize()); err != nil {
+					return nil, err
+				}
+				t.data = slices.Clone(t.data)
+				r.native.columns.shape = t
+			}
 		}
 	}
 	if header.fill != nil {
 		d.cache.copy(header.fill, meta)
 	}
-	rest := raw[end+4:]
 	var prevKind byte
 	var prevName string
 	haveXY := 0
@@ -647,6 +686,19 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 			d.q.columnStats.bytes += len(data)
 		}
 	}
+	if d.shape != nil && isMember {
+		if c.scope == columnMember || c.count != d.m {
+			return errColumnPage
+		}
+		if d.q != nil {
+			d.q.columnStats.values += d.m
+		}
+		dst := d.shape.columns.x
+		if c.scope == columnY {
+			dst = d.shape.columns.y
+		}
+		return c.denseCoordinates(dst, data)
+	}
 	name := c.name
 	if !d.borrow && name != "" {
 		if err := d.reserve(len(c.name)); err != nil {
@@ -721,7 +773,7 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				return errColumnPage
 			}
-			if !o.scan {
+			if o.columns == nil {
 				if c.scope == columnX {
 					o.point.x = f
 				} else {
@@ -753,7 +805,10 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 			(*vec)[pos-offsets.at(row)] = f
 			return nil
 		}
-		if c.scope == columnObservation || !o.scan {
+		if c.scope == columnMember && o.topology() != nil {
+			return errColumnPage
+		}
+		if c.scope == columnObservation || o.columns == nil {
 			attrs := &o.attrs
 			if c.scope == columnMember {
 				attrs = &o.point.attrs
@@ -814,4 +869,33 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 		}
 		return nil
 	})
+}
+
+// A shape child page has exactly one dense row. The descriptor has
+// already checked its width, length and checksum. Preserve the finite
+// coordinate check without dispatching a sparse attribute per position.
+func (c *columnDescriptor) denseCoordinates(dst []float64, data []byte) error {
+	switch {
+	case c.width < 0:
+		var cursor stepCursor
+		for i := range dst {
+			dst[i] = math.Float64frombits(cursor.valueAt(c, i))
+		}
+	case c.width > 0:
+		for i := range dst {
+			dst[i] = math.Float64frombits(c.fixedValue(i))
+		}
+	default:
+		if len(data) != 8*len(dst) {
+			return errColumnPage
+		}
+		for i := range dst {
+			b := little.Uint64(data[i*8:])
+			if b&0x7ff0000000000000 == 0x7ff0000000000000 {
+				return errColumnPage
+			}
+			dst[i] = math.Float64frombits(b)
+		}
+	}
+	return nil
 }

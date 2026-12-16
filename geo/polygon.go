@@ -23,12 +23,7 @@ func inBounds(a, b, c xy) bool {
 }
 
 func intersects(a, b, c, d xy) bool {
-	if max(a.x, b.x) < min(c.x, d.x) || max(c.x, d.x) < min(a.x, b.x) || max(a.y, b.y) < min(c.y, d.y) || max(c.y, d.y) < min(a.y, b.y) {
-		return false
-	}
-	o1, o2 := orientation(a, b, c), orientation(a, b, d)
-	o3, o4 := orientation(c, d, a), orientation(c, d, b)
-	return (o1*o2 < 0 && o3*o4 < 0) || (o1 == 0 && inBounds(a, b, c)) || (o2 == 0 && inBounds(a, b, d)) || (o3 == 0 && inBounds(c, d, a)) || (o4 == 0 && inBounds(c, d, b))
+	return planar.Intersects([2]float64{a.x, a.y}, [2]float64{b.x, b.y}, [2]float64{c.x, c.y}, [2]float64{d.x, d.y})
 }
 
 func (q *Query) polygonStep(ctx context.Context) error {

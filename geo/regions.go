@@ -142,6 +142,9 @@ func (p *PreparedSelection) CountBy(c *RegionCounts) (retErr error) {
 		return fmt.Errorf("%w: selection already closed", ErrQuery)
 	}
 	defer func() { p.finish(retErr) }()
+	if err := requirePoints(p.schemas); err != nil {
+		return err
+	}
 	if err := checkAreaCRS(c.areas, p.schemas); err != nil {
 		return err
 	}
@@ -181,6 +184,9 @@ func (p *PreparedSelection) CountBy(c *RegionCounts) (retErr error) {
 
 // Geometry consumes a materialized operand, for example a shared selection.
 func (c *RegionCounts) Geometry(g *GeometryResult) error {
+	if err := requirePoints(g.schemas); err != nil {
+		return err
+	}
 	if err := checkAreaCRS(c.areas, g.schemas); err != nil {
 		return err
 	}

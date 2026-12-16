@@ -781,6 +781,12 @@ func (s *Store) observeConfirmed(group []*item) {
 		}
 		i.geometry.visibility.Observe(now.Sub(i.batch.queued).Seconds())
 		switch {
+		case i.record.native.topology() != nil:
+			if i.fresh {
+				i.geometry.newObservations.Inc()
+			} else {
+				i.geometry.duplicates.Inc()
+			}
 		case i.record.native.scan:
 			n := i.record.native.memberCount()
 			if i.fresh {

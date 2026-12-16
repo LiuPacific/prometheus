@@ -36,6 +36,9 @@ type ObservationView struct {
 
 // Points iterates the original members in their stored order.
 func (v ObservationView) Points() PointCursor {
+	if _, ok := v.Coordinates(); ok {
+		return PointCursor{}
+	}
 	return PointCursor{points: v.points, columns: v.columns, page: v.page, slot: v.slot}
 }
 
@@ -419,13 +422,11 @@ func (it *ObservationIterator) readCandidate(c observationCandidate) error {
 	if err := it.current.validate(schema.ObservationAttributes, true); err != nil {
 		return fmt.Errorf("%w: %s at %d: %w", ErrQuery, c.labels, record.Time, err)
 	}
-	if o.scan != (schema.Geometry == "multipoint") {
+	kind := o.bodyKind()
+	if geometryConfigs[kind] != schema.Geometry {
 		return fmt.Errorf("%w: %s at %d: observation shape conflicts with declared %s", ErrQuery, c.labels, record.Time, schema.Geometry)
 	}
-	it.current.Type = "Point"
-	if o.scan {
-		it.current.Type = "MultiPoint"
-	}
+	it.current.Type = geometryNames[kind]
 	it.current.CRS = record.CRS
 	if o.columns != nil {
 		it.current.columns = o.columns

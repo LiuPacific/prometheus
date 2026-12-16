@@ -78,11 +78,29 @@ func TestDiskCatalogRejectsUnknownRoot(t *testing.T) {
 	d, err := openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
 	require.NoError(t, err)
 	require.NoError(t, d.close())
-	root := []byte(`GM28{"width":7200000,"parts":[{}]}`)
+	root := []byte(catalogMagic + `{"width":7200000,"parts":[{}]}`)
 	root = little.AppendUint32(root, crc32.Checksum(root, checksums))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest"), root, 0o600))
 	_, err = openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
 	require.ErrorContains(t, err, "unknown field")
+}
+
+func TestDiskCatalogRejectsGM28WithoutMutation(t *testing.T) {
+	dir := t.TempDir()
+	d, err := openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
+	require.NoError(t, err)
+	require.NoError(t, d.close())
+	path := filepath.Join(dir, "manifest")
+	root, err := os.ReadFile(path)
+	require.NoError(t, err)
+	copy(root, "GM28")
+	little.PutUint32(root[len(root)-4:], crc32.Checksum(root[:len(root)-4], checksums))
+	require.NoError(t, os.WriteFile(path, root, 0o600))
+	_, err = openTestDisk(dir, "memory", func(uint64, Record) error { return nil })
+	require.ErrorContains(t, err, "GM28")
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, root, got)
 }
 
 func TestReadableSeekAcrossInterleavedLSNs(t *testing.T) {

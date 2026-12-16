@@ -133,6 +133,12 @@ func (p *PreparedSelection) Geometry() (_ *GeometryResult, retErr error) {
 			row.CRS = strings.Clone(v.CRS)
 		}
 		row.Attrs = rowAttrs
+		if c, ok := v.Coordinates(); ok {
+			if err := g.ownCoordinates(&row, c, borrowed); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		err = p.visitMatches(v, &row, func(point PointView) error {
 			attrs, err := g.materializeAttrs(point.attributeView, 64, borrowed)
 			if err != nil {
@@ -164,6 +170,9 @@ func (p *PreparedSelection) Projected(field *string, maxSamples int) (_ []Sample
 		return nil, fmt.Errorf("%w: selection already closed", ErrQuery)
 	}
 	defer func() { p.finish(retErr) }()
+	if err := requirePoints(p.schemas); err != nil {
+		return nil, err
+	}
 	if field != nil {
 		if err := checkField(p.schemas, *field, "float64", true); err != nil {
 			return nil, err

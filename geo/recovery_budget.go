@@ -48,7 +48,7 @@ func replayBound(rows []Record) int {
 		} else {
 			size += replayScalarBytes * (len(o.attrs) + len(o.point.attrs))
 			if m := o.columns; m != nil {
-				size += 16 * m.len()
+				size += 16*m.len() + m.shape.resident()
 				for i := range m.attrs {
 					col := &m.attrs[i]
 					size += replayColumnBytes + replaySparseBytes*(len(col.numbers)+len(col.texts))
@@ -150,14 +150,26 @@ func replayRowBound(raw []byte, index int) (int, error) {
 	offsets := memberOffsets(meta[21*n:])
 	lo, hi, m := offsets.at(index), offsets.at(index+1), offsets.at(n)
 	shape := meta[20*n+index]
-	if lo > hi || hi > m || m > len(raw)*64 || shape != 2 && (shape != 1 || hi-lo != 1) {
+	if lo > hi || hi > m || m > len(raw)*64 || shape < pointBody || shape > multiLineBody || shape == pointBody && hi-lo != 1 {
 		return 0, errColumnPage
 	}
 	need := replayRowBytes
-	if shape == 2 {
+	if shape != pointBody {
 		need += 16 * (hi - lo)
 	}
-	rest := raw[end+4:]
+	topo, rest, err := readTopologyBlock(raw[end+4:], n, raw[13])
+	if err != nil {
+		return 0, err
+	}
+	if shape > scanBody {
+		t := topology{kind: shape, data: topo.row(index)}
+		if !t.valid(hi - lo) {
+			return 0, errColumnPage
+		}
+		need += t.residentSize()
+	} else if len(topo.row(index)) != 0 {
+		return 0, errColumnPage
+	}
 	for range little.Uint32(raw[8:]) {
 		c, tail, err := readColumnDescriptor(rest, n, m)
 		if err != nil || c.packed {

@@ -43,6 +43,11 @@ type filterPlan struct {
 }
 
 func (q *Query) prepareFilters(ctx context.Context, schemas map[string]MetricSchema, predicates []Predicate, storage []compiledPredicate) (_ filterPlan, retErr error) {
+	if len(predicates) != 0 {
+		if err := requirePoints(schemas); err != nil {
+			return filterPlan{}, err
+		}
+	}
 	// Supplied storage belongs to an already charged lookup workspace.
 	// Other selectors still pay for their entire compiled plan here.
 	var bytes int

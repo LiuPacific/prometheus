@@ -32,6 +32,9 @@ func checkField(schemas map[string]MetricSchema, field, kind string, pointOnly b
 
 // CountValues projects the matched member count of every known observation.
 func (q *Query) CountValues(ctx context.Context, g *GeometryResult, maxSamples int) ([]Sample, error) {
+	if err := requirePoints(g.schemas); err != nil {
+		return nil, err
+	}
 	return q.project(ctx, g, "", maxSamples)
 }
 

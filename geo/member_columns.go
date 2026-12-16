@@ -20,19 +20,22 @@ type memberColumns struct {
 	// Only receiver-owned, fixed-shape numeric blocks are reusable. A
 	// block joins the free list after its last part and reader let go.
 	sizeClass uint8
-	x, y      []float64
-	attrs     []memoryAttributeColumn
-	// A projected read may omit both coordinate columns.
-	count int
+	// A projected read may omit both axes. The count fits in the same
+	// fixed32 offsets as the column page. Pack it next to sizeClass to
+	// keep the scan block in its original allocation class.
+	count uint32
+	shape *topology // Nil for a MultiPoint scan.
+	x, y  []float64
+	attrs []memoryAttributeColumn
 	// Estimate only the packed member payload for WAL admission. The planner
 	// measures the actual frame after deduplication and column sharing.
 	walBytes int
 }
 
-func (m *memberColumns) len() int { return max(m.count, len(m.x)) }
+func (m *memberColumns) len() int { return max(int(m.count), len(m.x)) }
 
 func (o *nativeObservation) memberCount() int {
-	if !o.scan {
+	if o.columns == nil {
 		return 1
 	}
 	return o.columns.len()
@@ -42,7 +45,7 @@ func (o *nativeObservation) memberAt(i int, scratch []nativeAttr) nativePoint {
 	if p := o.pointPage; p != nil {
 		return nativePoint{x: p.x[o.pointSlot], y: p.y[o.pointSlot], attrs: appendMemoryAttributes(scratch[:0], p.point, o.pointSlot)}
 	}
-	if !o.scan {
+	if o.columns == nil {
 		return o.point
 	}
 	m := o.columns
@@ -58,6 +61,9 @@ func (o *nativeObservation) memberAt(i int, scratch []nativeAttr) nativePoint {
 func (m *memberColumns) finish() {
 	slices.SortFunc(m.attrs, func(a, b memoryAttributeColumn) int { return strings.Compare(a.name, b.name) })
 	m.walBytes = 16 * m.len()
+	if m.shape != nil {
+		m.walBytes += len(m.shape.data) + 4
+	}
 	for i := range m.attrs {
 		c := &m.attrs[i]
 		c.compact(m.len())
@@ -205,7 +211,7 @@ func (m *memberColumns) add(p nativePoint, reserve nativeReservation) error {
 }
 
 func (m *memberColumns) resident() int {
-	return int(unsafe.Sizeof(*m)) + 8*(cap(m.x)+cap(m.y)) + memoryAttributeBytes(m.attrs)
+	return int(unsafe.Sizeof(*m)) + m.shape.resident() + 8*(cap(m.x)+cap(m.y)) + memoryAttributeBytes(m.attrs)
 }
 
 // visitRange iterates stored values without expanding an L-element column.
@@ -256,6 +262,9 @@ func (c *memoryAttributeColumn) visitRange(lo, hi int, visit func(pos, k int) bo
 // columns contribute a constant per member. Variable widths need only a
 // bounded page of counters, independent of the number of optional fields.
 func (m *memberColumns) wireGeometrySize() int {
+	if m.shape != nil {
+		return 1 + len(m.shape.data) + 16*m.len()
+	}
 	base := 18
 	variable := false
 	for i := range m.attrs {

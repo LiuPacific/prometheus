@@ -24,7 +24,7 @@ func observationRecord(series string, schema MetricSchema, obs *geotest.Observat
 		return Record{}, err
 	}
 	rows := make([]Record, 1)
-	if err := decodeV2Batch(b, rows, r.opts, nil, nil, packedScan{}); err != nil {
+	if err := decodeV2Batch(b, rows, r.opts, nil, nil, packedScan{}, nil); err != nil {
 		return Record{}, err
 	}
 	rows[0].Series = series

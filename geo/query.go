@@ -46,6 +46,7 @@ type Query struct {
 	columnStats            columnReadStats
 	view                   View
 	schemas                map[string]MetricSchema
+	singletons             map[string]map[string]MetricSchema
 	left                   QueryLimits
 	memoryMu               sync.Mutex
 	memoryLeft             int
@@ -193,12 +194,13 @@ type QueryPoint struct {
 
 // Observation retains the original timestamp and ordered selection of members.
 type Observation struct {
-	Labels labels.Labels `json:"labels"`
-	Time   int64         `json:"observation_ms"`
-	Type   string        `json:"geometry"`
-	CRS    string        `json:"crs"`
-	Attrs  Attributes    `json:"attrs,omitempty"`
-	Points []QueryPoint  `json:"points"`
+	Labels      labels.Labels `json:"labels"`
+	Time        int64         `json:"observation_ms"`
+	Type        string        `json:"geometry"`
+	CRS         string        `json:"crs"`
+	Attrs       Attributes    `json:"attrs,omitempty"`
+	Points      []QueryPoint  `json:"points,omitzero"`
+	Coordinates *Coordinates  `json:"coordinates,omitempty"`
 }
 
 // Diagnostic describes a matching sequence lacking a recent observation.
@@ -297,6 +299,9 @@ func (q *Query) bind(matchers []*labels.Matcher, maxAgeMS *int64, borrow bool) (
 		}
 		if borrow && len(q.schemas) == 1 {
 			return q.schemas, nil
+		}
+		if borrow && q.singletons != nil {
+			return q.singletons[single.Value], nil
 		}
 		return map[string]MetricSchema{single.Value: s}, nil
 	}
@@ -402,9 +407,16 @@ func expectedKey(chosen map[string]MetricSchema, matchers []*labels.Matcher) (la
 	return labels.FromMap(equal), true
 }
 
+// Keep the rejection path independent of the formatter pool. This also
+// avoids formatting an error until the caller needs its message.
+type queryLimitError string
+
+func (e queryLimitError) Error() string { return ErrQueryLimit.Error() + ": " + string(e) }
+func (queryLimitError) Unwrap() error   { return ErrQueryLimit }
+
 func spend(left *int, n uint64, what string) error {
 	if *left < 0 || n > uint64(*left) {
-		return fmt.Errorf("%w: %s", ErrQueryLimit, what)
+		return queryLimitError(what)
 	}
 	*left -= int(n)
 	return nil

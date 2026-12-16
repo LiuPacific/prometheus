@@ -29,7 +29,11 @@ func lookupFixture(t *testing.T) (*geo.Store, http.Handler) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	s := queryservice.NewService(nil, nil, nil, func() *geo.Query {
-		return geo.NewQuery(store.Snapshot(), carSchemas(), geo.DefaultQueryLimits())
+		schemas := carSchemas()
+		for _, kind := range []string{"linestring", "multilinestring", "polygon", "multipolygon"} {
+			schemas[kind] = geo.MetricSchema{Geometry: kind, DefaultCRS: "EPSG:5070"}
+		}
+		return geo.NewQuery(store.Snapshot(), schemas, geo.DefaultQueryLimits())
 	}, (&nativeEngineProbe{timeout: 10 * time.Second}).limits)
 	return store, NewQueryHandler(s, 1)
 }
@@ -112,6 +116,24 @@ func TestLookupStreamRefreshesSnapshotAndReleasesSlot(t *testing.T) {
 	rejected := call([]byte{255})
 	require.Equal(t, uint32(400), rejected.StatusCode)
 	require.Empty(t, rejected.Rows)
+	// Lookup v1 cannot represent part boundaries. Reject the schema
+	// before reading, including empty selections and numeric requests.
+	for _, kind := range []string{"linestring", "multilinestring", "polygon", "multipolygon"} {
+		for _, count := range []*readv1.Count{nil, {Field: "speed", Ge: 1}} {
+			bad, err := proto.Marshal(&readv1.LookupRequest{Metric: kind, Label: "fire_id", Values: []string{"F1"}, StartMs: 2, Count: count})
+			require.NoError(t, err)
+			v := call(bad)
+			require.Equal(t, uint32(400), v.StatusCode)
+			require.Empty(t, v.Rows)
+			require.Contains(t, v.Error, "use JSON")
+			r := httptest.NewRequest(http.MethodPost, "/api/geo/v1/query", bytes.NewReader(bad))
+			r.Header.Set("Content-Type", lookupType)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Contains(t, w.Body.String(), "use JSON")
+		}
+	}
 	// The session is idle. Another HTTP request can still use the only slot.
 	other, err := client.Post(server.URL, lookupType, bytes.NewReader(raw))
 	require.NoError(t, err)

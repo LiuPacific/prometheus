@@ -4,6 +4,7 @@
 package geo
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -36,6 +37,8 @@ func preflightV2(data []byte, opts *ReceiverOptions, reserve nativeReservation) 
 			return 0, errors.New("expected only v2 Geo batches")
 		}
 		var n, refs uint64
+		var geometry uint64
+		var present uint32
 		// Include the protobuf message, decoded repeated slices and transient
 		// growth of split packed fields. A column also owns a message header.
 		scratch := 512 + 3*uint64(len(batch.data))
@@ -43,6 +46,9 @@ func preflightV2(data []byte, opts *ReceiverOptions, reserve nativeReservation) 
 			f, err := nextField(&raw)
 			if err != nil {
 				return 0, err
+			}
+			if f.num <= 17 {
+				present |= 1 << f.num
 			}
 			switch f.num {
 			case 1:
@@ -52,6 +58,9 @@ func preflightV2(data []byte, opts *ReceiverOptions, reserve nativeReservation) 
 			case 2, 3, 4:
 				if f.typ != protowire.VarintType || f.value > math.MaxUint32 {
 					return 0, errors.New("invalid Geo batch dimension or geometry")
+				}
+				if f.num == 2 {
+					geometry = f.value
 				}
 				if f.num == 3 {
 					n = f.value
@@ -109,22 +118,51 @@ func preflightV2(data []byte, opts *ReceiverOptions, reserve nativeReservation) 
 				}
 				// One-byte timestamp varints can expand to int64.
 				scratch += 16 * (uint64(len(f.data)) + 1)
-			case 9:
-				if f.typ != protowire.Fixed32Type && f.typ != protowire.BytesType {
+			case 9, 14, 15, 16, 17:
+				if f.typ != protowire.Fixed32Type && (f.typ != protowire.BytesType || len(f.data)%4 != 0) {
 					return 0, errors.New("invalid Geo member offsets")
 				}
 			case 10, 11:
-				if f.typ != protowire.Fixed64Type && f.typ != protowire.BytesType {
+				if f.typ != protowire.Fixed64Type && (f.typ != protowire.BytesType || len(f.data)%8 != 0) {
 					return 0, errors.New("invalid Geo coordinate values")
 				}
 			}
+		}
+		// Empty packed fields still count as present. Validate after the
+		// last geometry field to respect protobuf's singular field semantics.
+		var prohibited uint32
+		switch v2.Geometry(geometry) {
+		case v2.Geometry_POINT, v2.Geometry_MULTIPOINT:
+			prohibited = 1<<14 | 1<<15 | 1<<16 | 1<<17
+		case v2.Geometry_POLYGON, v2.Geometry_MULTIPOLYGON:
+			prohibited = 1<<9 | 1<<13 | 1<<17
+		case v2.Geometry_LINESTRING, v2.Geometry_MULTILINESTRING:
+			prohibited = 1<<9 | 1<<13 | 1<<14 | 1<<15
+			if geometry == uint64(lineBody) {
+				prohibited |= 1 << 17
+			}
+		default:
+			return 0, fmt.Errorf("unknown Geo geometry %d", geometry)
+		}
+		if present&prohibited != 0 {
+			return 0, fmt.Errorf("geometry field %d is invalid for %s", bits.TrailingZeros32(present&prohibited), geometryNames[geometry])
 		}
 		if n != refs || n == 0 {
 			return 0, errors.New("expected one Geo series reference per observation")
 		}
 		total += n
 		if total > uint64(opts.MaxObservations) {
-			return 0, ErrTooLarge
+			return 0, fmt.Errorf("max_observations %d: %w", opts.MaxObservations, ErrTooLarge)
+		}
+		// Large packed shape axes are borrowed directly from the charged
+		// Snappy block. Use the decoder's exact predicate so split fields
+		// still pay for protobuf allocation and slice growth.
+		if geometry > uint64(scanBody) && len(batch.data) >= 1024 {
+			xy, _, _, err := splitPackedAxes(batch.data, v2.Geometry(geometry))
+			if err != nil {
+				return 0, err
+			}
+			scratch -= 3 * uint64(len(xy.x)+len(xy.y))
 		}
 		peak = max(peak, scratch)
 	}
@@ -204,35 +242,46 @@ func unmarshalV2Batch(raw []byte, b *v2.Batch) (packedScan, error) {
 	return unmarshalColumns(raw, b, v2.Geometry_GEOMETRY_UNSPECIFIED)
 }
 
-func unmarshalColumns(raw []byte, b *v2.Batch, geometry v2.Geometry) (packedScan, error) {
-	options := proto.UnmarshalOptions{DiscardUnknown: true}
+func splitPackedAxes(raw []byte, geometry v2.Geometry) (packedScan, []byte, []byte, error) {
 	var xy packedScan
 	var prefix, suffix []byte
 	for rest := raw; len(rest) > 0; {
 		before := rest
 		f, err := nextField(&rest)
 		if err != nil {
-			return packedScan{}, err
+			return packedScan{}, nil, nil, err
 		}
 		switch f.num {
 		case 2:
 			geometry = v2.Geometry(f.value)
 		case 10:
 			if xy.x != nil || f.typ != protowire.BytesType || len(f.data) == 0 || len(f.data)%8 != 0 {
-				return packedScan{}, options.Unmarshal(raw, b)
+				return packedScan{}, nil, nil, nil
 			}
 			xy.x = f.data
 			prefix = raw[:len(raw)-len(before)]
 			suffix = rest
 		case 11:
 			if xy.x == nil || xy.y != nil || len(before) != len(suffix) || f.typ != protowire.BytesType || len(f.data) != len(xy.x) {
-				return packedScan{}, options.Unmarshal(raw, b)
+				return packedScan{}, nil, nil, nil
 			}
 			xy.y = f.data
 			suffix = rest
 		}
 	}
-	if xy.y == nil || geometry != v2.Geometry_MULTIPOINT && (geometry != v2.Geometry_POINT || len(xy.x) == 8) {
+	if xy.y == nil || geometry == v2.Geometry_GEOMETRY_UNSPECIFIED || geometry == v2.Geometry_POINT && len(xy.x) == 8 {
+		return packedScan{}, nil, nil, nil
+	}
+	return xy, prefix, suffix, nil
+}
+
+func unmarshalColumns(raw []byte, b *v2.Batch, geometry v2.Geometry) (packedScan, error) {
+	options := proto.UnmarshalOptions{DiscardUnknown: true}
+	xy, prefix, suffix, err := splitPackedAxes(raw, geometry)
+	if err != nil {
+		return packedScan{}, err
+	}
+	if xy.x == nil {
 		return packedScan{}, options.Unmarshal(raw, b)
 	}
 	if err := options.Unmarshal(prefix, b); err != nil {
@@ -418,7 +467,7 @@ func (p packedScan) fillDense(b *v2.Batch, layout *nativeLayout, m *memberColumn
 	return nil
 }
 
-func decodeV2Records(data []byte, opts *ReceiverOptions, lease *decodeLease, reserve nativeReservation) ([]Record, error) {
+func decodeV2Records(ctx context.Context, data []byte, opts *ReceiverOptions, lease *decodeLease, reserve nativeReservation) ([]Record, error) {
 	count, err := preflightV2(data, opts, reserve)
 	if err != nil {
 		return nil, err
@@ -436,8 +485,9 @@ func decodeV2Records(data []byte, opts *ReceiverOptions, lease *decodeLease, res
 	if count > len(small)/2 {
 		seen = make(map[key]int, count)
 	}
+	work := shapeWork{ctx: ctx, left: opts.MaxAreaChecks}
 	start := 0
-	for len(data) > 0 {
+	for batch := 0; len(data) > 0; batch++ {
 		f, _ := nextField(&data) // Preflight checked this exact buffer.
 		var b v2.Batch
 		xy, err := decodeBatchHeader(f.data, &b, opts.labelCache)
@@ -445,8 +495,8 @@ func decodeV2Records(data []byte, opts *ReceiverOptions, lease *decodeLease, res
 			return nil, err
 		}
 		n := int(b.Count)
-		if err := decodeV2Batch(&b, out[start:start+n], opts, lease, reserve, xy); err != nil {
-			return nil, err
+		if err := decodeV2Batch(&b, out[start:start+n], opts, lease, reserve, xy, &work); err != nil {
+			return nil, fmt.Errorf("batch %d (%s): %w", batch, b.Metric, err)
 		}
 		for i := start; i < start+n; i++ {
 			r := out[i]
@@ -497,7 +547,7 @@ func (p packedScan) seriesKeys(b *v2.Batch, opts *ReceiverOptions, reserve nativ
 
 // Validate all three domains separately. An explicitly present column with no
 // values must still have a declared name and the correct type for its scope.
-func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *decodeLease, reserve nativeReservation, xy packedScan) error {
+func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *decodeLease, reserve nativeReservation, xy packedScan, work *shapeWork) error {
 	schema, ok := opts.Metrics[b.Metric]
 	if !ok {
 		return fmt.Errorf("undeclared Geo metric %q", b.Metric)
@@ -515,8 +565,20 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 	if xy.x == nil && len(b.Y) != m || uint64(m) > math.MaxUint32 {
 		return errors.New("invalid Geo coordinate lengths")
 	}
-	scan := schema.Geometry == "multipoint"
-	if scan {
+	kind := schemaKind(schema.Geometry)
+	if kind == 0 || v2.Geometry(kind) != b.Geometry {
+		return fmt.Errorf("expected Geo %s for metric %q", schema.Geometry, b.Metric)
+	}
+	scan, shape := kind == scanBody, kind > scanBody
+	if !shape && len(b.PolygonOffsets)+len(b.RingOffsets)+len(b.VertexOffsets)+len(b.LineOffsets) != 0 {
+		return errors.New("unexpected line or area offsets")
+	}
+	switch {
+	case shape:
+		if err := validateShapeOffsets(b, n, m); err != nil {
+			return err
+		}
+	case scan:
 		if b.Geometry != v2.Geometry_MULTIPOINT || len(b.Offsets) != n+1 || b.Offsets[0] != 0 || b.Offsets[n] != uint32(m) {
 			return errors.New("invalid Geo MultiPoint boundaries")
 		}
@@ -525,15 +587,20 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 				return errors.New("invalid Geo member offset")
 			}
 			if uint64(end-b.Offsets[i]) > uint64(opts.MaxMembers) {
-				return ErrTooLarge
+				return fmt.Errorf("observation %d exceeds max_members %d: %w", i, opts.MaxMembers, ErrTooLarge)
 			}
 		}
-	} else if b.Geometry != v2.Geometry_POINT || len(b.Offsets) != 0 || m != n {
+	case b.Geometry != v2.Geometry_POINT || len(b.Offsets) != 0 || m != n:
 		return errors.New("expected one Geo Point per observation")
 	}
 	for i := range b.X {
+		if shape && i&255 == 0 {
+			if err := work.ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if !validXY(b.X[i], b.Y[i]) {
-			return errors.New("point requires finite x and y")
+			return fmt.Errorf("position %d requires finite x and y", i)
 		}
 		if b.X[i] == 0 {
 			b.X[i] = 0
@@ -592,7 +659,7 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 			ts = b.TimestampsMs[i]
 		}
 		rows[i] = Record{Series: keys[ref].name, Time: ts, CRS: schema.DefaultCRS}
-		if !scan && n > 1 {
+		if kind == pointBody && n > 1 {
 			continue
 		}
 		var o *nativeObservation
@@ -605,7 +672,13 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 			o = &nativeObservation{scan: scan, known: keys[ref].known}
 		}
 		rows[i].native = o
-		if scan {
+		switch {
+		case shape:
+			o.columns, err = xy.decodeShape(b, i, opts, reserve, work)
+			if err != nil {
+				return fmt.Errorf("observation %d: %w", i, err)
+			}
+		case scan:
 			start, end := b.Offsets[i], b.Offsets[i+1]
 			if class != 0 {
 				if o.columns == nil {
@@ -620,11 +693,11 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 			if err != nil {
 				return err
 			}
-		} else {
+		default:
 			o.point.x, o.point.y = b.X[i], b.Y[i]
 		}
 	}
-	if !scan && n > 1 {
+	if kind == pointBody && n > 1 {
 		return decodePointPages(b, rows, keys, layout, opts.MaxObservationBytes, lease, reserve, xy)
 	}
 	for _, c := range b.ObsAttrs {
@@ -647,12 +720,16 @@ func decodeV2Batch(b *v2.Batch, rows []Record, opts *ReceiverOptions, lease *dec
 	}
 	for i := range rows {
 		o := rows[i].native
-		if scan {
+		if o.columns != nil {
 			o.columns.finish()
 		}
 		o.finishSizes()
-		if rows[i].wireBodySize() > opts.MaxObservationBytes {
-			return ErrTooLarge
+		size := rows[i].wireBodySize()
+		if shape {
+			size += len(rows[i].CRS)
+		}
+		if size > opts.MaxObservationBytes {
+			return fmt.Errorf("observation %d exceeds max_observation_bytes %d: %w", i, opts.MaxObservationBytes, ErrTooLarge)
 		}
 	}
 	return nil

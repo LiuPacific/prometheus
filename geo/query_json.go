@@ -128,6 +128,30 @@ func (p *PreparedSelection) encodeObservation(w *jsonPages, v ObservationView) e
 	w.raw(`,"crs":`)
 	w.text(v.CRS)
 	w.attrs(v.attributeView)
+	if c, ok := v.Coordinates(); ok {
+		if err := spend(&p.query.left.MaxResults, uint64(c.columns.len()+1), "geometry vertices and row"); err != nil {
+			return err
+		}
+		if buf := p.iterator.lookup; buf != nil && c.columns.len() >= 1024 && w.tail == &w.first && cap(w.tail.data) == len(buf.first) {
+			// Coalesce a large row into one write. Retain at most one
+			// block per bounded lookup workspace, and fall back to the
+			// regular pages when the request cannot fund it.
+			const size = 64 << 10
+			if w.q.ReserveBytes(size) == nil {
+				if buf.jsonBlock == nil {
+					buf.jsonBlock = make([]byte, 0, size)
+				}
+				w.tail.data = append(buf.jsonBlock[:0], w.tail.data...)
+				w.held += size
+			}
+		}
+		w.raw(`,"coordinates":`)
+		if _, err := c.encode(p.ctx, w); err != nil {
+			return err
+		}
+		w.raw("}")
+		return w.err
+	}
 	w.raw(`,"points":[`)
 	if v.columns != nil {
 		if err := v.columns.validate(p.schemas[v.Labels.Get(labels.MetricName)].PointAttributes); err != nil {

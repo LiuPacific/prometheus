@@ -263,7 +263,7 @@ func (m chunkCatalog) named(name string) (chunkPart, bool, error) {
 	return chunkPart{}, false, nil
 }
 
-const catalogMagic = "GM28"
+const catalogMagic = "GM32"
 
 func (c *chunkDisk) loadCatalog(root string) error {
 	m := chunkCatalog{dir: c.dir, page: 4096}
@@ -282,6 +282,9 @@ func (c *chunkDisk) loadCatalog(root string) error {
 	data, err := io.ReadAll(io.LimitReader(f, 1025))
 	if err != nil {
 		return err
+	}
+	if len(data) >= 4 && string(data[:4]) == "GM28" {
+		return errors.New("unsupported Geo catalog GM28: use a new GM32 directory")
 	}
 	if len(data) < 8 || len(data) > 1024 || string(data[:4]) != catalogMagic || little.Uint32(data[len(data)-4:]) != crc32.Checksum(data[:len(data)-4], checksums) {
 		return errors.New("missing or corrupt Geo catalog header")

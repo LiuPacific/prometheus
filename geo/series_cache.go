@@ -21,7 +21,8 @@ import (
 // An optional, read-triggered covering index. Keys are real observation
 // times and LSNs, never evaluation instants or answers to a predicate.
 // The index holds Point coordinates, dense numeric attributes and, when
-// their exact deltas fit, MultiPoint coordinates. Projections read the
+// their exact deltas fit, MultiPoint coordinates. Line and area rows
+// store topology plus both axes or a locator only. Projections read the
 // numeric values directly without expanding coordinates or attribute maps.
 const (
 	minSeriesCache   = 16 << 20
@@ -60,6 +61,7 @@ type numericSeries struct {
 	name, crs      string
 	fields         []string
 	scan           bool
+	shape          byte
 	members, pages int
 	unordered      bool
 }
@@ -75,6 +77,8 @@ type seriesPointBuffer struct {
 // may be overwritten after appendLookup has copied the complete row. It
 // is private to a single reader and is never published in the archive.
 type seriesScanBuffer struct {
+	shape   topology
+	offsets [128]byte
 	row     nativeObservation
 	columns memberColumns
 	attrs   [4]memoryAttributeColumn
@@ -86,6 +90,7 @@ func (b *seriesScanBuffer) release() {
 	// Clear names and slice headers. All scalar words in a new view are
 	// overwritten by the checked column decoder before becoming visible.
 	b.row = nativeObservation{}
+	b.shape = topology{}
 	b.columns = memberColumns{}
 	clear(b.attrs[:])
 }
@@ -216,6 +221,7 @@ type seriesBuilder struct {
 	page                *columnReadPage
 	xy                  [2][8*seriesCoordinateLimit + 1]byte
 	packed              *[seriesValueWords*8 + 1]byte
+	paths               *[2][seriesValueWords*8 + 1]byte
 	leftRows, leftBytes uint64
 }
 
@@ -387,7 +393,7 @@ func (s *Store) buildSeriesPages(cache *columnCache) string {
 
 // Validate each borrowed extent and all selected row metadata. Decode at
 // most one ordinary physical page within the separately prepaid workspace.
-// Very large segmented scans and nonnumeric shapes use the normal reader.
+// Very large segmented scans and shapes use the normal reader.
 func (b *seriesBuilder) addPart(v *mappedChunk) (bool, error) {
 	a := b.archive
 	var prev diskPageRef
@@ -422,7 +428,23 @@ func (b *seriesBuilder) addPart(v *mappedChunk) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			if !pagedColumnScan(raw) && len(raw) <= seriesWorkBytes/2 {
+			if r.kind > scanBody && pagedColumnScan(raw) && len(raw) <= seriesWorkBytes/2 {
+				if len(raw) < shapeHeaderSize || little.Uint32(raw[4:]) > seriesValueWords {
+					a.complete = false
+					continue
+				}
+				l := DefaultQueryLimits()
+				l.MaxBytes = seriesWorkBytes / 2
+				rec, err := readColumnScan(raw, r, NewQuery(View{}, nil, l))
+				if errors.Is(err, ErrQueryLimit) {
+					a.complete = false
+					continue
+				}
+				if err != nil {
+					return false, err
+				}
+				records = []Record{rec}
+			} else if !pagedColumnScan(raw) && len(raw) <= seriesWorkBytes/2 {
 				l := DefaultQueryLimits()
 				l.MaxBytes = seriesWorkBytes / 2
 				records, err = b.page.decode(raw, l)
@@ -457,19 +479,26 @@ func (b *seriesBuilder) addPart(v *mappedChunk) (bool, error) {
 func (b *seriesBuilder) add(n uint64, r Record) bool {
 	a := b.archive
 	o := r.native
+	form := o.topology()
+	var shape byte
 	members := o.memberCount()
+	if form != nil {
+		shape = form.kind
+		// The number of vertices and the offsets vary at every step.
+		members = 0
+	}
 	fields := len(o.point.attrs)
 	width := 2 + fields
 	if o.scan {
 		fields = len(o.columns.attrs)
 		width = fields * members
 	}
-	if len(o.attrs) > 0 || fields > 32 || width > seriesValueWords || members > seriesValueWords || len(r.CRS) > 256 || len(r.Series) > 4096 {
+	if form == nil && len(o.attrs) > 0 || fields > 32 || width > seriesValueWords || members > seriesValueWords || len(r.CRS) > 256 || len(r.Series) > 4096 {
 		a.complete = false
 		return true
 	}
 	t := a.find(r.SeriesID, r.Series)
-	if t != nil && (t.members != members || t.scan != o.scan || t.crs != r.CRS || len(t.fields) != fields || t.id != r.SeriesID || t.pages == seriesKeyPages && t.last.count == seriesKeyCount) {
+	if t != nil && (t.shape != shape || t.members != members || t.scan != o.scan || t.crs != r.CRS || len(t.fields) != fields || t.id != r.SeriesID || t.pages == seriesKeyPages && t.last.count == seriesKeyCount) {
 		a.complete = false
 		return true
 	}
@@ -500,7 +529,15 @@ func (b *seriesBuilder) add(n uint64, r Record) bool {
 	}
 	var x, y, encoded []byte
 	attributeWords := width
-	if o.scan {
+	if form != nil {
+		if len(o.attrs) == 0 {
+			x, y = b.shapeColumns(o.columns)
+			width = 2 + (len(form.data)+len(x)+len(y)+7)/8
+		}
+		if len(o.attrs) > 0 || width > seriesValueWords {
+			width = 0
+		}
+	} else if o.scan {
 		encoded = b.packAttributes(o.columns, width)
 		if encoded != nil {
 			attributeWords = 1 + (len(encoded)+7)/8
@@ -542,7 +579,7 @@ func (b *seriesBuilder) add(n uint64, r Record) bool {
 			} else {
 				name = strings.Clone(name)
 			}
-			t = &numericSeries{next: *link, first: p, id: r.SeriesID, name: name, crs: strings.Clone(r.CRS), scan: o.scan, members: members, fields: make([]string, fields)}
+			t = &numericSeries{next: *link, first: p, id: r.SeriesID, name: name, crs: strings.Clone(r.CRS), scan: o.scan, shape: shape, members: members, fields: make([]string, fields)}
 			for i := range t.fields {
 				t.fields[i] = strings.Clone(names[i])
 			}
@@ -562,7 +599,11 @@ func (b *seriesBuilder) add(n uint64, r Record) bool {
 		pos := len(a.blocks) - 1
 		p.offsets[k] = uint32(pos*seriesValueWords + a.used)
 		dst := a.blocks[pos][a.used : a.used+width]
-		if o.scan {
+		switch {
+		case form != nil:
+			p.offsets[k] |= seriesHasXY
+			packSeriesShape(dst, form, o.memberCount(), x, y)
+		case o.scan:
 			if encoded != nil {
 				p.offsets[k] |= seriesPacked
 				dst[0] = uint64(len(encoded))
@@ -579,7 +620,7 @@ func (b *seriesBuilder) add(n uint64, r Record) bool {
 				copy(coords, x)
 				copy(coords[len(x):], y)
 			}
-		} else {
+		default:
 			dst[0], dst[1] = math.Float64bits(o.point.x), math.Float64bits(o.point.y)
 			for i := range fields {
 				dst[2+i] = o.point.attrs[i].bits
@@ -685,11 +726,24 @@ func (it *ObservationIterator) cachedSeries(candidate observationCandidate, age 
 		c.metrics.seriesLocators.Inc()
 	}
 	wantXY := t.scan && (it.projection == nil || it.projection.xy)
-	if it.atMS >= math.MinInt64+age && k.time < it.atMS-age || wantXY && p.offsets[i]&seriesHasXY == 0 {
+	if it.atMS >= math.MinInt64+age && k.time < it.atMS-age || (wantXY || t.shape != 0) && p.offsets[i]&seriesHasXY == 0 {
 		return k, true, nil
 	}
 	if err := spend(&q.left.MaxBytes, uint64(len(name))+uint64(p.wire[i]), "observation bytes"); err != nil {
 		return latestMatch{}, false, err
+	}
+	if t.shape != 0 {
+		offset := int(p.offsets[i] &^ seriesHasXY)
+		data := a.blocks[offset/seriesValueWords][offset%seriesValueWords:]
+		o, err := it.readSeriesShape(t, data)
+		if err != nil {
+			return latestMatch{}, false, err
+		}
+		k.exact = Record{Series: name, SeriesID: t.id, Time: k.time, CRS: t.crs, native: o}
+		if c.metrics != nil {
+			c.metrics.seriesHits.Inc()
+		}
+		return k, true, nil
 	}
 	if err := spend(&q.left.MaxMembers, uint64(t.members), "members"); err != nil {
 		return latestMatch{}, false, err
@@ -765,9 +819,9 @@ func (t *numericSeries) readScan(data []uint64, packed, xy bool, buf *seriesScan
 	var m *memberColumns
 	if buf != nil {
 		m = &buf.columns
-		*m = memberColumns{count: t.members, attrs: buf.attrs[:len(t.fields)]}
+		*m = memberColumns{count: uint32(t.members), attrs: buf.attrs[:len(t.fields)]}
 	} else {
-		m = &memberColumns{count: t.members, attrs: make([]memoryAttributeColumn, len(t.fields))}
+		m = &memberColumns{count: uint32(t.members), attrs: make([]memoryAttributeColumn, len(t.fields))}
 	}
 	var encoded []byte
 	if packed {

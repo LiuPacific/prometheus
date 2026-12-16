@@ -19,7 +19,7 @@ import (
 	"github.com/prometheus/prometheus/schema"
 )
 
-// ValueTypeGeometry is the static type of Point and MultiPoint collections.
+// ValueTypeGeometry is the static type of observations and static features.
 const ValueTypeGeometry parser.ValueType = "geometry"
 
 // ValueTypeTable represents a static row set, never a PromQL vector.
@@ -177,6 +177,20 @@ func (c *compiler) geo(call *parser.Call) (*Node, error) {
 			}
 			if err := c.keys(n, call.Args[start:]); err != nil {
 				return nil, err
+			}
+		case "geo_length", "geo_area", "geo_intersects":
+			if arg.Op != "geo_tsdb" && arg.Op != "geo_select_by" {
+				return nil, c.invalid(call.Args[0], "%s requires dynamic lines or areas from geo_tsdb or geo_select_by", n.Op)
+			}
+			if n.Op == "geo_intersects" {
+				layer, err := c.build(call.Args[1])
+				if err != nil {
+					return nil, err
+				}
+				if layer.Op != "geo_static" {
+					return nil, c.invalid(call.Args[1], "geo_intersects requires a static area layer")
+				}
+				n.Inputs = append(n.Inputs, layer)
 			}
 		case "geo_locate", "geo_count_by":
 			layer, err := c.build(call.Args[1])

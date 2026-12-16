@@ -107,7 +107,7 @@ func TestReplayTrackerCollisionAndCancellation(t *testing.T) {
 	o.FlushWorkBytes = 256 << 10
 	b := newLedger(o)
 	s := &Store{opts: o, budget: b}
-	claim := func(n int) *writeBatch {
+	claim := func(n uint32) *writeBatch {
 		r := Record{native: &nativeObservation{scan: true, columns: &memberColumns{count: n}}}
 		job := new(writeBatch)
 		require.NoError(t, s.claimReplay([]Record{r}, job))

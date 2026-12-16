@@ -36,7 +36,7 @@ func TestReceiverSlowWALBackpressure(t *testing.T) {
 		require.NoError(t, err)
 		var fixture Receiver
 		require.NoError(t, fixture.ApplyOptions(receiverOpts))
-		batch, err := decodeV2Records(raw, fixture.opts, nil, nil)
+		batch, err := decodeV2Records(t.Context(), raw, fixture.opts, nil, nil)
 		require.NoError(t, err)
 		rows = append(rows, batch...)
 		requests = append(requests, snappy.Encode(nil, raw))

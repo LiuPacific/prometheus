@@ -52,7 +52,7 @@ func newHistoryComparison(want *nativeObservation, scratch *historyScratch) hist
 		attributeView{columns: p.point, slot: want.pointSlot}.visit(count)
 	} else {
 		c.remaining = len(want.attrs) + len(want.point.attrs)
-		if want.scan {
+		if want.columns != nil {
 			for i := range want.columns.attrs {
 				a := &want.columns.attrs[i]
 				c.remaining += len(a.numbers) + len(a.texts)
@@ -100,7 +100,7 @@ func (c *historyComparison) compare(scope byte, pos int, a nativeAttr) error {
 		}
 		x, y := c.want.point.x, c.want.point.y
 		switch {
-		case c.want.scan:
+		case c.want.columns != nil:
 			k := c.first + pos
 			x, y = c.want.columns.x[k], c.want.columns.y[k]
 		case c.want.pointPage != nil:
@@ -120,7 +120,7 @@ func (c *historyComparison) compare(scope byte, pos int, a nativeAttr) error {
 			view.columns = p.point
 		}
 	} else if scope == columnMember {
-		if c.want.scan {
+		if c.want.columns != nil {
 			view = attributeView{columns: c.want.columns.attrs, slot: uint32(c.first + pos)}
 		} else {
 			view.attrs = c.want.point.attrs

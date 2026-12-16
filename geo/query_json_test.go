@@ -27,6 +27,9 @@ func TestJSONNumbersMatchEncodingJSON(t *testing.T) {
 		}
 		want, err := json.Marshal(n)
 		require.NoError(t, err)
+		if got := appendPositionNumber(nil, n); !bytes.Equal(want, got) {
+			t.Fatalf("position %g want %s got %s", n, want, got)
+		}
 		got := appendJSONNumber(nil, n)
 		if !bytes.Equal(want, got) {
 			t.Fatalf("input %g want %s got %s", n, want, got)
@@ -35,12 +38,13 @@ func TestJSONNumbersMatchEncodingJSON(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	for range 10000 {
 		check(math.Float64frombits(r.Uint64()))
+		check(float64(r.Int64N(200000001) - 100000000))
 		v := float64(r.Int64N(1<<45)-(1<<44)) / 1000
 		check(v)
 		check(math.Nextafter(v, math.Inf(1)))
 		check(math.Nextafter(v, math.Inf(-1)))
 	}
-	for _, v := range []float64{0, math.Copysign(0, -1), 1e-6, 1e-7, 1e21, 1e20, 0.01, 0.003, 0.20, -1.01, 123.3, math.MaxFloat64, math.SmallestNonzeroFloat64} {
+	for _, v := range []float64{0, math.Copysign(0, -1), 1e-6, 1e-7, 1e21, 1e20, 0.01, 0.003, 0.20, -1.01, 123.3, 9, 10, 99, -100, 999, 1000, -9999, 10000, 99999999, -100000000, 1 << 53, math.MaxFloat64, math.SmallestNonzeroFloat64} {
 		check(v)
 	}
 }

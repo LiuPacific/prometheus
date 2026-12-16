@@ -113,7 +113,7 @@ func (v *mappedChunk) columnPage(ref diskPageRef, verify bool) ([]byte, error) {
 }
 
 func checkColumnRecord(row nativePartRow, r Record) error {
-	if r.SeriesID != row.id || r.Time != row.time || r.native == nil || r.native.scan != (row.kind == scanBody) {
+	if r.SeriesID != row.id || r.Time != row.time || r.native == nil || r.native.bodyKind() != row.kind {
 		return errNativePart
 	}
 	return nil
@@ -210,7 +210,7 @@ type diskRowLocation struct {
 
 func (w *chunkWriter) addColumnRow(n uint64, r Record, offset uint64) error {
 	c := w.native.columns
-	if r.native.scan && c.members+r.native.memberCount() > scanPageMembers {
+	if r.native.topology() != nil || r.native.scan && c.members+r.native.memberCount() > scanPageMembers {
 		if err := w.flushColumnPage(); err != nil {
 			return err
 		}
@@ -219,7 +219,7 @@ func (w *chunkWriter) addColumnRow(n uint64, r Record, offset uint64) error {
 	c.locations = append(c.locations, diskRowLocation{n, offset})
 	c.bytes += columnWireSize(r) + len(r.CRS)
 	c.members += r.native.memberCount()
-	if len(c.rows) >= cap(c.rows) || c.members >= scanPageMembers || c.bytes >= w.native.bufferLimit {
+	if r.native.topology() != nil || len(c.rows) >= cap(c.rows) || c.members >= scanPageMembers || c.bytes >= w.native.bufferLimit {
 		return w.flushColumnPage()
 	}
 	return nil
@@ -281,7 +281,7 @@ func (w *chunkWriter) flushColumnPage() error {
 	}
 	c := s.columns
 	ref, err := w.writeColumnExtent(c.locations[0].lsn, len(c.rows), c.bytes, func(out *diskPageOutput) error {
-		if c.members > scanPageMembers {
+		if c.members > scanPageMembers || c.rows[0].native.topology() != nil {
 			return writeColumnScan(out, c.rows[0])
 		}
 		return writeDiskColumns(out, c.rows)
@@ -292,10 +292,7 @@ func (w *chunkWriter) flushColumnPage() error {
 	for i, r := range c.rows {
 		ref.index = uint16(i)
 		s.scratch = ref.appendTo(s.scratch[:0])
-		kind := pointBody
-		if r.native.scan {
-			kind = scanBody
-		}
+		kind := r.native.bodyKind()
 		at := c.locations[i]
 		if err := w.writeRowAt(at.lsn, r.SeriesID, r.Time, at.dictionary, kind, s.scratch); err != nil {
 			return err

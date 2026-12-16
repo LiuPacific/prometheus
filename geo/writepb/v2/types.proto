@@ -8,7 +8,7 @@ package geoprometheus.write.v2;
 option go_package = "github.com/prometheus/prometheus/geo/writepb/v2;v2";
 
 // Request is a Snappy block-compressed Geo Remote Write POST. One request
-// may contain several metrics and both geometries. Each batch is self-contained.
+// may contain several metrics and different geometry types. Each batch is self-contained.
 message Request {
   reserved 1 to 6;
   repeated Batch batches = 7;
@@ -19,9 +19,13 @@ enum Geometry {
   GEOMETRY_UNSPECIFIED = 0;
   POINT = 1;
   MULTIPOINT = 2;
+  POLYGON = 3;
+  MULTIPOLYGON = 4;
+  LINESTRING = 5;
+  MULTILINESTRING = 6;
 }
 
-// Batch carries N observations of S series, and M ordered points. A Point
+// Batch carries N observations of S series, and M ordered positions. A Point
 // batch has M=N. MultiPoint offsets may repeat to represent empty scans.
 message Batch {
   string metric = 1;
@@ -37,7 +41,14 @@ message Batch {
   repeated double x = 10;
   repeated double y = 11;
   repeated Column obs_attrs = 12;   // N positions per column.
-  repeated Column point_attrs = 13; // M positions per column.
+  repeated Column point_attrs = 13; // Point and MultiPoint only.
+
+  // Offsets start at zero and end at the size of the next level. Only
+  // MultiPolygon and MultiLineString allow zero parts per observation.
+  repeated fixed32 polygon_offsets = 14; // N+1 offsets into P polygons (P=N for Polygon).
+  repeated fixed32 ring_offsets = 15;    // P+1 offsets into R rings, exterior first.
+  repeated fixed32 vertex_offsets = 16;  // R+1 for areas, L+1 for lines (L=N for LineString).
+  repeated fixed32 line_offsets = 17;    // MultiLineString only: N+1 offsets into L lines.
 }
 
 // Kind identifies the value payload, including when the payload is empty.

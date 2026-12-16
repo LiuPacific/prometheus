@@ -113,7 +113,7 @@ func copySize(r Record, projection *columnProjection) int {
 	}
 	total += attrsBytes(o.attrs) + attrsBytes(o.point.attrs)
 	if m := o.columns; m != nil {
-		total += int(unsafe.Sizeof(*m))
+		total += int(unsafe.Sizeof(*m)) + m.shape.resident()
 		if projection == nil || projection.xy {
 			total += 8 * (len(m.x) + len(m.y))
 		}
@@ -174,7 +174,7 @@ func ownedRecord(r Record, projection *columnProjection) Record {
 		o.point.attrs = cloneAttrs(src.point.attrs)
 	}
 	if m := src.columns; m != nil {
-		columns := &memberColumns{count: m.len()}
+		columns := &memberColumns{count: uint32(m.len()), shape: m.shape.clone()}
 		if projection == nil || projection.xy {
 			columns.x, columns.y = slices.Clone(m.x), slices.Clone(m.y)
 		}

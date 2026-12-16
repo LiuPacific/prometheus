@@ -108,7 +108,7 @@ func TestRegionalGeoAlertAndConfig(t *testing.T) {
 	pointsA := []mapPoint{{X: 120.1, Y: 31.1}, {X: 120.2, Y: 31.2}}
 	pointsB := []mapPoint{{X: 121.1, Y: 32.1}, {X: 121.2, Y: 32.2}}
 	for i, tc := range []struct{ name, schema, rules, wantError string }{
-		{"invalid metric declaration", badSchema, goodRules, "requires geometry point or multipoint"},
+		{"invalid metric declaration", badSchema, goodRules, "unknown geometry"},
 		{"geometry-root rule", string(goodSchema), badRule, "geometry"},
 	} {
 		setInput(tc.schema, tc.rules)

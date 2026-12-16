@@ -358,7 +358,7 @@ func FuzzReceiverV2(f *testing.F) {
 			t.Skip()
 		}
 		remaining := 4 << 20
-		rows, err := decodeV2Records(raw, h.opts, nil, func(n int) error {
+		rows, err := decodeV2Records(t.Context(), raw, h.opts, nil, func(n int) error {
 			if n > remaining {
 				return ErrBusy
 			}
@@ -432,7 +432,7 @@ func TestReceiverV2EquivalentObservationLimit(t *testing.T) {
 	require.NoError(t, fixture.ApplyOptions(opts))
 	raw, err := proto.Marshal(data)
 	require.NoError(t, err)
-	rows, err := decodeV2Records(raw, fixture.opts, nil, nil)
+	rows, err := decodeV2Records(t.Context(), raw, fixture.opts, nil, nil)
 	require.NoError(t, err)
 	opts.MaxObservationBytes = 0
 	for _, r := range rows {
@@ -581,7 +581,7 @@ func TestReceiverV2DensityAccounting(t *testing.T) {
 				raw, err := proto.Marshal(&v2.Request{Batches: []*v2.Batch{b}})
 				require.NoError(t, err)
 				wire := snappy.Encode(nil, raw)
-				rows, err := decodeV2Records(raw, h.opts, nil, nil)
+				rows, err := decodeV2Records(t.Context(), raw, h.opts, nil, nil)
 				require.NoError(t, err)
 				require.NoError(t, packPointRows(rows, store.opts, nil))
 				queue := 0
@@ -677,7 +677,7 @@ func TestScanCoordinatesWireLayouts(t *testing.T) {
 	var msg v2.Batch
 	require.NoError(t, proto.Unmarshal(standard, &msg))
 	want := make([]Record, msg.Count)
-	require.NoError(t, decodeV2Batch(&msg, want, h.opts, nil, nil, packedScan{}))
+	require.NoError(t, decodeV2Batch(&msg, want, h.opts, nil, nil, packedScan{}, nil))
 	b := proto.Clone(wanted).(*v2.Batch)
 	b.X, b.Y = nil, nil
 	base, err := proto.Marshal(b)
@@ -717,7 +717,7 @@ func TestScanCoordinatesWireLayouts(t *testing.T) {
 			require.Equal(t, tc.packed, xy.x != nil)
 			raw := protowire.AppendBytes(protowire.AppendTag(nil, 7, protowire.BytesType), tc.raw)
 			baseline := slices.Clone(raw)
-			got, err := decodeV2Records(raw, h.opts, nil, nil)
+			got, err := decodeV2Records(t.Context(), raw, h.opts, nil, nil)
 			require.NoError(t, err)
 			require.Equal(t, baseline, raw)
 			clear(raw)
@@ -737,7 +737,7 @@ func TestScanCoordinatesWireLayouts(t *testing.T) {
 		bad[2] = v
 		data := slices.Concat(base, pack(10, bad...), y)
 		raw := protowire.AppendBytes(protowire.AppendTag(nil, 7, protowire.BytesType), data)
-		_, err := decodeV2Records(raw, h.opts, nil, nil)
+		_, err := decodeV2Records(t.Context(), raw, h.opts, nil, nil)
 		require.ErrorContains(t, err, "finite")
 	}
 }
@@ -881,9 +881,9 @@ func TestPackedMemberNumbers(t *testing.T) {
 			require.Len(t, packed.numbers, tc.borrowed)
 			require.NoError(t, proto.Unmarshal(raw, &full))
 			expected := make([]Record, 3)
-			require.NoError(t, decodeV2Batch(&full, expected, h.opts, nil, nil, packedScan{}))
+			require.NoError(t, decodeV2Batch(&full, expected, h.opts, nil, nil, packedScan{}, nil))
 			wire := bytesField(7, raw)
-			rows, err := decodeV2Records(wire, h.opts, nil, nil)
+			rows, err := decodeV2Records(t.Context(), wire, h.opts, nil, nil)
 			require.NoError(t, err)
 			clear(wire)
 			require.Len(t, rows, 3)
@@ -902,7 +902,7 @@ func TestPackedMemberNumbers(t *testing.T) {
 		slices.Concat(header, doubles(xs), doubles(xs)),
 		slices.Concat(header, doubles(xs), protowire.AppendVarint(protowire.AppendTag(nil, 2, protowire.VarintType), uint64(v2.Kind_STRING))),
 	} {
-		_, err := decodeV2Records(bytesField(7, slices.Concat(prefix, bytesField(13, bad))), h.opts, nil, nil)
+		_, err := decodeV2Records(t.Context(), bytesField(7, slices.Concat(prefix, bytesField(13, bad))), h.opts, nil, nil)
 		require.Error(t, err)
 	}
 }

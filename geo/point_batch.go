@@ -63,7 +63,7 @@ func packPointRows(rows []Record, o StoreOptions, reserve nativeReservation) err
 				group[j].native = group[j].native.expandedPoint()
 			}
 		}
-		if rows[0].native == nil || rows[0].native.scan {
+		if rows[0].native == nil || rows[0].native.columns != nil {
 			rows = rows[1:]
 			continue
 		}
@@ -71,7 +71,7 @@ func packPointRows(rows []Record, o StoreOptions, reserve nativeReservation) err
 		n, work := 0, 0
 		for _, r := range rows {
 			obs := r.native
-			if obs == nil || obs.scan || obs.pointPage != nil || n == len(points) {
+			if obs == nil || obs.columns != nil || obs.pointPage != nil || n == len(points) {
 				break
 			}
 			extra := 128 + 384*(len(obs.attrs)+len(obs.point.attrs))

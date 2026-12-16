@@ -23,6 +23,10 @@ type LookupBuffer struct {
 	filter    [1]compiledPredicate
 	point     seriesPointBuffer
 	scan      *seriesScanBuffer
+	// Optional per-reader workspace. One shape value block per axis and
+	// one output block at most, independent of the largest input shape.
+	axis      []float64
+	jsonBlock []byte
 	first     [8 << 10]byte
 }
 
@@ -46,6 +50,9 @@ func (q *Query) Lookup(ctx context.Context, req *readv1.LookupRequest, maxSample
 	if req == nil || req.Metric == "" || req.Label == "" || req.Label == labels.MetricName ||
 		len(req.Values) == 0 || len(req.Values) > 4096 || slices.Contains(req.Values, "") {
 		return nil, fmt.Errorf("%w: expected one metric, a label and 1 to 4096 nonempty literal values", ErrInvalidArgument)
+	}
+	if schemaKind(q.schemas[req.Metric].Geometry) > scanBody {
+		return nil, fmt.Errorf("%w: Lookup v1 only supports Point and MultiPoint, use JSON for lines and areas", ErrInvalidArgument)
 	}
 	steps := int(max(req.Steps, 1))
 	if steps > 11001 || steps == 1 && req.StepMs != 0 || steps > 1 &&

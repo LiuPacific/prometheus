@@ -76,7 +76,7 @@ func TestQuerySelectorBindingError(t *testing.T) {
 	for _, text := range []string{"geo_tsdb(unknown_car)", "geo_tsdb(unknown_car,1m)", "geo_count(geo_tsdb(unknown_car))"} {
 		at := time.UnixMilli(123)
 		_, want := s.Evaluate(t.Context(), text, at, at, 0, queryservice.Limits{})
-		_, got := s.EvaluateHTTP(t.Context(), text, at, at, 0, queryservice.Limits{}, nil)
+		_, got := s.EvaluateHTTP(t.Context(), text, at, at, 0, queryservice.Limits{}, queryservice.HTTPOptions{})
 		require.ErrorIs(t, want, queryservice.ErrBadData)
 		require.ErrorContains(t, want, "undeclared Geo metric")
 		require.ErrorIs(t, got, queryservice.ErrBadData)
@@ -166,6 +166,9 @@ func TestEntryDeadlineFollowsReloadAndCaller(t *testing.T) {
 		handler.ServeHTTP(w, r)
 		cancel()
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, map[string]any{"httpRequest": map[string]string{
+			"method": "POST", "path": "", "clientIP": "192.0.2.1",
+		}}, q.ctx.Value(promql.QueryOrigin{}))
 		d, ok := q.ctx.Deadline()
 		require.True(t, ok)
 		expect := min(tc.server, tc.caller)

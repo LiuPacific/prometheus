@@ -31,6 +31,10 @@ const (
 	Geometry_GEOMETRY_UNSPECIFIED Geometry = 0
 	Geometry_POINT                Geometry = 1
 	Geometry_MULTIPOINT           Geometry = 2
+	Geometry_POLYGON              Geometry = 3
+	Geometry_MULTIPOLYGON         Geometry = 4
+	Geometry_LINESTRING           Geometry = 5
+	Geometry_MULTILINESTRING      Geometry = 6
 )
 
 // Enum value maps for Geometry.
@@ -39,11 +43,19 @@ var (
 		0: "GEOMETRY_UNSPECIFIED",
 		1: "POINT",
 		2: "MULTIPOINT",
+		3: "POLYGON",
+		4: "MULTIPOLYGON",
+		5: "LINESTRING",
+		6: "MULTILINESTRING",
 	}
 	Geometry_value = map[string]int32{
 		"GEOMETRY_UNSPECIFIED": 0,
 		"POINT":                1,
 		"MULTIPOINT":           2,
+		"POLYGON":              3,
+		"MULTIPOLYGON":         4,
+		"LINESTRING":           5,
+		"MULTILINESTRING":      6,
 	}
 )
 
@@ -175,7 +187,7 @@ func (Encoding) EnumDescriptor() ([]byte, []int) {
 }
 
 // Request is a Snappy block-compressed Geo Remote Write POST. One request
-// may contain several metrics and both geometries. Each batch is self-contained.
+// may contain several metrics and different geometry types. Each batch is self-contained.
 type Request struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Batches       []*Batch               `protobuf:"bytes,7,rep,name=batches,proto3" json:"batches,omitempty"`
@@ -220,7 +232,7 @@ func (x *Request) GetBatches() []*Batch {
 	return nil
 }
 
-// Batch carries N observations of S series, and M ordered points. A Point
+// Batch carries N observations of S series, and M ordered positions. A Point
 // batch has M=N. MultiPoint offsets may repeat to represent empty scans.
 type Batch struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
@@ -231,15 +243,21 @@ type Batch struct {
 	Labels      []*Column              `protobuf:"bytes,5,rep,name=labels,proto3" json:"labels,omitempty"`                               // S positions per string label, excluding __name__.
 	Series      []uint32               `protobuf:"fixed32,6,rep,packed,name=series,proto3" json:"series,omitempty"`                      // N zero-based indices. Every series is referenced.
 	// Supply either a common Unix millisecond time or N individual times.
-	TimestampMs   *int64    `protobuf:"varint,7,opt,name=timestamp_ms,json=timestampMs,proto3,oneof" json:"timestamp_ms,omitempty"`
-	TimestampsMs  []int64   `protobuf:"varint,8,rep,packed,name=timestamps_ms,json=timestampsMs,proto3" json:"timestamps_ms,omitempty"`
-	Offsets       []uint32  `protobuf:"fixed32,9,rep,packed,name=offsets,proto3" json:"offsets,omitempty"` // MultiPoint only. N+1 offsets from 0 to M.
-	X             []float64 `protobuf:"fixed64,10,rep,packed,name=x,proto3" json:"x,omitempty"`
-	Y             []float64 `protobuf:"fixed64,11,rep,packed,name=y,proto3" json:"y,omitempty"`
-	ObsAttrs      []*Column `protobuf:"bytes,12,rep,name=obs_attrs,json=obsAttrs,proto3" json:"obs_attrs,omitempty"`       // N positions per column.
-	PointAttrs    []*Column `protobuf:"bytes,13,rep,name=point_attrs,json=pointAttrs,proto3" json:"point_attrs,omitempty"` // M positions per column.
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	TimestampMs  *int64    `protobuf:"varint,7,opt,name=timestamp_ms,json=timestampMs,proto3,oneof" json:"timestamp_ms,omitempty"`
+	TimestampsMs []int64   `protobuf:"varint,8,rep,packed,name=timestamps_ms,json=timestampsMs,proto3" json:"timestamps_ms,omitempty"`
+	Offsets      []uint32  `protobuf:"fixed32,9,rep,packed,name=offsets,proto3" json:"offsets,omitempty"` // MultiPoint only. N+1 offsets from 0 to M.
+	X            []float64 `protobuf:"fixed64,10,rep,packed,name=x,proto3" json:"x,omitempty"`
+	Y            []float64 `protobuf:"fixed64,11,rep,packed,name=y,proto3" json:"y,omitempty"`
+	ObsAttrs     []*Column `protobuf:"bytes,12,rep,name=obs_attrs,json=obsAttrs,proto3" json:"obs_attrs,omitempty"`       // N positions per column.
+	PointAttrs   []*Column `protobuf:"bytes,13,rep,name=point_attrs,json=pointAttrs,proto3" json:"point_attrs,omitempty"` // Point and MultiPoint only.
+	// Offsets start at zero and end at the size of the next level. Only
+	// MultiPolygon and MultiLineString allow zero parts per observation.
+	PolygonOffsets []uint32 `protobuf:"fixed32,14,rep,packed,name=polygon_offsets,json=polygonOffsets,proto3" json:"polygon_offsets,omitempty"` // N+1 offsets into P polygons (P=N for Polygon).
+	RingOffsets    []uint32 `protobuf:"fixed32,15,rep,packed,name=ring_offsets,json=ringOffsets,proto3" json:"ring_offsets,omitempty"`          // P+1 offsets into R rings, exterior first.
+	VertexOffsets  []uint32 `protobuf:"fixed32,16,rep,packed,name=vertex_offsets,json=vertexOffsets,proto3" json:"vertex_offsets,omitempty"`    // R+1 for areas, L+1 for lines (L=N for LineString).
+	LineOffsets    []uint32 `protobuf:"fixed32,17,rep,packed,name=line_offsets,json=lineOffsets,proto3" json:"line_offsets,omitempty"`          // MultiLineString only: N+1 offsets into L lines.
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Batch) Reset() {
@@ -363,6 +381,34 @@ func (x *Batch) GetPointAttrs() []*Column {
 	return nil
 }
 
+func (x *Batch) GetPolygonOffsets() []uint32 {
+	if x != nil {
+		return x.PolygonOffsets
+	}
+	return nil
+}
+
+func (x *Batch) GetRingOffsets() []uint32 {
+	if x != nil {
+		return x.RingOffsets
+	}
+	return nil
+}
+
+func (x *Batch) GetVertexOffsets() []uint32 {
+	if x != nil {
+		return x.VertexOffsets
+	}
+	return nil
+}
+
+func (x *Batch) GetLineOffsets() []uint32 {
+	if x != nil {
+		return x.LineOffsets
+	}
+	return nil
+}
+
 // Column stores K values in logical order, without placeholders. For string
 // values, byte_offsets contains K+1 offsets from zero to the length of text.
 // Two equal offsets encode a present, empty string.
@@ -480,7 +526,7 @@ const file_geo_writepb_v2_types_proto_rawDesc = "" +
 	"\n" +
 	"\x1ageo/writepb/v2/types.proto\x12\x16geoprometheus.write.v2\"H\n" +
 	"\aRequest\x127\n" +
-	"\abatches\x18\a \x03(\v2\x1d.geoprometheus.write.v2.BatchR\abatchesJ\x04\b\x01\x10\a\"\xf8\x03\n" +
+	"\abatches\x18\a \x03(\v2\x1d.geoprometheus.write.v2.BatchR\abatchesJ\x04\b\x01\x10\a\"\x8e\x05\n" +
 	"\x05Batch\x12\x16\n" +
 	"\x06metric\x18\x01 \x01(\tR\x06metric\x12<\n" +
 	"\bgeometry\x18\x02 \x01(\x0e2 .geoprometheus.write.v2.GeometryR\bgeometry\x12\x14\n" +
@@ -496,7 +542,11 @@ const file_geo_writepb_v2_types_proto_rawDesc = "" +
 	"\x01y\x18\v \x03(\x01R\x01y\x12;\n" +
 	"\tobs_attrs\x18\f \x03(\v2\x1e.geoprometheus.write.v2.ColumnR\bobsAttrs\x12?\n" +
 	"\vpoint_attrs\x18\r \x03(\v2\x1e.geoprometheus.write.v2.ColumnR\n" +
-	"pointAttrsB\x0f\n" +
+	"pointAttrs\x12'\n" +
+	"\x0fpolygon_offsets\x18\x0e \x03(\aR\x0epolygonOffsets\x12!\n" +
+	"\fring_offsets\x18\x0f \x03(\aR\vringOffsets\x12%\n" +
+	"\x0evertex_offsets\x18\x10 \x03(\aR\rvertexOffsets\x12!\n" +
+	"\fline_offsets\x18\x11 \x03(\aR\vlineOffsetsB\x0f\n" +
 	"\r_timestamp_ms\"\xa9\x02\n" +
 	"\x06Column\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x120\n" +
@@ -507,12 +557,17 @@ const file_geo_writepb_v2_types_proto_rawDesc = "" +
 	"\x06bitmap\x18\x06 \x01(\fR\x06bitmap\x12\x18\n" +
 	"\anumbers\x18\a \x03(\x01R\anumbers\x12!\n" +
 	"\fbyte_offsets\x18\b \x03(\aR\vbyteOffsets\x12\x12\n" +
-	"\x04text\x18\t \x01(\fR\x04text*?\n" +
+	"\x04text\x18\t \x01(\fR\x04text*\x83\x01\n" +
 	"\bGeometry\x12\x18\n" +
 	"\x14GEOMETRY_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05POINT\x10\x01\x12\x0e\n" +
 	"\n" +
-	"MULTIPOINT\x10\x02*4\n" +
+	"MULTIPOINT\x10\x02\x12\v\n" +
+	"\aPOLYGON\x10\x03\x12\x10\n" +
+	"\fMULTIPOLYGON\x10\x04\x12\x0e\n" +
+	"\n" +
+	"LINESTRING\x10\x05\x12\x13\n" +
+	"\x0fMULTILINESTRING\x10\x06*4\n" +
 	"\x04Kind\x12\x14\n" +
 	"\x10KIND_UNSPECIFIED\x10\x00\x12\n" +
 	"\n" +

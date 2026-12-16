@@ -26,7 +26,7 @@ func TestGeoParserIsolation(t *testing.T) {
 	for enabled, p := range map[bool]parser.Parser{false: off, true: on} {
 		reg := features.NewRegistry()
 		p.RegisterFeatures(reg)
-		for _, name := range []string{"geo_tsdb", "geo_static", "static", "geo_count_by", "geo_locate", "static_value", "static_info", "geo_contain", "geo_count", "geo_point_value", "geo_select_by"} {
+		for _, name := range []string{"geo_tsdb", "geo_static", "static", "geo_count_by", "geo_locate", "geo_length", "geo_area", "geo_intersects", "static_value", "static_info", "geo_contain", "geo_count", "geo_point_value", "geo_select_by"} {
 			value, present := reg.Get()[features.PromQLFunctions][name]
 			require.Equal(t, enabled, present, name)
 			require.Equal(t, enabled, value, name)
@@ -114,6 +114,9 @@ func TestGeometrySharing(t *testing.T) {
 func TestGeoValidation(t *testing.T) {
 	p := expr.NewParser(parser.Options{EnableExperimentalFunctions: true})
 	for _, tc := range []struct{ q, msg string }{
+		{"geo_length(geo_static(zones))", "requires dynamic lines or areas"},
+		{"geo_area(geo_contain(geo_tsdb(x),0,0,1,0,0,1,0,0))", "requires dynamic lines or areas"},
+		{"geo_intersects(geo_tsdb(x),geo_tsdb(y))", "requires a static area layer"},
 		{"geo_tsdb(sum(x))", "direct instant selector"},
 		{"geo_tsdb(x @ end())", "time modifiers"},
 		{"geo_tsdb(x offset 1m, 0)", "time modifiers"},
@@ -147,6 +150,45 @@ func TestGeoValidation(t *testing.T) {
 	}
 	_, err := rule.ParseExpr("geo_tsdb(x)")
 	require.ErrorContains(t, err, "spatial rule must return")
+}
+
+func TestShapeBinding(t *testing.T) {
+	p := expr.NewParser(parser.Options{})
+	for _, tc := range []struct {
+		text  string
+		kinds []string
+		fail  string
+	}{
+		{"geo_length(geo_tsdb(x))", []string{"linestring", "multilinestring"}, ""},
+		{"geo_area(geo_tsdb(x))", []string{"polygon", "multipolygon"}, ""},
+		{"geo_intersects(geo_tsdb(x),geo_static(zones))", []string{"linestring", "polygon", "multilinestring", "multipolygon"}, ""},
+		{"geo_length(geo_tsdb(x))", []string{"multilinestring", "polygon"}, "does not accept polygon"},
+		{"geo_area(geo_tsdb(x))", []string{"polygon", "multilinestring"}, "does not accept multilinestring"},
+		{"geo_intersects(geo_tsdb(x),geo_static(zones))", []string{"multipolygon", "multipoint"}, "requires lines or areas"},
+		{"geo_count(geo_tsdb(x))", []string{"point", "linestring"}, "vertices as points"},
+		{"geo_attr_eq(geo_tsdb(x),\"tag\",\"a\")", []string{"polygon"}, "vertices as points"},
+		{"geo_count_by(geo_tsdb(x),geo_static(zones),\"name\")", []string{"multipolygon"}, "vertices as points"},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			_, root, err := expr.Prepare(p, tc.text, false)
+			require.NoError(t, err)
+			err = expr.Bind(root, func(_ []*labels.Matcher, _ *int64) (map[string]geo.MetricSchema, error) {
+				schemas := make(map[string]geo.MetricSchema)
+				for _, kind := range tc.kinds {
+					schemas[kind] = geo.MetricSchema{Geometry: kind, DefaultCRS: "EPSG:5070"}
+				}
+				return schemas, nil
+			})
+			if tc.fail == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.fail)
+				var errs parser.ParseErrors
+				require.ErrorAs(t, err, &errs)
+				require.Equal(t, tc.text, errs[0].Query)
+			}
+		})
+	}
 }
 
 func TestBindChecksDeclarationsOncePerSource(t *testing.T) {

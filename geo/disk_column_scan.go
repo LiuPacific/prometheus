@@ -15,17 +15,21 @@ import (
 // A large scan has one index row, one LSN and several independently
 // projectable column pages. Its first page owns CRS and observation fields.
 // Page ends are written last so even a large text value can stream directly.
-const diskScanMagic = "GP28"
+const (
+	diskScanMagic   = "GP28"
+	diskShapeMagic  = "GP32"
+	shapeHeaderSize = 17
+)
 
 func pagedColumnScan(b []byte) bool {
-	return len(b) >= 4 && string(b[:4]) == diskScanMagic
+	return len(b) >= 4 && (string(b[:4]) == diskScanMagic || string(b[:4]) == diskShapeMagic)
 }
 
 func writeColumnScan(out *diskPageOutput, r Record) error {
 	n := r.native.memberCount()
-	return writePagedScan(out, n, r.wireBodySize(), func(emit func(Record) error) error {
+	return writePagedScan(out, n, r.wireBodySize(), r.native.topology(), func(emit func(Record) error) error {
 		piece := r
-		for lo := 0; lo < n; lo += scanPageMembers {
+		for lo := 0; lo < max(n, 1); lo += scanPageMembers {
 			o := &nativeObservation{scan: true}
 			if lo == 0 {
 				o.attrs = r.native.attrs
@@ -44,22 +48,39 @@ func writeColumnScan(out *diskPageOutput, r Record) error {
 
 // A paged scan spans consecutive ordered member slices.
 // emit consumes each page synchronously, including all borrowed text.
-func writePagedScan(out *diskPageOutput, n, wire int, walk func(emit func(Record) error) error) error {
+func writePagedScan(out *diskPageOutput, n, wire int, shape *topology, walk func(emit func(Record) error) error) error {
 	if n > math.MaxUint32 || wire > math.MaxUint32 {
 		return errNativePart
 	}
-	var header [12]byte
+	var header [shapeHeaderSize]byte
+	length := 12
 	copy(header[:], diskScanMagic)
+	if shape != nil {
+		if !shape.valid(n) || len(shape.data) > math.MaxUint32 {
+			return errNativePart
+		}
+		copy(header[:], diskShapeMagic)
+		header[12] = shape.kind
+		little.PutUint32(header[13:], uint32(len(shape.data)))
+		length = shapeHeaderSize
+	}
 	little.PutUint32(header[4:], uint32(n))
 	little.PutUint32(header[8:], uint32(wire))
-	if _, err := out.Write(header[:]); err != nil {
+	if _, err := out.Write(header[:length]); err != nil {
 		return err
+	}
+	sum := crc32.Checksum(header[:length], checksums)
+	if shape != nil {
+		if _, err := out.Write(shape.data); err != nil {
+			return err
+		}
+		sum = crc32.Update(sum, checksums, shape.data)
 	}
 	ends := make([]byte, 0, 8*((n+scanPageMembers-1)/scanPageMembers)+4)
 	first := 0
 	err := walk(func(piece Record) error {
 		members := piece.native.memberCount()
-		if members != min(n-first, scanPageMembers) || members == 0 {
+		if members != min(n-first, scanPageMembers) || members == 0 && n != 0 {
 			return errNativePart
 		}
 		if err := writeDiskColumns(out, []Record{piece}); err != nil {
@@ -75,7 +96,7 @@ func writePagedScan(out *diskPageOutput, n, wire int, walk func(emit func(Record
 	if first != n {
 		return errNativePart
 	}
-	sum := crc32.Update(crc32.Checksum(header[:], checksums), checksums, ends)
+	sum = crc32.Update(sum, checksums, ends)
 	_, err = out.Write(little.AppendUint32(ends, sum))
 	return err
 }
@@ -128,21 +149,55 @@ func diskMemberPage(m *memberColumns, index int) *memberColumns {
 // Keep at most one decoded page live during recovery and comparisons. All
 // strings can borrow the mapping only for a synchronous, non-escaping visit.
 func walkColumnScan(b []byte, row nativePartRow, q *Query, borrow bool, visit func(first, total int, piece Record) error) error {
-	return readScanPages(b, row, q, borrow, nil, visit)
+	return readScanPages(b, row, q, borrow, nil, nil, visit)
 }
 
-func readScanPages(b []byte, row nativePartRow, q *Query, borrow bool, match *historyComparison, visit func(first, total int, piece Record) error) error {
-	if len(b) < 24 || row.kind != scanBody || row.column.count != 1 {
+// The outer header owns geometry membership. Inner CP pages only carry
+// positions, and a page boundary has no bearing on line or ring boundaries.
+// All returned slices borrow the immutable mapped extent.
+func pagedTopology(b []byte, kind byte) (*topology, int, error) {
+	if len(b) < 24 {
+		return nil, 0, errNativePart
+	}
+	n := int(little.Uint32(b[4:]))
+	if string(b[:4]) == diskScanMagic && kind == scanBody && n > scanPageMembers {
+		return nil, 12, nil
+	}
+	if string(b[:4]) != diskShapeMagic || b[12] != kind {
+		return nil, 0, errNativePart
+	}
+	length := int(little.Uint32(b[13:]))
+	if length > len(b)-shapeHeaderSize {
+		return nil, 0, errNativePart
+	}
+	end := shapeHeaderSize + length
+	t := &topology{kind: kind, data: b[shapeHeaderSize:end]}
+	if !t.valid(n) {
+		return nil, 0, errNativePart
+	}
+	return t, end, nil
+}
+
+func readScanPages(b []byte, row nativePartRow, q *Query, borrow bool, match *historyComparison, dest *memberColumns, visit func(first, total int, piece Record) error) error {
+	if row.column.count != 1 {
 		return errNativePart
 	}
+	shape, header, err := pagedTopology(b, row.kind)
+	if err != nil {
+		return err
+	}
+	if match != nil {
+		match.same = match.same && sameTopology(shape, match.want.topology())
+	}
+	row.kind = scanBody
 	n, wire := int(little.Uint32(b[4:])), int(little.Uint32(b[8:]))
-	pages := (n + scanPageMembers - 1) / scanPageMembers
+	pages := max(1, (n+scanPageMembers-1)/scanPageMembers)
 	end := len(b) - 4 - pages*8
-	if n <= scanPageMembers || end < 12 || n > len(b)*64 {
+	if end < header || n > len(b)*64 {
 		return errNativePart
 	}
 	ends := b[end : len(b)-4]
-	if crc32.Update(crc32.Checksum(b[:12], checksums), checksums, ends) != little.Uint32(b[len(b)-4:]) {
+	if crc32.Update(crc32.Checksum(b[:header], checksums), checksums, ends) != little.Uint32(b[len(b)-4:]) {
 		return errNativePart
 	}
 	if q != nil {
@@ -155,7 +210,21 @@ func readScanPages(b []byte, row nativePartRow, q *Query, borrow bool, match *hi
 			return ErrQueryLimit
 		}
 	}
-	start := uint64(12)
+	// A GP32 reader knows the complete extent after checking the header.
+	// Decode each dense page straight into its final coordinate slices.
+	// No interleaved point attributes or temporary scan copies are needed.
+	var pageReader *shapeReadPage
+	if dest != nil && shape != nil {
+		if q != nil {
+			if err := q.reserveRead(16 * uint64(n)); err != nil {
+				return err
+			}
+		}
+		coords := make([]float64, 2*n)
+		dest.x, dest.y = coords[:n:n], coords[n:]
+		pageReader = new(shapeReadPage)
+	}
+	start := uint64(header)
 	geometry := 0
 	metaSize := 0
 	var types map[string]bool
@@ -176,16 +245,33 @@ func readScanPages(b []byte, row nativePartRow, q *Query, borrow bool, match *hi
 			continue
 		}
 		var rec Record
-		if q != nil {
+		switch {
+		case pageReader != nil:
+			lo := i * scanPageMembers
+			hi := min(lo+scanPageMembers, n)
+			*pageReader = shapeReadPage{columns: memberColumns{x: dest.x[lo:hi:hi], y: dest.y[lo:hi:hi]}}
+			var remaining int
+			if q != nil {
+				remaining, q.left.MaxBytes = q.left.MaxBytes, math.MaxInt
+			}
+			rows, err := readColumnSlice(page, 0, 1, columnReader{q: q, shape: pageReader})
+			if q != nil {
+				q.left.MaxBytes = remaining
+			}
+			if err != nil {
+				return err
+			}
+			rec = rows[0]
+		case q != nil:
 			remaining := q.left.MaxBytes
-			q.left.MaxBytes = wire
+			q.left.MaxBytes = math.MaxInt // The parent already paid the logical byte charge.
 			var err error
 			rec, err = decodeColumnRow(page, 0, q)
 			q.left.MaxBytes = remaining
 			if err != nil {
 				return err
 			}
-		} else {
+		default:
 			rows, err := readColumnPage(page, -1, nil, borrow)
 			if err != nil {
 				return err
@@ -197,7 +283,7 @@ func readScanPages(b []byte, row nativePartRow, q *Query, borrow bool, match *hi
 		}
 		o := rec.native
 		lo := i * scanPageMembers
-		if o.memberCount() != min(scanPageMembers, n-lo) || o.columns == nil {
+		if o.memberCount() != min(scanPageMembers, n-lo) || o.columns == nil || shape != nil && len(o.columns.attrs) != 0 {
 			return errNativePart
 		}
 		if i == 0 {
@@ -223,6 +309,9 @@ func readScanPages(b []byte, row nativePartRow, q *Query, borrow bool, match *hi
 			}
 		}
 	}
+	if shape != nil {
+		geometry = 1 + len(shape.data) + 16*n
+	}
 	if start != uint64(end) || q == nil && match == nil && metaSize+protowire.SizeBytes(geometry) != wire {
 		return errNativePart
 	}
@@ -236,16 +325,33 @@ func readColumnScan(b []byte, row nativePartRow, q *Query) (Record, error) {
 		native: &nativeObservation{scan: true, columns: m},
 	}
 	fields := make(map[string]int)
-	err := walkColumnScan(b, row, q, false, func(first, total int, piece Record) error {
+	err := readScanPages(b, row, q, false, nil, m, func(first, total int, piece Record) error {
 		if first == 0 {
-			m.count = total
+			m.count = uint32(total)
 			result.CRS = piece.CRS
 			result.native.attrs = piece.native.attrs
+		}
+		if row.kind > scanBody {
+			return nil
 		}
 		return appendDiskMemberPage(m, piece.native.columns, first, fields, q)
 	})
 	if err != nil {
 		return Record{}, err
+	}
+	if row.kind > scanBody {
+		// The walk checked the extent, type and topology. Never let a mapped
+		// slice outlive the read lease, even for a single-page geometry.
+		data := b[shapeHeaderSize : shapeHeaderSize+int(little.Uint32(b[13:]))]
+		t := &topology{kind: row.kind, data: data}
+		if q != nil {
+			if err := q.reserveRead(uint64(t.residentSize())); err != nil {
+				return Record{}, err
+			}
+		}
+		t.data = slices.Clone(data)
+		m.shape = t
+		result.native.scan = false
 	}
 	m.finish()
 	if q == nil || q.projection == nil {

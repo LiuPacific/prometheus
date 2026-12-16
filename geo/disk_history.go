@@ -43,8 +43,9 @@ func (c *chunkDisk) equalColdRecord(n uint64, want Record, scratch *historyScrat
 			return false, err
 		}
 		match := newHistoryComparison(want.native, scratch)
+		match.same = match.same && r.kind == want.native.bodyKind()
 		if pagedColumnScan(page) {
-			err = readScanPages(page, r, nil, true, &match, nil)
+			err = readScanPages(page, r, nil, true, &match, nil, nil)
 		} else {
 			err = match.page(page, r, int(r.column.index), 0, -1)
 		}
@@ -68,7 +69,11 @@ func (v *mappedChunk) matchesWALBody(row nativePartRow, want Record) (bool, erro
 		return stored.CRS == want.CRS && recordsEqual(stored, want), nil
 	}
 
-	same := row.time == want.Time && want.native != nil && want.native.scan
+	shape, _, err := pagedTopology(b, row.kind)
+	if err != nil {
+		return false, err
+	}
+	same := row.time == want.Time && want.native != nil && row.kind == want.native.bodyKind() && sameTopology(shape, want.native.topology())
 	var incoming []nativeAttr
 	err = walkColumnScan(b, row, nil, true, func(first, total int, piece Record) error {
 		o := piece.native

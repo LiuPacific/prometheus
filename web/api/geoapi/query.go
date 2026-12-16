@@ -97,10 +97,14 @@ func NewQueryHandler(s *queryservice.Service, concurrency int) http.Handler {
 			writeError(w, http.StatusBadRequest, "bad_data", err.Error())
 			return
 		}
-		ctx = httputil.ContextFromRequest(ctx, r)
 		buf := buffers.get()
 		defer buffers.put(buf)
-		result, err := s.EvaluateHTTP(ctx, body.Query, start, end, step, limits, buf)
+		result, err := s.EvaluateHTTP(ctx, body.Query, start, end, step, limits, queryservice.HTTPOptions{
+			Buffer: buf,
+			WithOrigin: func(ctx context.Context) context.Context {
+				return httputil.ContextFromRequest(ctx, r)
+			},
+		})
 		if result.StaticVersion != "" {
 			w.Header().Set("X-Geo-Static-Version", result.StaticVersion)
 		}

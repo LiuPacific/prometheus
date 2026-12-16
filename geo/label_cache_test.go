@@ -32,7 +32,7 @@ func TestLabelCacheBindsOnlyPublishedIdentities(t *testing.T) {
 	raw, err := proto.Marshal(msg)
 	require.NoError(t, err)
 	decode := func() []Record {
-		rows, err := decodeV2Records(raw, h.opts, nil, nil)
+		rows, err := decodeV2Records(t.Context(), raw, h.opts, nil, nil)
 		require.NoError(t, err)
 		require.Len(t, rows, 5)
 		return rows

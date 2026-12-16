@@ -48,6 +48,6 @@ func (p *columnReadPage) initRow(r *Record, i int, scan bool, count int) {
 	p.scans = true
 	o.scan = true
 	o.columns = &p.members[i]
-	o.columns.count = count
+	o.columns.count = uint32(count)
 	o.columns.attrs = p.attrs[i : i : i+1]
 }

@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
+	"go.uber.org/atomic"
+
 	"github.com/prometheus/prometheus/geo"
 	"github.com/prometheus/prometheus/geo/expr"
 	"github.com/prometheus/prometheus/model/labels"
@@ -55,11 +58,52 @@ func (r *Result) Close() {
 
 // Service shares the independently configured native engine and normal data source.
 type Service struct {
-	parser parser.Parser
-	engine promql.QueryEngine
-	data   storage.Queryable
-	open   func() *geo.Query
-	limits func() Limits
+	parser    parser.Parser
+	engine    promql.QueryEngine
+	data      storage.Queryable
+	open      func() *geo.Query
+	limits    func() Limits
+	selectors [256][4]atomic.Pointer[selectorPlan]
+}
+
+// Only immutable syntax is reusable. Bind to current declarations, choose
+// the latest visible time and charge the full budget on every call.
+type selectorPlan struct {
+	text string
+	root *expr.Node
+}
+
+func (s *Service) prepareHTTP(ctx context.Context, text string) (parser.Expr, *expr.Node, error) {
+	if len(text) > 512 {
+		return s.prepare(ctx, text, false)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	hash := xxhash.Sum64String(text)
+	set := &s.selectors[hash%uint64(len(s.selectors))]
+	slot := &set[(hash>>8)%uint64(len(set))]
+	for i := range set {
+		plan := set[i].Load()
+		if plan == nil {
+			slot = &set[i]
+			break
+		}
+		if plan.text == text {
+			return plan.root.AST, plan.root, nil
+		}
+	}
+	ast, root, err := s.prepare(ctx, text, false)
+	if err != nil || root == nil || root.Op != "geo_tsdb" || len(root.Matchers) > 8 {
+		return ast, root, err
+	}
+	for _, m := range root.Matchers {
+		if m.Type != labels.MatchEqual {
+			return ast, root, nil
+		}
+	}
+	slot.Store(&selectorPlan{text: text, root: root})
+	return ast, root, nil
 }
 
 // NewService binds query execution to the server's native storage and Geo snapshot provider.
@@ -91,22 +135,41 @@ func (s *Service) prepare(ctx context.Context, text string, ranged bool) (parser
 // Evaluate executes an instant query, or a range query when step is positive.
 // The caller must close a successful result after consuming it.
 func (s *Service) Evaluate(ctx context.Context, text string, start, end time.Time, step time.Duration, limits Limits) (Result, error) {
-	return s.evaluate(ctx, text, start, end, step, limits, nil)
+	return s.evaluate(ctx, text, start, end, step, limits, HTTPOptions{})
+}
+
+// HTTPOptions controls response page reuse and native query logging.
+// WithOrigin is only needed for paths which can enter the PromQL engine.
+type HTTPOptions struct {
+	Buffer     *geo.LookupBuffer
+	WithOrigin func(context.Context) context.Context
 }
 
 // EvaluateHTTP allows a geometry-only root to encode into private response
-// pages while its iterator is open. Close the result before reusing buf.
-func (s *Service) EvaluateHTTP(ctx context.Context, text string, start, end time.Time, step time.Duration, limits Limits, buf *geo.LookupBuffer) (Result, error) {
-	if buf == nil {
-		buf = new(geo.LookupBuffer)
+// pages while its iterator is open. Close the result before reusing the buffer.
+func (s *Service) EvaluateHTTP(ctx context.Context, text string, start, end time.Time, step time.Duration, limits Limits, opts HTTPOptions) (Result, error) {
+	if opts.Buffer == nil {
+		opts.Buffer = new(geo.LookupBuffer)
 	}
-	return s.evaluate(ctx, text, start, end, step, limits, buf)
+	return s.evaluate(ctx, text, start, end, step, limits, opts)
 }
 
-func (s *Service) evaluate(ctx context.Context, text string, start, end time.Time, step time.Duration, limits Limits, buf *geo.LookupBuffer) (Result, error) {
-	ast, root, err := s.prepare(ctx, text, step != 0)
+func (s *Service) evaluate(ctx context.Context, text string, start, end time.Time, step time.Duration, limits Limits, opts HTTPOptions) (Result, error) {
+	buf := opts.Buffer
+	var ast parser.Expr
+	var root *expr.Node
+	var err error
+	if buf != nil && step == 0 {
+		ast, root, err = s.prepareHTTP(ctx, text)
+	} else {
+		ast, root, err = s.prepare(ctx, text, step != 0)
+	}
 	if err != nil {
 		return Result{}, err
+	}
+	direct := buf != nil && root != nil && root.Op == "geo_tsdb"
+	if !direct && opts.WithOrigin != nil {
+		ctx = opts.WithOrigin(ctx)
 	}
 	if root == nil {
 		var q promql.Query
@@ -132,7 +195,7 @@ func (s *Service) evaluate(ctx context.Context, text string, start, end time.Tim
 		out.Value, out.close = result.Value, q.Close
 		return out, nil
 	}
-	if buf != nil && root.Op == "geo_tsdb" {
+	if direct {
 		q := s.open()
 		// A bare selector has no dependent stages. LookupJSON
 		// already binds it before any storage read. Build parser source

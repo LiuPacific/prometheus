@@ -85,7 +85,7 @@ func (v *mappedChunk) nativeRow(i int, verify bool) (nativePartRow, error) {
 	}
 	r.kind = b[0]
 	r.payload = b[1:]
-	if r.kind != pointBody && r.kind != scanBody || r.column.parse(r.payload, v.n(i)) != nil {
+	if r.kind < pointBody || r.kind > multiLineBody || r.column.parse(r.payload, v.n(i)) != nil {
 		return r, errNativePart
 	}
 	return r, nil
@@ -141,7 +141,7 @@ func (v *mappedChunk) checkNative(visit func(uint64, Record, uint64) error) (err
 					checked = ref.diskPageRef
 				}
 				key := &validation.rows[ref.index]
-				if int(ref.count) != validation.n || key.id != r.id || key.at != r.time || key.scan != (r.kind == scanBody) {
+				if int(ref.count) != validation.n || key.id != r.id || key.at != r.time || r.kind > scanBody || key.scan != (r.kind == scanBody) {
 					return errNativePart
 				}
 			}

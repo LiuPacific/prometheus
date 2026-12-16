@@ -34,7 +34,7 @@ const (
 	columnDelta   byte = 32
 	columnDecimal byte = 64
 	columnFixed   byte = 128
-	columnMagic        = "CP28"
+	columnMagic        = "CP32"
 )
 
 var errColumnPage = errors.New("invalid Geo column page")
@@ -85,11 +85,12 @@ func (c *pageColumn) add(s columnSource) {
 const linearColumnLimit = 8
 
 type columnPlan struct {
-	rows    []Record
-	members int
-	delta   bool
-	fields  []pageColumn
-	lookup  map[columnKey]int
+	rows          []Record
+	members       int
+	topologyBytes int
+	delta         bool
+	fields        []pageColumn
+	lookup        map[columnKey]int
 }
 
 func (p *columnPlan) field(key columnKey) *pageColumn {
@@ -143,7 +144,7 @@ func (p *columnPlan) measure(rows []Record) (int, error) {
 			c.size += len(r.CRS)
 		}
 		o := r.native
-		if o == nil || o.scan != (o.columns != nil) {
+		if o == nil || o.scan != (o.columns != nil && o.columns.shape == nil) {
 			return 0, errColumnPage
 		}
 		n := o.memberCount()
@@ -151,10 +152,16 @@ func (p *columnPlan) measure(rows []Record) (int, error) {
 			return 0, errColumnPage
 		}
 		p.members += n
+		if t := o.topology(); t != nil {
+			if !t.valid(n) || len(o.columns.attrs) != 0 || len(t.data) > math.MaxUint32-p.topologyBytes {
+				return 0, errColumnPage
+			}
+			p.topologyBytes += len(t.data)
+		}
 		if m := o.columns; m != nil && (len(m.x) != m.len() || len(m.y) != m.len()) {
 			return 0, errColumnPage
 		}
-		if pg := o.pointPage; pg != nil && (o.scan || int(o.pointSlot) >= len(pg.x) || len(pg.x) != len(pg.y)) {
+		if pg := o.pointPage; pg != nil && (o.columns != nil || int(o.pointSlot) >= len(pg.x) || len(pg.x) != len(pg.y)) {
 			return 0, errColumnPage
 		}
 	}
@@ -164,6 +171,9 @@ func (p *columnPlan) measure(rows []Record) (int, error) {
 	}
 	visitAttributeSpans(rows, func(key columnKey, s columnSource) { p.field(key).add(s) })
 	size := 24 + 25*len(rows)
+	if p.topologyBytes > 0 {
+		size += 4*(len(rows)+2) + p.topologyBytes
+	}
 	for i := range p.fields {
 		c := &p.fields[i]
 		length := p.length(c.kind)
@@ -491,6 +501,9 @@ func (e *columnEncoder) header() error {
 	e.bytes(columnStringBytes(columnMagic))
 	e.word(uint32(len(p.rows)))
 	e.word(uint32(len(p.fields)))
+	if p.topologyBytes > 0 {
+		flags |= 1 << 8
+	}
 	e.word(flags)
 	if body == nil {
 		if err := e.headerBody(delta); err != nil {
@@ -503,6 +516,9 @@ func (e *columnEncoder) header() error {
 		e.bytes(body)
 	}
 	e.finishChecksum()
+	if p.topologyBytes > 0 {
+		e.writeTopology()
+	}
 	return e.err
 }
 
@@ -528,12 +544,7 @@ func (e *columnEncoder) headerBody(delta bool) error {
 		e.word(uint32(size))
 	}
 	for _, r := range p.rows {
-		switch {
-		case r.native.scan:
-			e.octet(2)
-		default:
-			e.octet(1)
-		}
+		e.octet(r.native.bodyKind())
 	}
 	e.word(0)
 	members := uint32(0)

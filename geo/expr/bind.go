@@ -58,12 +58,12 @@ func Bind(root *Node, bind func([]*labels.Matcher, *int64) (map[string]geo.Metri
 }
 
 func (n *Node) checkFields(schemas declarations) error {
-	if n.Field == "" && n.Op != "geo_contain" && n.Op != "geo_count_by" {
-		return nil
-	}
 	var crs string
 	for _, name := range schemas.names {
 		s := schemas.metrics[name]
+		if err := s.CheckGeometryOperation(n.Op); err != nil {
+			return fmt.Errorf("metric %q: %w", name, err)
+		}
 		switch n.Op {
 		case "geo_contain", "geo_count_by":
 			if s.DefaultCRS == "" {

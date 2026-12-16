@@ -50,11 +50,13 @@ type MetricSchema struct {
 type ReceiverOptions struct {
 	catalog             *catalog.Snapshot
 	layouts             map[string]*nativeLayout
+	singletons          map[string]map[string]MetricSchema
 	labelCache          *labelCache
 	MaxCompressedBytes  int                     `yaml:"max_compressed_bytes,omitempty"`
 	MaxDecodedBytes     int                     `yaml:"max_decoded_bytes,omitempty"`
 	MaxObservationBytes int                     `yaml:"max_observation_bytes,omitempty"`
 	MaxObservations     int                     `yaml:"max_observations,omitempty"`
+	MaxAreaChecks       int                     `yaml:"max_area_checks,omitempty"`
 	MaxMembers          int                     `yaml:"max_members,omitempty"`
 	DecodeConcurrency   int                     `yaml:"decode_concurrency,omitempty"`
 	Metrics             map[string]MetricSchema `yaml:"metrics,omitempty"`
@@ -64,14 +66,14 @@ type ReceiverOptions struct {
 func DefaultReceiverOptions() ReceiverOptions {
 	return ReceiverOptions{
 		MaxCompressedBytes: 4 << 20, MaxDecodedBytes: 16 << 20, MaxObservationBytes: 8 << 20,
-		MaxObservations: 10000, MaxMembers: 100000, DecodeConcurrency: 4,
+		MaxObservations: 10000, MaxMembers: 100000, MaxAreaChecks: 16000000, DecodeConcurrency: 4,
 	}
 }
 
 // Validate checks the receiver limits and the field declarations shared by a metric's series.
 func (o ReceiverOptions) Validate() error {
 	if o.MaxCompressedBytes <= 0 || o.MaxDecodedBytes <= 0 || o.MaxObservationBytes <= 0 ||
-		o.MaxObservations <= 0 || o.MaxMembers <= 0 || o.DecodeConcurrency <= 0 || o.DecodeConcurrency > math.MaxInt/4 {
+		o.MaxObservations <= 0 || o.MaxMembers <= 0 || o.MaxAreaChecks <= 0 || o.DecodeConcurrency <= 0 || o.DecodeConcurrency > math.MaxInt/4 {
 		return errors.New("geo receiver limits must be positive")
 	}
 	for metric, schema := range o.Metrics {
@@ -81,8 +83,12 @@ func (o ReceiverOptions) Validate() error {
 		if schema.MaxAge != nil && *schema.MaxAge < 0 {
 			return fmt.Errorf("metric %q requires a nonnegative max_age", metric)
 		}
-		if schema.Geometry != "point" && schema.Geometry != "multipoint" {
-			return fmt.Errorf("metric %q requires geometry point or multipoint", metric)
+		kind := schemaKind(schema.Geometry)
+		if kind == 0 {
+			return fmt.Errorf("metric %q has unknown geometry %q", metric, schema.Geometry)
+		}
+		if kind > scanBody && len(schema.PointAttributes) != 0 {
+			return fmt.Errorf("metric %q: %s does not accept point_attributes", metric, schema.Geometry)
 		}
 		seen := map[string]struct{}{}
 		for _, name := range schema.IdentityLabels {
@@ -143,6 +149,12 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 	opts.labelCache = r.labels
 	opts.layouts = make(map[string]*nativeLayout, len(opts.Metrics))
 	opts.Metrics = maps.Clone(opts.Metrics)
+	// Build exact-name selections once per immutable schema generation.
+	// Multiple in-flight queries can retain them across a receiver reload.
+	opts.singletons = nil
+	if len(opts.Metrics) > 1 {
+		opts.singletons = make(map[string]map[string]MetricSchema, len(opts.Metrics))
+	}
 	for name, schema := range opts.Metrics {
 		if schema.MaxAge != nil {
 			age := *schema.MaxAge
@@ -155,6 +167,9 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 		layout.observation["crs"] = "crs"
 		opts.layouts[name] = layout
 		opts.Metrics[name] = schema
+		if opts.singletons != nil {
+			opts.singletons[name] = map[string]MetricSchema{name: schema}
+		}
 	}
 	r.mu.Lock()
 	r.opts = &opts
@@ -171,6 +186,7 @@ func (r *Receiver) NewQuery(v View, limits QueryLimits) *Query {
 	opts := r.queryOptions.Load()
 	q := NewQuery(v, opts.Metrics, limits)
 	q.catalog = opts.catalog
+	q.singletons = opts.singletons
 	return q
 }
 
@@ -333,6 +349,10 @@ func (r *Receiver) noteDecodePressure(cause string) {
 }
 
 func (r *Receiver) decodeError(w http.ResponseWriter, err error, stage string) {
+	if errors.Is(err, ErrTooLarge) && stage == "columns" {
+		r.reject(w, "too_large", err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
 	if errors.Is(err, ErrBusy) {
 		r.noteDecodePressure(stage)
 	}
@@ -584,7 +604,7 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		credit += add - n
 		return nil
 	}
-	records, err := decodeV2Records(decoded, opts, &lease, charge)
+	records, err := decodeV2Records(req.Context(), decoded, opts, &lease, charge)
 	lease.recycle(decoded)
 	if err != nil {
 		if errors.Is(err, ErrBusy) || errors.Is(err, ErrTooLarge) || errors.Is(err, ErrConflict) || req.Context().Err() != nil {

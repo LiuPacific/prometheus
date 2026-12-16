@@ -125,7 +125,10 @@ func TestGeoStaticMinuteAlerts(t *testing.T) {
 			}
 		}
 	}
-	fired := next(false, 5*time.Minute+30*time.Second)
+	// The ticker is monotonic but evaluation slots use wall time. A VM
+	// clock adjustment can repeat one slot. Allow one extra tick for
+	// delivery and still require exactly five distinct minutes below.
+	fired := next(false, 6*time.Minute+30*time.Second)
 	require.Equal(t, "OK", fired.Labels["state_code"])
 	require.InDelta(t, (5 * time.Minute).Milliseconds(), fired.StartsAt.Sub(active).Milliseconds(), 1)
 	t.Logf("notification=%+v", fired)

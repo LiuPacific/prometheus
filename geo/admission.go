@@ -600,7 +600,10 @@ func (s *Store) enqueueRows(rows []Record, batch *writeBatch, cached *queueBlock
 			i.summary, r.native.known = r.native.known, nil
 			if s.metrics != nil {
 				i.queuedBytes = r.size()
-				if r.native.scan {
+				if t := r.native.topology(); t != nil {
+					i.geometry = &s.metrics.shapes[t.kind]
+					i.geometry.queueBytes.Add(float64(i.queuedBytes))
+				} else if r.native.scan {
 					i.geometry = &s.metrics.scan
 					scans += i.queuedBytes
 				} else {
@@ -633,10 +636,13 @@ func (s *Store) leaveQueue(items []*item) {
 		n := 0
 		for n < len(items) && items[n].batch == batch {
 			i := items[n]
-			if i.geometry == &s.metrics.point {
+			switch i.geometry {
+			case &s.metrics.point:
 				points += i.queuedBytes
-			} else {
+			case &s.metrics.scan:
 				scans += i.queuedBytes
+			default:
+				i.geometry.queueBytes.Sub(float64(i.queuedBytes))
 			}
 			n++
 		}

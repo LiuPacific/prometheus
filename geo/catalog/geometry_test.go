@@ -85,6 +85,52 @@ func TestIndexedAreas(t *testing.T) {
 	}
 }
 
+func TestShapeIndexedPath(t *testing.T) {
+	d := &Dataset{Source: Source{Type: "area"}}
+	ids := make([]int, 40)
+	for i := range ids {
+		g, err := decodeGeometry(squareWKB(4*float64(i)), "area")
+		require.NoError(t, err)
+		d.Rows = append(d.Rows, Row{Geometry: g})
+		ids[i] = i
+	}
+	d.index = d.buildIndex(ids)
+	all, err := d.SelectAreas(nil)
+	require.NoError(t, err)
+	end, err := d.SelectAreas([]int{39})
+	require.NoError(t, err)
+	// Both endpoints miss the squares. Only the first query is
+	// allowed to report one of the many intermediate crossings.
+	check := func(a *Areas, lo, hi float64, failAt int) (bool, int, error) {
+		count := 0
+		work := func(n int) error {
+			count += n
+			if count >= failAt {
+				return context.Canceled
+			}
+			return nil
+		}
+		hit, err := a.Intersects(XY{lo, 1}, XY{hi, 1}, work, func(g *Geometry) (bool, error) {
+			return g.IntersectsPath([]float64{lo, hi}, []float64{1, 1}, work)
+		})
+		return hit, count, err
+	}
+	hit, _, err := check(all, -1, 155, math.MaxInt)
+	require.NoError(t, err)
+	require.True(t, hit)
+	hit, _, err = check(end, -1, 155, math.MaxInt)
+	require.NoError(t, err)
+	require.False(t, hit)
+	hit, cost, err := check(end, 155, 159, math.MaxInt)
+	require.NoError(t, err)
+	require.True(t, hit)
+	for n := 1; n <= cost; n++ {
+		hit, _, err := check(end, 155, 159, n)
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, hit)
+	}
+}
+
 func TestWKBValidation(t *testing.T) {
 	b := squareWKB(0)
 	for _, v := range [][]byte{nil, b[:4], b[:len(b)-1], append(b, 0), {1, 3, 0, 0, 0, 255, 255, 255, 255}} {

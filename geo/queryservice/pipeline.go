@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/catalog"
 	"github.com/prometheus/prometheus/geo/expr"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -29,6 +30,10 @@ func isPredicate(n *expr.Node) bool {
 // Pipeline fuses the single-consumer Geo chain below a geometry or numeric root.
 // Only a shared geometry or semi-join needs to be obtained from another stage.
 func (e *execution) pipeline(ctx context.Context, root *expr.Node) (*stageValue, error) {
+	switch root.Op {
+	case "geo_length", "geo_area", "geo_intersects":
+		return e.shape(ctx, root)
+	}
 	base := root
 	project := root.Op == "geo_count" || root.Op == "geo_point_value" || root.Op == "geo_count_by"
 	var counts *geo.RegionCounts
@@ -153,6 +158,48 @@ func (e *execution) pipeline(ctx context.Context, root *expr.Node) (*stageValue,
 		return nil, atNode(root, err)
 	}
 	return v, nil
+}
+
+// Project directly from the iterator unless the geometry is shared or
+// filtered by a semi-join. Both paths use the same typed operator.
+func (e *execution) shape(ctx context.Context, n *expr.Node) (*stageValue, error) {
+	var areas *catalog.Areas
+	if n.Op == "geo_intersects" {
+		dep := n.Inputs[1]
+		v, err := e.eval(ctx, dep)
+		if err != nil {
+			return nil, err
+		}
+		defer e.consumed(dep)
+		areas, err = v.static.areaFilter()
+		if err != nil {
+			return nil, atNode(n, err)
+		}
+	}
+	base := n.Inputs[0]
+	available := (e.limits.MaxSamples - e.live) / 2
+	var samples []geo.Sample
+	var err error
+	if base.Op == "geo_tsdb" && e.uses[base] == 1 {
+		prepared, prepareErr := e.query.PrepareSelection(ctx, base.Matchers, e.at.UnixMilli(), base.MaxAgeMS, nil)
+		if prepareErr != nil {
+			return nil, atNode(base, prepareErr)
+		}
+		defer prepared.Close()
+		samples, err = prepared.ShapeValues(n.Op, areas, available)
+	} else {
+		v, depErr := e.eval(ctx, base)
+		if depErr != nil {
+			return nil, depErr
+		}
+		defer e.consumed(base)
+		samples, err = e.query.ShapeValues(ctx, v.geometry, n.Op, areas, available)
+	}
+	if err != nil {
+		return nil, atNode(n, err)
+	}
+	defer e.query.ReleaseSamples(samples)
+	return e.vector(samples)
 }
 
 func (e *execution) regions(c *geo.RegionCounts, observations bool) (*stageValue, error) {

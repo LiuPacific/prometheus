@@ -128,7 +128,7 @@ func estimateMemoryPartBytes(rows []residentRow) int {
 	// one-row part; the per-row term covers their growth for larger parts.
 	n := 4096 + int(unsafe.Sizeof(memoryPart{})) + len(rows)*perRow
 	for _, row := range rows {
-		if o := row.record.native; o != nil && !o.scan {
+		if o := row.record.native; o != nil && o.columns == nil {
 			// One unique column per attribute is the worst case. Include its
 			// bitmap, sparse values and temporary field lookup map, with slack
 			// for allocator classes and map bucket growth.
@@ -203,7 +203,7 @@ func buildMemoryPartMeasured(rows []residentRow, oldest time.Time, observe func(
 				p.pages = append(p.pages, page)
 				shared[page] = true
 			}
-		case r.native.scan:
+		case r.native.columns != nil:
 			if scans == nil {
 				scans = make(map[*nativeObservation]*memoryPage)
 			}

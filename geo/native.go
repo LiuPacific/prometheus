@@ -15,7 +15,8 @@ import (
 )
 
 // A Point borrows a slot in an immutable page or owns a single scalar.
-// A scan owns ordered columns, including for repeated points and empty scans.
+// Variable-width records own their columns. Only MultiPoint sets scan.
+// A line or area carries its own explicit type and boundaries in columns.shape.
 type nativeObservation struct {
 	point     nativePoint
 	pointPage *memoryPage
@@ -99,7 +100,7 @@ func recordsEqual(a, b Record) bool {
 		return false
 	}
 	x, y := a.native.expandedPoint(), b.native.expandedPoint()
-	if a.Time != b.Time || x.scan != y.scan || !slices.Equal(x.attrs, y.attrs) {
+	if a.Time != b.Time || x.bodyKind() != y.bodyKind() || !sameTopology(x.topology(), y.topology()) || !slices.Equal(x.attrs, y.attrs) {
 		return false
 	}
 	if x.memberCount() != y.memberCount() {
@@ -254,7 +255,7 @@ func wireAttrsSize(attrs []nativeAttr) int {
 func (p *nativePoint) wireSize() int { return 18 + wireAttrsSize(p.attrs) }
 
 func (o *nativeObservation) geometrySize() int {
-	if !o.scan {
+	if o.columns == nil {
 		return o.point.wireSize()
 	}
 	return o.columns.wireGeometrySize()

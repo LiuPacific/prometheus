@@ -31,7 +31,7 @@ func TestLoadReceiverConfig(t *testing.T) {
 	require.Equal(t, "float64", opts.Metrics["position"].PointAttributes["speed"])
 	for _, invalid := range []string{
 		"max_members: 0", "max_observations: -1", "max_members: bogus", "bogus: 1", "metrics: []",
-		"metrics: {position: {geometry: polygon}}", "metrics: {position: {geometry: point, max_age: -1m}}",
+		"max_area_checks: 0", "metrics: {position: {geometry: polygon, point_attributes: {x: float64}}}", "metrics: {position: {geometry: triangle}}", "metrics: {position: {geometry: point, max_age: -1m}}",
 		"metrics: {position: {geometry: point, observation_attributes: {crs: float64}}}",
 		"geo: {metrics: {}}", "metrics: {}\nmetrics: {}", "{}\n---\n{}",
 	} {

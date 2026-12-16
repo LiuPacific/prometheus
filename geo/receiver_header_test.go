@@ -64,20 +64,20 @@ func TestBatchHeaderCache(t *testing.T) {
 		protowire.AppendVarint(protowire.AppendTag(nil, 4, protowire.VarintType), 1),
 		protowire.AppendFixed32(protowire.AppendTag(nil, 6, protowire.Fixed32Type), 0),
 	} {
-		_, err := decodeV2Records(wire(slices.Concat(raw, tail)), h.opts, nil, nil)
+		_, err := decodeV2Records(t.Context(), wire(slices.Concat(raw, tail)), h.opts, nil, nil)
 		require.Error(t, err)
 	}
 	// New data and current declarations are always validated.
 	b.X[0] = math.Inf(1)
 	corrupt, err := proto.Marshal(b)
 	require.NoError(t, err)
-	_, err = decodeV2Records(wire(corrupt), h.opts, nil, nil)
+	_, err = decodeV2Records(t.Context(), wire(corrupt), h.opts, nil, nil)
 	require.ErrorContains(t, err, "finite")
 	b.X[0] = 17
 	b.Series[0], b.Series[1] = b.Series[1], b.Series[0]
 	swapped, err := proto.Marshal(b)
 	require.NoError(t, err)
-	rows, err := decodeV2Records(wire(swapped), h.opts, nil, nil)
+	rows, err := decodeV2Records(t.Context(), wire(swapped), h.opts, nil, nil)
 	require.NoError(t, err)
 	require.Contains(t, rows[0].Series, "vehicle-048")
 	require.Contains(t, rows[1].Series, "vehicle-049")
@@ -86,7 +86,7 @@ func TestBatchHeaderCache(t *testing.T) {
 	cfg, _ := v2Fixture()
 	delete(cfg.Metrics["car_location"].PointAttributes, "speed")
 	require.NoError(t, h.ApplyOptions(cfg))
-	_, err = decodeV2Records(wire(raw), h.opts, nil, nil)
+	_, err = decodeV2Records(t.Context(), wire(raw), h.opts, nil, nil)
 	require.ErrorContains(t, err, "undeclared")
 	s.labels.clear()
 	xy, err = decodeBatchHeader(raw, &parsed, s.labels)
