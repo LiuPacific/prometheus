@@ -78,7 +78,7 @@ remote_read:
     read_recent: true
     remote_timeout: 5m
 `, remote.URL), 0o600))
-	mixed := func(native string) string { return native + " + on(region) geo_count(geo_latest(fire_hotspots, 10m))" }
+	mixed := func(native string) string { return native + " + on(region) geo_count(geo_tsdb(fire_hotspots, 10m))" }
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "rules.yml"), fmt.Appendf(nil, `groups:
   - name: shutdown
     rules:

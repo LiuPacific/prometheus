@@ -26,7 +26,7 @@ func TestGeoIndependentConfigReload(t *testing.T) {
 	mainPath := filepath.Join(dir, "prometheus.yml")
 	require.NoError(t, os.WriteFile(mainPath, []byte("rule_files: [rules.yml]\n"), 0o600))
 	rulePath := filepath.Join(dir, "rules.yml")
-	goodRules := []byte("groups: [{name: fleet, rules: [{record: vehicle_count, expr: 'geo_count(geo_latest(vehicle_position,1m))'}]}]")
+	goodRules := []byte("groups: [{name: fleet, rules: [{record: vehicle_count, expr: 'geo_count(geo_tsdb(vehicle_position,1m))'}]}]")
 	require.NoError(t, os.WriteFile(rulePath, goodRules, 0o600))
 	geoPath := filepath.Join(dir, "geo.yml")
 	configure := func(limit int) {
@@ -106,6 +106,7 @@ func TestGeoConfigReloadUsesValidatedBytes(t *testing.T) {
 
 	blocked := errors.New("upstream reload failed")
 	require.ErrorContains(t, apply(func(*config.Config) error { return blocked }), "errors occurred")
+	require.Zero(t, watch.staged)
 	require.Contains(t, receiver.QuerySchemas(), "vehicle")
 	require.True(t, watch.changed())
 

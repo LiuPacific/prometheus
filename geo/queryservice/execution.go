@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -32,10 +33,12 @@ type execution struct {
 	uses          map[*expr.Node]int
 	values        map[*expr.Node]*stageValue
 	notes         annotations.Annotations
+	staticVersion string
 }
 
 type stageValue struct {
 	geometry       *geo.GeometryResult
+	static         *StaticResult
 	number         parser.Value
 	keys           []labels.Labels
 	bytes, samples int
@@ -66,7 +69,7 @@ func (s *Service) mixed(ctx context.Context, text string, ast parser.Expr, root 
 	}
 	value, err := ex.eval(ctx, root)
 	warnings, infos := ex.notes.AsStrings(text, 10, 10)
-	out := Result{Notes: Notes{warnings, infos}}
+	out := Result{Notes: Notes{warnings, infos}, StaticVersion: ex.staticVersion}
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -74,7 +77,7 @@ func (s *Service) mixed(ctx context.Context, text string, ast parser.Expr, root 
 		ex.close()
 		return out, err
 	}
-	out.Value, out.Geometry, out.close = value.number, value.geometry, ex.close
+	out.Value, out.Geometry, out.Static, out.close = value.number, value.geometry, value.static, ex.close
 	return out, nil
 }
 
@@ -115,22 +118,27 @@ func (e *execution) eval(ctx context.Context, n *expr.Node) (*stageValue, error)
 	}
 	var value *stageValue
 	var err error
-	switch n.Op {
-	case "native", "geo_select_by":
+	if n.Op == "native" || n.Op == "geo_select_by" || staticStage(n) {
 		for _, dep := range n.Inputs {
 			if _, err := e.eval(ctx, dep); err != nil {
 				return nil, err
 			}
 		}
-		if n.Op == "native" {
+		switch n.Op {
+		case "native":
 			value, err = e.native(ctx, n)
-		} else {
+		case "geo_select_by":
 			value, err = e.selectBy(ctx, n)
+		default:
+			value, err = e.static(ctx, n)
+			if err != nil {
+				err = atNode(n, err)
+			}
 		}
 		for _, dep := range n.Inputs {
 			e.consumed(dep)
 		}
-	default:
+	} else {
 		value, err = e.pipeline(ctx, n)
 	}
 	if err != nil {
@@ -314,16 +322,24 @@ func (e *execution) native(ctx context.Context, n *expr.Node) (*stageValue, erro
 	case promql.Scalar:
 		return &stageValue{number: v}, nil
 	case promql.Vector:
-		// Geo consumes an ordinary vector only as a set of business keys.
 		size := 0
 		for _, s := range v {
 			size += 32 + int(s.Metric.ByteSize())
+			if n.KeepValues {
+				if s.H != nil {
+					return nil, fmt.Errorf("%w: geo_locate requires a finite float at %s", geo.ErrQuery, s.Metric)
+				}
+				size += 48
+			}
 		}
 		if v.TotalSamples()+len(v) > headroom {
 			return nil, promql.ErrTooManySamples("copying selected keys")
 		}
 		if err = e.reserve(len(v), size); err != nil {
 			return nil, err
+		}
+		if n.KeepValues {
+			return &stageValue{number: slices.Clone(v), samples: len(v), bytes: size}, nil
 		}
 		keys := make([]labels.Labels, len(v))
 		for i, s := range v {

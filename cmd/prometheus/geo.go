@@ -106,7 +106,7 @@ func resolveStoragePath(dir string) (string, error) {
 }
 
 func (s *geoService) query() *geo.Query {
-	return geo.NewQuery(s.store.Snapshot(), s.receiver.QuerySchemas(), geo.DefaultQueryLimits())
+	return s.receiver.NewQuery(s.store.Snapshot(), geo.DefaultQueryLimits())
 }
 
 // limits returns the same current ceilings used by the shared engine.

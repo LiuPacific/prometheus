@@ -1686,7 +1686,7 @@ func TestGeoReceiverDisabled(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 	require.Equal(t, http.StatusNotFound, resp.StatusCode)
-	resp, err = http.Get(base + "/api/v1/query?query=geo_count(geo_latest(position,1m))")
+	resp, err = http.Get(base + "/api/v1/query?query=geo_count(geo_tsdb(position,1m))")
 	require.NoError(t, err)
 	resp.Body.Close()
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)

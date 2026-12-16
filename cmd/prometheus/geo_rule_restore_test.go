@@ -22,7 +22,7 @@ import (
 
 func TestGeoRuleRestoreHTTP(t *testing.T) {
 	dir := t.TempDir()
-	const expr = `geo_count(geo_latest(fire_hotspots{region="forest_17",source="satellite_a"}, 10m)) > 0`
+	const expr = `geo_count(geo_tsdb(fire_hotspots{region="forest_17",source="satellite_a"}, 10m)) > 0`
 	rules := fmt.Sprintf(`groups:
 - name: forest
   interval: 250ms

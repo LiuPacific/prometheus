@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/prometheus/prometheus/geo/catalog"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -16,6 +17,7 @@ type Predicate struct {
 	Op, Field, Text string
 	Number          float64
 	Coordinates     []float64
+	Areas           *catalog.Areas
 }
 
 // PredicateError identifies the failing predicate for position mapping in a query plan.
@@ -73,6 +75,11 @@ func (q *Query) prepareFilters(ctx context.Context, schemas map[string]MetricSch
 				err = checkField(schemas, p.Field, "float64", false)
 			}
 		case "geo_contain":
+			if p.Areas != nil {
+				err = checkAreaCRS(p.Areas, schemas)
+				plan.members[i].polygon = &polygon{crs: p.Areas.Layer.CRS, areas: p.Areas, work: q.StaticWork(ctx)}
+				break
+			}
 			ringBytes := 8 * len(p.Coordinates)
 			if err = q.ReserveBytes(ringBytes); err == nil {
 				plan.held += ringBytes

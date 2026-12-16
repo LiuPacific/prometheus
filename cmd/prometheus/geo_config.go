@@ -21,16 +21,16 @@ type configWatch struct {
 	retry         bool
 	appliedNative string
 	appliedGeo    [sha256.Size]byte
+	staged        geo.ReceiverOptions
 }
 
 func (w *configWatch) geoReloader(receiver *geo.Receiver, p parser.Parser, logger *slog.Logger) reloader {
-	var options geo.ReceiverOptions
 	var digest [sha256.Size]byte
 	return reloader{
 		name: "geo_receiver",
 		prepare: func(cfg *config.Config) error {
 			var err error
-			options, digest, err = geo.LoadReceiverConfig(w.geoFile)
+			w.staged, digest, err = geo.LoadReceiverConfig(w.geoFile)
 			if err != nil {
 				return err
 			}
@@ -38,7 +38,7 @@ func (w *configWatch) geoReloader(receiver *geo.Receiver, p parser.Parser, logge
 		},
 		afterSuccessfulReloaders: true,
 		reloader: func(*config.Config) error {
-			if err := receiver.ApplyOptions(options); err != nil {
+			if err := receiver.ApplyOptions(w.staged); err != nil {
 				return err
 			}
 			w.appliedGeo = digest
@@ -66,6 +66,9 @@ func (w *configWatch) changed() bool {
 }
 
 func (w *configWatch) apply(reload func() error) error {
+	// A failed native reloader skips Geo publication. Drop the candidate
+	// snapshot on that path too, including when auto-reload is disabled.
+	defer func() { w.staged = geo.ReceiverOptions{} }()
 	if !w.auto {
 		return reload()
 	}

@@ -149,7 +149,7 @@ func TestGeoConcurrentBackfillHTTP(t *testing.T) {
 
 			checkScan := func(when time.Time, want []*geotest.Point) {
 				t.Helper()
-				const query = `geo(fire_hotspots{region="west",source="satellite"})`
+				const query = `geo_tsdb(fire_hotspots{region="west",source="satellite"})`
 				rows := api.geometry(t, query, when).Observations
 				require.Len(t, rows, 1)
 				require.Equal(t, when.UnixMilli(), rows[0].MS)
@@ -166,8 +166,8 @@ func TestGeoConcurrentBackfillHTTP(t *testing.T) {
 				checkScan(at, points)
 				checkScan(contested, published)
 				checkScan(later, nil)
-				api.checkSample(t, `geo_count(geo(fire_hotspots{region="forest_17"}))`, later, map[string]string{"region": "forest_17"}, "3")
-				rows := api.geometry(t, "geo_latest(vehicle_position,1m)", later).Observations
+				api.checkSample(t, `geo_count(geo_tsdb(fire_hotspots{region="forest_17"}))`, later, map[string]string{"region": "forest_17"}, "3")
+				rows := api.geometry(t, "geo_tsdb(vehicle_position,1m)", later).Observations
 				require.Len(t, rows, 1)
 				require.Equal(t, []mapPoint{{X: 121.47, Y: 31.23}}, rows[0].Points)
 			}

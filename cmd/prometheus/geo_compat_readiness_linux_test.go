@@ -115,7 +115,7 @@ func TestGeoCompatibilityRecoveryReadiness(t *testing.T) {
 
 	ready := func() (*http.Response, error) { return api.client.Get(api.base + "/-/ready") }
 	mapQuery := func() (*http.Response, error) {
-		return api.client.Post(api.base+"/api/geo/v1/query", "application/json", bytes.NewBufferString(`{"query":"geo_latest(vehicle_position,2m)"}`))
+		return api.client.Post(api.base+"/api/geo/v1/query", "application/json", bytes.NewBufferString(`{"query":"geo_tsdb(vehicle_position,2m)"}`))
 	}
 	probes := []struct {
 		name  string
@@ -168,7 +168,7 @@ func TestGeoCompatibilityRecoveryReadiness(t *testing.T) {
 		when time.Time
 		want string
 	}{
-		{"native_block_sample", old, "11"}, {"native_wal_sample", now, "17"}, {"geo_count(geo_latest(fire_hotspots,1m))", now, "3"},
+		{"native_block_sample", old, "11"}, {"native_wal_sample", now, "17"}, {"geo_count(geo_tsdb(fire_hotspots,1m))", now, "3"},
 	} {
 		v := api.projectInstant(t, tc.expr, tc.when)
 		require.Len(t, v, 1)

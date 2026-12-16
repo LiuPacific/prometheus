@@ -27,7 +27,7 @@ import (
 )
 
 func BenchmarkFireFilterCount(b *testing.B) {
-	const query = `geo_count(geo_attr_ge(geo(fire_hotspots), "confidence", 0.9))`
+	const query = `geo_count(geo_attr_ge(geo_tsdb(fire_hotspots), "confidence", 0.9))`
 	at := time.Unix(1000, 0).UTC()
 	for _, tier := range []string{"hot", "disk"} {
 		for _, n := range []int{16, 128, 1024} {

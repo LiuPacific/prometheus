@@ -111,7 +111,7 @@ func carObservation(id string, at time.Time, x, y float64, attrs map[string]*geo
 	}}}
 }
 
-const inRegion = `geo_contain(geo(car_location),0,0,1,0,1,1,0,1,0,0)`
+const inRegion = `geo_contain(geo_tsdb(car_location),0,0,1,0,1,1,0,1,0,0)`
 
 func TestGeoQueryHTTP(t *testing.T) {
 	// Each group starts with empty stores so stale and absent samples are unambiguous.
@@ -141,7 +141,7 @@ func TestGeoQueryHTTP(t *testing.T) {
 			prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "fire_hotspots"}, {Name: "region", Value: "forest_17"}, {Name: "source", Value: "satellite_a"}}, Samples: []prompb.Sample{{Timestamp: t2.UnixMilli(), Value: 40}}},
 			prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "__geo_slot_1"}}, Samples: []prompb.Sample{{Timestamp: t2.UnixMilli(), Value: 40}}},
 		)
-		const latest = "geo_latest(fire_hotspots,10m)"
+		const latest = "geo_tsdb(fire_hotspots,10m)"
 		const dynamic = `geo_attr_ge(` + latest + `,"confidence",scalar(avg(confidence_threshold)))`
 		const count = "geo_count(" + latest + ")"
 		const mixed = "sum by(region)(geo_count(" + dynamic + "))"
@@ -181,7 +181,7 @@ func TestGeoQueryHTTP(t *testing.T) {
 		api.writeGeo(t, scan(at.Add(13*time.Minute)))
 		api.checkSample(t, count, at.Add(13*time.Minute), want, "0")
 
-		for _, q := range []string{"sum(geo(car_location))", "avg_over_time(geo_count(geo(car_location))[2m:1m])"} {
+		for _, q := range []string{"sum(geo_tsdb(car_location))", "avg_over_time(geo_count(geo_tsdb(car_location))[2m:1m])"} {
 			api.mapAt(t, q, at, http.StatusBadRequest)
 		}
 		body, err := json.Marshal(map[string]string{"query": count, "start": at.Format(time.RFC3339), "end": t2.Format(time.RFC3339), "step": "1m"})
@@ -291,14 +291,14 @@ func TestGeoQueryHTTP(t *testing.T) {
 		api.writeGeo(t, carObservation("A", at.Add(-20*time.Second), .1, .1, nil), carObservation("A", at.Add(-7*time.Second), .3, .4, map[string]*geotest.Attribute{"speed": numericAttr(18), "gear": stringAttr("D")}), carObservation("A", at.Add(2*time.Second), 2, 2, nil))
 		api.writeNative(t, prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "car_location"}, {Name: "car_id", Value: "A"}}, Samples: []prompb.Sample{{Timestamp: at.UnixMilli(), Value: 40}}})
 		api.checkSample(t, "car_location", at, map[string]string{"__name__": "car_location", "car_id": "A"}, "40")
-		got := api.geometry(t, "geo(car_location)", at)
+		got := api.geometry(t, "geo_tsdb(car_location)", at)
 		require.Len(t, got.Observations, 1)
 		require.Equal(t, at.Add(-7*time.Second).UnixMilli(), got.Observations[0].MS)
 		require.Equal(t, []mapPoint{{X: .3, Y: .4, Attrs: map[string]any{"speed": 18.0, "gear": "D"}}}, got.Observations[0].Points)
-		api.checkSample(t, `car_location + on(car_id) geo_point_value(geo(car_location),"speed")`, at, map[string]string{"car_id": "A"}, "58")
-		require.Contains(t, string(api.mapAt(t, "geo_contain(car_location,0,0,1,0,1,1,0,1,0,0)", at, 400)), "geo(car_location)")
+		api.checkSample(t, `car_location + on(car_id) geo_point_value(geo_tsdb(car_location),"speed")`, at, map[string]string{"car_id": "A"}, "58")
+		require.Contains(t, string(api.mapAt(t, "geo_contain(car_location,0,0,1,0,1,1,0,1,0,0)", at, 400)), "geo_tsdb(car_location)")
 		api.writeGeo(t, carObservation("boundary", at.Add(-10*time.Minute), .4, .4, nil))
-		const boundary = `geo(car_location{car_id="boundary"})`
+		const boundary = `geo_tsdb(car_location{car_id="boundary"})`
 		require.Len(t, api.geometry(t, boundary, at).Observations, 1)
 		require.Empty(t, api.geometry(t, boundary, at.Add(time.Millisecond)).Observations)
 	})

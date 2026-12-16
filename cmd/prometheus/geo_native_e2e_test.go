@@ -125,6 +125,6 @@ func TestGeoNativeHTTPParity(t *testing.T) {
 	}
 	n := reads.Load()
 	require.Positive(t, n)
-	api.mapAt(t, "geo_latest(vehicle_position,1m)", at, http.StatusOK)
+	api.mapAt(t, "geo_tsdb(vehicle_position,1m)", at, http.StatusOK)
 	require.Equal(t, n, reads.Load(), "pure geometry opened the ordinary remote reader")
 }

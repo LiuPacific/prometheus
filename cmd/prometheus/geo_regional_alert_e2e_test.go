@@ -104,7 +104,7 @@ func TestRegionalGeoAlertAndConfig(t *testing.T) {
 
 	badSchema := strings.Replace(string(goodSchema), "geometry: multipoint", "geometry: unknown", 1)
 	require.NotEqual(t, string(goodSchema), badSchema)
-	const badRule = "groups: [{name: forest-fire, rules: [{record: 'region:fire_hotspots:count', expr: 'geo(fire_hotspots)'}]}]"
+	const badRule = "groups: [{name: forest-fire, rules: [{record: 'region:fire_hotspots:count', expr: 'geo_tsdb(fire_hotspots)'}]}]"
 	pointsA := []mapPoint{{X: 120.1, Y: 31.1}, {X: 120.2, Y: 31.2}}
 	pointsB := []mapPoint{{X: 121.1, Y: 32.1}, {X: 121.2, Y: 32.2}}
 	for i, tc := range []struct{ name, schema, rules, wantError string }{
@@ -192,7 +192,7 @@ func TestRegionalGeoAlertAndConfig(t *testing.T) {
 	require.False(t, resolved.EndsAt.Before(now.Truncate(time.Millisecond)))
 
 	// Use only the region and StartsAt from the notification; identify sources in the response.
-	query := fmt.Sprintf(`geo_attr_ge(geo(fire_hotspots{region=%q}),"confidence",0.9)`, resolved.Labels["region"])
+	query := fmt.Sprintf(`geo_attr_ge(geo_tsdb(fire_hotspots{region=%q}),"confidence",0.9)`, resolved.Labels["region"])
 	geometry := api.geometry(t, query, resolved.StartsAt)
 	require.Empty(t, geometry.Diagnostics)
 	require.Len(t, geometry.Observations, 2)

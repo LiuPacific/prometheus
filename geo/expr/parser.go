@@ -22,8 +22,13 @@ var geoFunctions = func() map[string]*parser.Function {
 		t = parser.ValueTypeString
 	)
 	funcs := []parser.Function{
-		{Name: "geo", ArgTypes: []parser.ValueType{v}, ReturnType: g},
-		{Name: "geo_latest", ArgTypes: []parser.ValueType{v, s}, ReturnType: g},
+		{Name: "geo_tsdb", ArgTypes: []parser.ValueType{v, s}, Variadic: 1, ReturnType: g},
+		{Name: "geo_static", ArgTypes: []parser.ValueType{v}, ReturnType: g},
+		{Name: "static", ArgTypes: []parser.ValueType{v}, ReturnType: ValueTypeTable},
+		{Name: "static_value", ArgTypes: []parser.ValueType{ValueTypeTable, t, t}, ReturnType: v},
+		{Name: "static_info", ArgTypes: []parser.ValueType{ValueTypeTable, t, t}, Variadic: -1, ReturnType: v},
+		{Name: "geo_locate", ArgTypes: []parser.ValueType{v, g, t}, ReturnType: g},
+		{Name: "geo_count_by", ArgTypes: []parser.ValueType{g, g, t}, ReturnType: v},
 		{Name: "geo_contain", ArgTypes: []parser.ValueType{g, s}, Variadic: -1, ReturnType: g},
 		{Name: "geo_attr_eq", ArgTypes: []parser.ValueType{g, t, t}, ReturnType: g},
 		{Name: "geo_attr_ge", ArgTypes: []parser.ValueType{g, t, s}, ReturnType: g},
@@ -42,7 +47,9 @@ var geoFunctions = func() map[string]*parser.Function {
 
 type spatialParser struct {
 	parser.Parser
-	rules bool
+	rules        bool
+	areaParser   parser.Parser
+	unquotedUTF8 bool
 }
 
 // NewParser extends this instance's native function set with the Geo signatures.
@@ -62,7 +69,10 @@ func newParser(opts parser.Options, rules bool) parser.Parser {
 	}
 	opts.Functions = maps.Clone(functions)
 	maps.Copy(opts.Functions, geoFunctions)
-	return &spatialParser{Parser: parser.NewParser(opts), rules: rules}
+	p := &spatialParser{Parser: parser.NewParser(opts), rules: rules, unquotedUTF8: opts.EnableUnquotedUTF8Names}
+	opts.Functions[areaCall] = areaSignature
+	p.areaParser = parser.NewParser(opts)
+	return p
 }
 
 func (p *spatialParser) ParseExpr(input string) (parser.Expr, error) {
@@ -75,11 +85,19 @@ func (p *spatialParser) ParseExpr(input string) (parser.Expr, error) {
 // Custom parsers and parser decorators are called through their own ParseExpr.
 func Prepare(p parser.Parser, text string, ranged bool) (parser.Expr, *Node, error) {
 	spatial, ok := p.(*spatialParser)
+	input := text
 	if ok {
 		p = spatial.Parser
+		input = containCalls(text, spatial.unquotedUTF8)
+		if input != text {
+			p = spatial.areaParser
+		}
 	}
-	ast, err := p.ParseExpr(text)
+	ast, err := p.ParseExpr(input)
 	if err != nil {
+		if input != text {
+			parser.EnrichParseError(err, func(pe *parser.ParseErr) { pe.Query = text })
+		}
 		addGeometryHints(err, ast, text)
 		return ast, nil, err
 	}
@@ -119,7 +137,7 @@ func addGeometryHints(err error, ast parser.Expr, text string) {
 	parser.EnrichParseError(err, func(pe *parser.ParseErr) {
 		pos := pe.PositionRange
 		if bare[pos] && wantsGeometryHint(pe.Err) {
-			pe.Err = fmt.Errorf("%w; use geo(%s) to read geometry from GeoStore", pe.Err, text[pos.Start:pos.End])
+			pe.Err = fmt.Errorf("%w; use geo_tsdb(%s) to read geometry from GeoStore", pe.Err, text[pos.Start:pos.End])
 		}
 	})
 }
@@ -129,7 +147,7 @@ func wantsGeometryHint(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return strings.HasPrefix(msg, "expected type geometry in call to function ") && !strings.Contains(msg, "; use geo(")
+	return strings.HasPrefix(msg, "expected type geometry in call to function ") && !strings.Contains(msg, "; use geo_tsdb(")
 }
 
 // Walk only known, non-nil expression containers on a failed parse. In
@@ -171,5 +189,5 @@ func (h bareGeometryArgs) Visit(node parser.Node, path []parser.Node) (parser.Vi
 }
 
 func registered(c *parser.Call) bool {
-	return c.Func != nil && geoFunctions[c.Func.Name] == c.Func
+	return c.Func == areaSignature || (c.Func != nil && geoFunctions[c.Func.Name] == c.Func)
 }

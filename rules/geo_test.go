@@ -39,7 +39,7 @@ import (
 // Drive the same file loader, evaluator, disk stores, and for-state recovery as a
 // running server, with explicit rule evaluation times instead of wall clock sleeps.
 func TestGeoRuleGroup(t *testing.T) {
-	const count = `sum by (region,source) (geo_count(geo_attr_ge(geo_latest(fire_hotspots{region="forest_17",source="satellite_a"}, 10m), "confidence", scalar(avg(confidence_threshold)))))`
+	const count = `sum by (region,source) (geo_count(geo_attr_ge(geo_tsdb(fire_hotspots{region="forest_17",source="satellite_a"}, 10m), "confidence", scalar(avg(confidence_threshold)))))`
 	dir := t.TempDir()
 	file := filepath.Join(dir, "rules.yml")
 	body := fmt.Sprintf(`groups:
@@ -163,8 +163,8 @@ func TestGeoRuleGroup(t *testing.T) {
 	// An alert template can call query with an expression assembled at
 	// evaluation time, independently of the rule file's validated expr.
 	for templateQuery, message := range map[string]string{
-		"geo_latest(fire_hotspots, 10m)": "rule result is not a vector or scalar",
-		"(" + count + ")[2m:1m]":         "unsupported mixed expression",
+		"geo_tsdb(fire_hotspots, 10m)": "rule result is not a vector or scalar",
+		"(" + count + ")[2m:1m]":       "unsupported mixed expression",
 	} {
 		_, err := query(ctx, templateQuery, base)
 		require.ErrorContains(t, err, message)

@@ -131,7 +131,7 @@ func TestGeoSlotIsReadyBeforeNativeQuery(t *testing.T) {
 		func() *geo.Query { return geo.NewQuery(store.Snapshot(), carSchemas(), limits) },
 		func() queryservice.Limits { return queryservice.Limits{Timeout: time.Second, MaxSamples: 100} })
 	handler := NewQueryHandler(s, 1)
-	const query = `avg(geo_point_value(geo(car_location),"speed"))`
+	const query = `avg(geo_point_value(geo_tsdb(car_location),"speed"))`
 	ok := mixedRequest(t.Context(), handler, query, at)
 	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
 	require.Contains(t, ok.Body.String(), `"15"`)
@@ -155,7 +155,7 @@ func TestSelectByKeepsRankedObservation(t *testing.T) {
 	for id, speed := range map[string]float64{"A": 18, "B": 0, "C": 23, "D": 8, "E": 16, "F": 4} {
 		putCar(t, store, at.Add(-7*time.Second), id, "D", speed, .2, .7)
 	}
-	const g = `geo_attr_eq(geo_contain(geo(car_location),0,0,1,0,1,1,0,1,0,0),"gear","D")`
+	const g = `geo_attr_eq(geo_contain(geo_tsdb(car_location),0,0,1,0,1,1,0,1,0,0),"gear","D")`
 	const query = `geo_select_by(` + g + `,topk(5,geo_point_value(` + g + `,"speed")),"car_id")`
 	native := promql.NewEngine(promql.EngineOpts{MaxSamples: 1000, Timeout: time.Minute})
 	t.Cleanup(func() { require.NoError(t, native.Close()) })
@@ -260,7 +260,7 @@ func TestMixedQueryCumulativeLimits(t *testing.T) {
 	putCar(t, store, at, "A", "D", 12, .3, .4)
 	data := promqltest.LoadedStorage(t, "load 1m\nthreshold 10\n")
 	t.Cleanup(func() { require.NoError(t, data.Close()) })
-	const q = `sum(geo_count(geo_attr_ge(geo(car_location),"speed",scalar(max(threshold))))) + vector(1)`
+	const q = `sum(geo_count(geo_attr_ge(geo_tsdb(car_location),"speed",scalar(max(threshold))))) + vector(1)`
 	for _, tc := range []struct {
 		name         string
 		series, read uint64
@@ -294,7 +294,7 @@ func TestMixedQueryCumulativeLimits(t *testing.T) {
 			if tc.name == "combined_series" {
 				// The outer scalar consumes the last series. The inner time()
 				// scalar has no storage input and can still participate.
-				nested := mixedRequest(t.Context(), h, `geo_attr_ge(geo_attr_ge(geo(car_location),"speed",time()),"speed",scalar(max(threshold)))`, at)
+				nested := mixedRequest(t.Context(), h, `geo_attr_ge(geo_attr_ge(geo_tsdb(car_location),"speed",time()),"speed",scalar(max(threshold)))`, at)
 				require.Equal(t, 200, nested.Code, nested.Body.String())
 				require.Contains(t, nested.Body.String(), `"car_id":"A"`)
 			}
@@ -325,8 +325,8 @@ func TestConcurrentMixedQueriesAreIsolated(t *testing.T) {
 	}}
 	s := queryservice.NewService(expr.NewParser(parser.Options{}), engine, nil, func() *geo.Query { return geo.NewQuery(store.Snapshot(), carSchemas(), geo.DefaultQueryLimits()) }, func() queryservice.Limits { return queryservice.Limits{Timeout: 10 * time.Second, MaxSamples: 100} })
 	h := NewQueryHandler(s, 2)
-	const low = `avg(geo_point_value(geo_attr_ge(geo(car_location),"speed",10),"speed"))`
-	const high = `avg(geo_point_value(geo_attr_ge(geo(car_location),"speed",20),"speed"))`
+	const low = `avg(geo_point_value(geo_attr_ge(geo_tsdb(car_location),"speed",10),"speed"))`
+	const high = `avg(geo_point_value(geo_attr_ge(geo_tsdb(car_location),"speed",20),"speed"))`
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	canceled, other := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)

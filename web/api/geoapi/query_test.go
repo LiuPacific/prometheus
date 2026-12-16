@@ -26,14 +26,14 @@ import (
 func TestRejectInvalidMapRequestsBeforeStorage(t *testing.T) {
 	p := expr.NewParser(parser.Options{})
 	handler := NewQueryHandler(queryservice.NewService(p, &nativeEngineProbe{}, nil, func() *geo.Query { t.Fatal("invalid request opened storage"); return nil }, (&nativeEngineProbe{}).limits), 1)
-	const valid = `{"query":"geo(x)","time":"2026-11-28T10:00:00Z"}`
+	const valid = `{"query":"geo_tsdb(x)","time":"2026-11-28T10:00:00Z"}`
 	for _, tc := range []struct {
 		name, method, media, body string
 		status                    int
 	}{
 		{"method", "GET", "application/json", valid, 405},
 		{"media", "POST", "text/plain", valid, 415},
-		{"missing_time", "POST", "application/json", `{"query":"geo_latest(x,10m)"}`, 400},
+		{"missing_time", "POST", "application/json", `{"query":"geo_tsdb(x,10m)"}`, 400},
 		{"missing_query", "POST", "application/json", `{"time":"2026-11-28T10:00:00Z"}`, 400},
 		{"wrong_time", "POST", "application/json", strings.ReplaceAll(valid, "10:00:00Z", "10:00:00"), 400},
 		{"extra_field", "POST", "application/json", `{"query":"x","limit":1}`, 400},
@@ -42,11 +42,11 @@ func TestRejectInvalidMapRequestsBeforeStorage(t *testing.T) {
 		{"incomplete_range", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z"}`, 400},
 		{"range_and_time", "POST", "application/json", strings.Replace(valid, "}", `,"step":"1s"}`, 1), 400},
 		{"null_time", "POST", "application/json", strings.Replace(valid, "}", `,"end":null}`, 1), 400},
-		{"range_geometry", "POST", "application/json", `{"query":"geo(x)","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"5m"}`, 400},
+		{"range_geometry", "POST", "application/json", `{"query":"geo_tsdb(x)","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"5m"}`, 400},
 		{"range_step_type", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":5}`, 400},
 		{"range_step_zero", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"0s"}`, 400},
 		{"range_too_many_steps", "POST", "application/json", `{"query":"up","start":"2026-11-28T10:00:00Z","end":"2026-11-28T11:00:00Z","step":"1ms"}`, 400},
-		{"invalid_geo_shape", "POST", "application/json", strings.ReplaceAll(valid, "geo(x)", "geo_latest(x[1m],1s)"), 400},
+		{"invalid_geo_shape", "POST", "application/json", strings.ReplaceAll(valid, "geo_tsdb(x)", "geo_tsdb(x[1m],1s)"), 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest(tc.method, "/api/geo/v1/query", strings.NewReader(tc.body))
@@ -73,7 +73,7 @@ func TestQuerySelectorBindingError(t *testing.T) {
 	s := queryservice.NewService(expr.NewParser(parser.Options{}), nil, nil, func() *geo.Query {
 		return geo.NewQuery(geo.View{}, nil, geo.DefaultQueryLimits())
 	}, (&nativeEngineProbe{}).limits)
-	for _, text := range []string{"geo(unknown_car)", "geo_latest(unknown_car,1m)", "geo_count(geo(unknown_car))"} {
+	for _, text := range []string{"geo_tsdb(unknown_car)", "geo_tsdb(unknown_car,1m)", "geo_count(geo_tsdb(unknown_car))"} {
 		at := time.UnixMilli(123)
 		_, want := s.Evaluate(t.Context(), text, at, at, 0, queryservice.Limits{})
 		_, got := s.EvaluateHTTP(t.Context(), text, at, at, 0, queryservice.Limits{}, nil)

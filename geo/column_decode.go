@@ -16,10 +16,12 @@ import (
 )
 
 type columnProjection struct {
-	first  string
-	fields map[string]bool
-	xy     bool
-	schema MetricSchema
+	// Regional counts need explicit coverage even on an empty archived scan.
+	observations map[string]bool
+	first        string
+	fields       map[string]bool
+	xy           bool
+	schema       MetricSchema
 }
 
 // A numeric count or attribute projection usually needs zero or one
@@ -526,7 +528,11 @@ func (d *columnReader) consume(c columnDescriptor, offsets memberOffsets) error 
 			if err := validateNativeAttrs(a[:], fields, c.scope == columnObservation); err != nil {
 				return c.visit(lo, hi, func(int, int) error { return fmt.Errorf("%w: %w", ErrQuery, err) })
 			}
-			keep = c.scope == columnMember && p.wants(c.name)
+			if c.scope == columnObservation {
+				keep = p.observations[c.name]
+			} else {
+				keep = p.wants(c.name)
+			}
 		}
 		if !keep {
 			d.q.columnStats.skipped++

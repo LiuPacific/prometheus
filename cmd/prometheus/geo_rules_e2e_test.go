@@ -90,7 +90,7 @@ func TestGeoRulesNotifyHTTP(t *testing.T) {
 	dir := t.TempDir()
 	addr, events := geoNotificationReceiver(t, dir)
 	const selector = `fire_hotspots{region="forest_17",source="satellite_a"}`
-	const count = `geo_count(geo_attr_ge(geo_latest(` + selector + `, 10m), "confidence", 0.9))`
+	const count = `geo_count(geo_attr_ge(geo_tsdb(` + selector + `, 10m), "confidence", 0.9))`
 	const recorded = "region_fire_hotspots_high_confidence"
 	// A short live interval exercises the notifier; the rule-group test uses exact minute ticks.
 	rules := fmt.Sprintf("groups:\n  - name: forest-fire\n    interval: 1s\n    rules:\n      - record: %s\n        expr: %s\n      - alert: RegionFireHotspotsHigh\n        expr: %s > 3\n        for: 2s\n      - alert: RegionFireHotspotsHighDirect\n        expr: %s > 3\n        for: 2s\n", recorded, count, recorded, count)
@@ -102,7 +102,7 @@ func TestGeoRulesNotifyHTTP(t *testing.T) {
 	geoConfig := filepath.Join(dir, "geo.yml")
 	require.NoError(t, os.WriteFile(geoConfig, []byte("metrics:\n    fire_hotspots:\n      geometry: multipoint\n      identity_labels: [region, source]\n      point_attributes: {confidence: float64}\n"), 0o600))
 	require.NoError(t, os.WriteFile(cfg, []byte(text), 0o600))
-	const invalid = `geo_latest(fire_hotspots,2m)`
+	const invalid = `geo_tsdb(fire_hotspots,2m)`
 	bad := strings.Replace(rules, count, invalid, 1)
 	require.NotEqual(t, rules, bad)
 	setRules(bad)
@@ -194,7 +194,7 @@ func TestGeoRulesNotifyHTTP(t *testing.T) {
 	require.Len(t, v, 1)
 	require.Equal(t, "0", v[0].Value[1])
 	// Rebuild the historical map request from the notification itself after resolution.
-	q := fmt.Sprintf(`geo_attr_ge(geo_latest(fire_hotspots{region=%q,source=%q},10m),"confidence",0.9)`, resolved.Labels["region"], resolved.Labels["source"])
+	q := fmt.Sprintf(`geo_attr_ge(geo_tsdb(fire_hotspots{region=%q,source=%q},10m),"confidence",0.9)`, resolved.Labels["region"], resolved.Labels["source"])
 	var history struct{ Data mapResponse }
 	require.NoError(t, json.Unmarshal(api.mapAt(t, q, resolved.StartsAt, 200), &history))
 	require.Empty(t, history.Data.Diagnostics)

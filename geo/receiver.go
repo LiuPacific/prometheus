@@ -24,6 +24,7 @@ import (
 	"github.com/prometheus/common/model"
 	"go.uber.org/atomic"
 
+	"github.com/prometheus/prometheus/geo/catalog"
 	"github.com/prometheus/prometheus/geo/writepb"
 	v2 "github.com/prometheus/prometheus/geo/writepb/v2"
 )
@@ -47,6 +48,7 @@ type MetricSchema struct {
 
 // ReceiverOptions limits the receiver's wire buffers and decoded message sizes.
 type ReceiverOptions struct {
+	catalog             *catalog.Snapshot
 	layouts             map[string]*nativeLayout
 	labelCache          *labelCache
 	MaxCompressedBytes  int                     `yaml:"max_compressed_bytes,omitempty"`
@@ -162,6 +164,14 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 	r.wakeAdmissions()
 	r.mu.Unlock()
 	return nil
+}
+
+// NewQuery captures metric declarations and a static catalog in one atomic load.
+func (r *Receiver) NewQuery(v View, limits QueryLimits) *Query {
+	opts := r.queryOptions.Load()
+	q := NewQuery(v, opts.Metrics, limits)
+	q.catalog = opts.catalog
+	return q
 }
 
 // QuerySchemas returns the immutable schema snapshot used by a new query.

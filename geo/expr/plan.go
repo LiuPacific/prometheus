@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -21,6 +22,9 @@ import (
 // ValueTypeGeometry is the static type of Point and MultiPoint collections.
 const ValueTypeGeometry parser.ValueType = "geometry"
 
+// ValueTypeTable represents a static row set, never a PromQL vector.
+const ValueTypeTable parser.ValueType = "table"
+
 // Node represents either a maximal native subtree or one operation on typed Geo
 // operands. Equal deterministic Geo inputs within a request share a node.
 type Node struct {
@@ -29,6 +33,11 @@ type Node struct {
 	Inputs  []*Node
 	Sources []Source
 
+	// Features distinguishes static features (also after geo_locate or
+	// containment) from timestamped observations of the same geometry type.
+	Features bool
+	// KeepValues tells a native vector stage to retain values for geo_locate.
+	KeepValues  bool
 	Matchers    []*labels.Matcher
 	MaxAgeMS    *int64
 	Coordinates []float64
@@ -125,7 +134,7 @@ func (c *compiler) geo(call *parser.Call) (*Node, error) {
 		return nil, c.invalid(call, "mixed range queries are not supported")
 	}
 	switch n.Op {
-	case "geo", "geo_latest":
+	case "geo_tsdb", "static", "geo_static":
 		vs, ok := unwrap(call.Args[0]).(*parser.VectorSelector)
 		if !ok {
 			return nil, c.invalid(call.Args[0], "%s requires a direct instant selector", n.Op)
@@ -134,11 +143,17 @@ func (c *compiler) geo(call *parser.Call) (*Node, error) {
 			return nil, c.invalid(vs, "time modifiers on Geo selectors are not supported")
 		}
 		n.Matchers = vs.LabelMatchers
-		if n.Op == "geo_latest" {
+		if n.Op != "geo_tsdb" {
+			if vs.Name == "" {
+				return nil, c.invalid(vs, "static requires a named table or layer selector")
+			}
+			n.Text = vs.Name
+			n.Features = n.Op == "geo_static"
+		} else if len(call.Args) == 2 {
 			age, ok := number(call.Args[1])
 			ms := math.Floor(math.Round(age*float64(time.Second)) / float64(time.Millisecond))
 			if !ok || !(age >= 0 && ms < float64(math.MaxInt64)) {
-				return nil, c.invalid(call.Args[1], "geo_latest freshness requires a finite nonnegative duration literal within the millisecond range")
+				return nil, c.invalid(call.Args[1], "geo_tsdb freshness requires a finite nonnegative duration literal within the millisecond range")
 			}
 			t := int64(ms)
 			n.MaxAgeMS = &t
@@ -150,7 +165,55 @@ func (c *compiler) geo(call *parser.Call) (*Node, error) {
 		}
 		n.Inputs = []*Node{arg}
 		switch n.Op {
+		case "static_value", "static_info":
+			start := 1
+			if n.Op == "static_value" {
+				field, ok := stringLiteral(call.Args[1])
+				if !ok || field == "" {
+					return nil, c.invalid(call.Args[1], "static_value requires a numeric field name")
+				}
+				n.Field = field
+				start++
+			}
+			if err := c.keys(n, call.Args[start:]); err != nil {
+				return nil, err
+			}
+		case "geo_locate", "geo_count_by":
+			layer, err := c.build(call.Args[1])
+			if err != nil {
+				return nil, err
+			}
+			if layer.Op != "geo_static" {
+				return nil, c.invalid(call.Args[1], "%s requires a static layer", n.Op)
+			}
+			n.Inputs = append(n.Inputs, layer)
+			if err := c.keys(n, call.Args[2:]); err != nil {
+				return nil, err
+			}
+			n.Features = n.Op == "geo_locate"
+			if n.Features && arg.Op == "native" {
+				arg.KeepValues = true
+			}
 		case "geo_contain":
+			n.Features = arg.Features
+			if call.Func == areaSignature {
+				// Never accept the private dispatch token as a public function.
+				if pos := int(call.PositionRange().Start); pos < 0 || pos > len(c.query) || !strings.HasPrefix(c.query[pos:], n.Op) {
+					return nil, c.invalid(call, "unknown function %q", areaCall)
+				}
+				layer, err := c.build(call.Args[1])
+				if err != nil {
+					return nil, err
+				}
+				if layer.Op != "geo_static" {
+					return nil, c.invalid(call.Args[1], "geo_contain requires a static area layer")
+				}
+				n.Inputs = append(n.Inputs, layer)
+				break
+			}
+			if arg.Features {
+				return nil, c.invalid(call.Args[0], "static points require a static area layer")
+			}
 			if (len(call.Args)-1)%2 != 0 || len(call.Args) < 9 {
 				return nil, c.invalid(call, "geo_contain requires at least four coordinate pairs defining a closed polygon")
 			}
@@ -171,19 +234,16 @@ func (c *compiler) geo(call *parser.Call) (*Node, error) {
 				return nil, err
 			}
 			n.Inputs = append(n.Inputs, keys)
-			seen := make(map[string]bool)
-			for _, a := range call.Args[2:] {
-				key, ok := stringLiteral(a)
-				if !ok || !model.UTF8Validation.IsValidLabelName(key) || schema.IsMetadataLabel(key) {
-					return nil, c.invalid(a, "invalid business label key")
-				}
-				if seen[key] {
-					return nil, c.invalid(a, "duplicate business label key %q", key)
-				}
-				seen[key] = true
-				n.Keys = append(n.Keys, key)
+			if arg.Features {
+				return nil, c.invalid(call.Args[0], "geo_select_by requires observations")
+			}
+			if err := c.keys(n, call.Args[2:]); err != nil {
+				return nil, err
 			}
 		case "geo_point_value", "geo_attr_ge", "geo_attr_eq":
+			if arg.Features && n.Op != "geo_point_value" {
+				return nil, c.invalid(call.Args[0], "use field matchers in the static selector")
+			}
 			field, ok := stringLiteral(call.Args[1])
 			if !ok || field == "" {
 				return nil, c.invalid(call.Args[1], "Geo attribute name must be a nonempty string literal")
@@ -223,6 +283,22 @@ func (c *compiler) geo(call *parser.Call) (*Node, error) {
 	return n, nil
 }
 
+func (c *compiler) keys(n *Node, args parser.Expressions) error {
+	seen := make(map[string]bool)
+	for _, a := range args {
+		key, ok := stringLiteral(a)
+		if !ok || !model.UTF8Validation.IsValidLabelName(key) || schema.IsMetadataLabel(key) {
+			return c.invalid(a, "invalid business label key")
+		}
+		if seen[key] {
+			return c.invalid(a, "duplicate business label key %q", key)
+		}
+		seen[key] = true
+		n.Keys = append(n.Keys, key)
+	}
+	return nil
+}
+
 // Keys describe the evaluated operators, independent of source spelling or
 // selector matcher order. Length-prefixed strings also handle arbitrary UTF-8
 // names, including NULs and delimiter characters inside a label value.
@@ -235,7 +311,8 @@ func (n *Node) shareKey() geoKey {
 		k.right = n.Inputs[1]
 	}
 	if n.MaxAgeMS != nil {
-		k.number = uint64(*n.MaxAgeMS)
+		// Reserve zero for the configured age. An explicit zero is distinct.
+		k.number = uint64(*n.MaxAgeMS) + 1
 	}
 	if n.Number != nil {
 		k.number = math.Float64bits(*n.Number)

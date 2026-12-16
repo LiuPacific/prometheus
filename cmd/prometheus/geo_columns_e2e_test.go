@@ -152,12 +152,12 @@ func (s geoColumnServer) check(t *testing.T, tick int) {
 	api := s.api
 	ts := s.when(tick)
 	for _, row := range []struct{ id, all, filtered string }{{"A", "3", "2"}, {"B", "2", "0"}, {"E", "0", "0"}} {
-		query := fmt.Sprintf(`geo(weather_scan{id=%q})`, row.id)
+		query := fmt.Sprintf(`geo_tsdb(weather_scan{id=%q})`, row.id)
 		labels := map[string]string{"id": row.id}
 		api.checkSample(t, "geo_count("+query+")", ts, labels, row.all)
 		api.checkSample(t, `geo_count(geo_attr_ge(`+query+`,"temperature",0))`, ts, labels, row.filtered)
 	}
-	scans := api.geometry(t, `geo(weather_scan)`, ts).Observations
+	scans := api.geometry(t, `geo_tsdb(weather_scan)`, ts).Observations
 	require.Len(t, scans, 3)
 	for _, scan := range scans {
 		require.Equal(t, ts.UnixMilli(), scan.MS)
@@ -176,11 +176,11 @@ func (s geoColumnServer) check(t *testing.T, tick int) {
 			t.Fatalf("unexpected scan labels %v", scan.Labels)
 		}
 	}
-	cars := api.geometry(t, "geo(car_location)", ts).Observations
+	cars := api.geometry(t, "geo_tsdb(car_location)", ts).Observations
 	require.Len(t, cars, 1)
 	require.Equal(t, ts.UnixMilli(), cars[0].MS)
 	require.Equal(t, []mapPoint{{X: 7, Y: 2}}, cars[0].Points)
-	require.Empty(t, api.projectInstant(t, `geo_point_value(geo(car_location),"speed")`, ts))
+	require.Empty(t, api.projectInstant(t, `geo_point_value(geo_tsdb(car_location),"speed")`, ts))
 }
 
 func TestGeoColumnRecoveryHTTP(t *testing.T) {

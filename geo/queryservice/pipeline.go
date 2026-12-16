@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/prometheus/geo/expr"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/util/annotations"
 )
 
 func atNode(n *expr.Node, err error) error {
@@ -29,7 +30,25 @@ func isPredicate(n *expr.Node) bool {
 // Only a shared geometry or semi-join needs to be obtained from another stage.
 func (e *execution) pipeline(ctx context.Context, root *expr.Node) (*stageValue, error) {
 	base := root
-	project := root.Op == "geo_count" || root.Op == "geo_point_value"
+	project := root.Op == "geo_count" || root.Op == "geo_point_value" || root.Op == "geo_count_by"
+	var counts *geo.RegionCounts
+	if root.Op == "geo_count_by" {
+		dep := root.Inputs[1]
+		v, err := e.eval(ctx, dep)
+		if err != nil {
+			return nil, err
+		}
+		defer e.consumed(dep)
+		areas, err := v.static.areaFilter()
+		if err != nil {
+			return nil, atNode(root, err)
+		}
+		counts, err = e.query.NewRegionCounts(ctx, areas, root.Keys[0])
+		if err != nil {
+			return nil, atNode(root, err)
+		}
+		defer counts.Close()
+	}
 	if project {
 		base = root.Inputs[0]
 	}
@@ -37,6 +56,18 @@ func (e *execution) pipeline(ctx context.Context, root *expr.Node) (*stageValue,
 	var predicates []geo.Predicate
 	for isPredicate(base) && (base == root || e.uses[base] == 1) {
 		p := geo.Predicate{Op: base.Op, Coordinates: base.Coordinates, Field: base.Field, Text: base.Text}
+		if base.Op == "geo_contain" && len(base.Inputs) == 2 {
+			dep := base.Inputs[1]
+			v, err := e.eval(ctx, dep)
+			if err != nil {
+				return nil, err
+			}
+			defer e.consumed(dep)
+			p.Areas, err = v.static.areaFilter()
+			if err != nil {
+				return nil, atNode(base, err)
+			}
+		}
 		if base.Op == "geo_attr_ge" {
 			if base.Number != nil {
 				p.Number = *base.Number
@@ -63,12 +94,18 @@ func (e *execution) pipeline(ctx context.Context, root *expr.Node) (*stageValue,
 	var g *geo.GeometryResult
 	var err error
 	owned := true
-	if (base.Op == "geo" || base.Op == "geo_latest") && (base == root || e.uses[base] == 1) {
+	if base.Op == "geo_tsdb" && (base == root || e.uses[base] == 1) {
 		prepared, prepareErr := e.query.PrepareSelection(ctx, base.Matchers, e.at.UnixMilli(), base.MaxAgeMS, predicates)
 		if prepareErr != nil {
 			return nil, pipelineError(base, nodes, prepareErr)
 		}
 		defer prepared.Close()
+		if counts != nil {
+			if err := prepared.CountBy(counts); err != nil {
+				return nil, pipelineError(root, nodes, err)
+			}
+			return e.regions(counts, true)
+		}
 		if project {
 			var field *string
 			if root.Op == "geo_point_value" {
@@ -105,11 +142,29 @@ func (e *execution) pipeline(ctx context.Context, root *expr.Node) (*stageValue,
 	if owned {
 		defer g.Release()
 	}
+	if counts != nil {
+		if err := counts.Geometry(g); err != nil {
+			return nil, atNode(root, err)
+		}
+		return e.regions(counts, true)
+	}
 	v, err := e.project(ctx, root, g)
 	if err != nil {
 		return nil, atNode(root, err)
 	}
 	return v, nil
+}
+
+func (e *execution) regions(c *geo.RegionCounts, observations bool) (*stageValue, error) {
+	samples, err := c.Samples((e.limits.MaxSamples - e.live) / 2)
+	if err != nil {
+		return nil, err
+	}
+	defer e.query.ReleaseSamples(samples)
+	if observations {
+		e.notes.Add(fmt.Errorf("%w: geo_count_by: fresh=%d, stale=%d, missing=%d, groups=%d", annotations.PromQLInfo, c.Fresh, c.Stale, c.Missing, len(samples)))
+	}
+	return e.vector(samples)
 }
 
 func pipelineError(base *expr.Node, predicates []*expr.Node, err error) error {

@@ -47,7 +47,7 @@ func TestGeoCorruptManifestReadiness(t *testing.T) {
 		resp, err := compatWrite(t.Context(), api, compatGeoPath, compatGeoType, payload)
 		require.NoError(t, err)
 		require.NoError(t, writepb.CheckAcknowledgement(resp, 2))
-		api.checkSample(t, "geo_count(geo_latest(fire_hotspots,1m))", at, map[string]string{"region": "forest_17"}, "3")
+		api.checkSample(t, "geo_count(geo_tsdb(fire_hotspots,1m))", at, map[string]string{"region": "forest_17"}, "3")
 	})
 	damaged := filepath.Join(t.TempDir(), "geo")
 	require.NoError(t, os.CopyFS(damaged, os.DirFS(filepath.Join(dir, "geo"))))
@@ -104,7 +104,7 @@ func TestGeoGeometryDiagnosticsHTTP(t *testing.T) {
 	at := geoFixtureTime()
 	const region = "forest_17"
 	const metric = "fire_hotspots"
-	const query = `geo(fire_hotspots{region="forest_17",source="reported"})`
+	const query = `geo_tsdb(fire_hotspots{region="forest_17",source="reported"})`
 	reported := map[string]string{"__name__": metric, "region": region, "source": "reported"}
 	emptyScan := &geotest.Observation{TimestampMs: proto.Int64(at.UnixMilli()), Geometry: &geotest.ScanGeometry{Multipoint: &geotest.MultiPoint{}}}
 	api.writeGeo(t, &geotest.Series{Labels: reported, Observations: []*geotest.Observation{emptyScan}})
@@ -126,7 +126,7 @@ func TestGeoGeometryDiagnosticsHTTP(t *testing.T) {
 		{"reported", "stale", proto.Int64(at.UnixMilli())},
 		{"never_reported", "missing", nil},
 	} {
-		q := fmt.Sprintf(`geo(fire_hotspots{region=%q,source=%q})`, region, tc.source)
+		q := fmt.Sprintf(`geo_tsdb(fire_hotspots{region=%q,source=%q})`, region, tc.source)
 		frame := api.geometry(t, q, when)
 		require.Empty(t, frame.Observations)
 		require.Len(t, frame.Diagnostics, 1)
@@ -166,7 +166,7 @@ func TestGeoRoutePrefixHTTP(t *testing.T) {
 			at := geoFixtureTime()
 			payload, err := compatGeoBatch(at.UnixMilli())
 			require.NoError(t, err)
-			query, err := json.Marshal(map[string]string{"query": "geo_count(geo_latest(fire_hotspots,1m))", "time": at.Format(time.RFC3339)})
+			query, err := json.Marshal(map[string]string{"query": "geo_count(geo_tsdb(fire_hotspots,1m))", "time": at.Format(time.RFC3339)})
 			require.NoError(t, err)
 			for _, route := range []string{"", prefix} {
 				target := geoTestAPI{base: "http://" + addr + route, client: api.client}

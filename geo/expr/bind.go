@@ -36,8 +36,8 @@ func Bind(root *Node, bind func([]*labels.Matcher, *int64) (map[string]geo.Metri
 		var schemas declarations
 		var err error
 		switch n.Op {
-		case "native":
-		case "geo", "geo_latest":
+		case "native", "static", "geo_static", "static_value", "static_info", "geo_locate":
+		case "geo_tsdb":
 			schemas.metrics, err = bind(n.Matchers, n.MaxAgeMS)
 			schemas.names = slices.Sorted(maps.Keys(schemas.metrics))
 		default:
@@ -58,14 +58,14 @@ func Bind(root *Node, bind func([]*labels.Matcher, *int64) (map[string]geo.Metri
 }
 
 func (n *Node) checkFields(schemas declarations) error {
-	if n.Field == "" && n.Op != "geo_contain" {
+	if n.Field == "" && n.Op != "geo_contain" && n.Op != "geo_count_by" {
 		return nil
 	}
 	var crs string
 	for _, name := range schemas.names {
 		s := schemas.metrics[name]
 		switch n.Op {
-		case "geo_contain":
+		case "geo_contain", "geo_count_by":
 			if s.DefaultCRS == "" {
 				return fmt.Errorf("geo_contain requires a declared CRS for metric %q", name)
 			}

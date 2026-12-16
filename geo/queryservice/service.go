@@ -36,9 +36,11 @@ type Notes struct {
 
 // Result owns a successful native or spatial result until Close.
 type Result struct {
-	Value    parser.Value
-	Geometry *geo.GeometryResult
-	JSON     *geo.EncodedResult
+	Value         parser.Value
+	Geometry      *geo.GeometryResult
+	Static        *StaticResult
+	StaticVersion string
+	JSON          *geo.EncodedResult
 	Notes
 	close func()
 }
@@ -130,7 +132,7 @@ func (s *Service) evaluate(ctx context.Context, text string, start, end time.Tim
 		out.Value, out.close = result.Value, q.Close
 		return out, nil
 	}
-	if buf != nil && (root.Op == "geo" || root.Op == "geo_latest") {
+	if buf != nil && root.Op == "geo_tsdb" {
 		q := s.open()
 		// A bare selector has no dependent stages. LookupJSON
 		// already binds it before any storage read. Build parser source

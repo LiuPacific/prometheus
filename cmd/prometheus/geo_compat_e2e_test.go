@@ -214,7 +214,7 @@ rule_files: [rules.yml]
 			require.NoError(t, err)
 			if tc.geo {
 				require.NoError(t, writepb.CheckAcknowledgement(r, 2))
-				v := api.projectInstant(t, `geo_count(geo_latest(fire_hotspots,1m))`, now.Add(time.Second))
+				v := api.projectInstant(t, `geo_count(geo_tsdb(fire_hotspots,1m))`, now.Add(time.Second))
 				require.Len(t, v, 1)
 				require.Equal(t, "3", v[0].Value[1])
 			} else {

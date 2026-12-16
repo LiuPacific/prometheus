@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/prometheus/prometheus/geo/catalog"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -38,6 +39,8 @@ func DefaultQueryLimits() QueryLimits {
 
 // Query evaluates sequential stages on one immutable snapshot with shared budgets.
 type Query struct {
+	catalog                *catalog.Snapshot
+	indexCredit            int
 	projection             *columnProjection
 	probes                 partProbes
 	columnStats            columnReadStats
@@ -290,7 +293,7 @@ func (q *Query) bind(matchers []*labels.Matcher, maxAgeMS *int64, borrow bool) (
 	if metricFilters == 1 && single != nil {
 		s := q.schemas[single.Value]
 		if maxAgeMS == nil && s.MaxAge == nil {
-			return nil, fmt.Errorf("%w: metric %q needs max_age or geo_latest(selector, age)", ErrInvalidArgument, single.Value)
+			return nil, fmt.Errorf("%w: metric %q needs max_age or geo_tsdb(selector, age)", ErrInvalidArgument, single.Value)
 		}
 		if borrow && len(q.schemas) == 1 {
 			return q.schemas, nil
@@ -310,7 +313,7 @@ func (q *Query) bind(matchers []*labels.Matcher, maxAgeMS *int64, borrow bool) (
 			continue
 		}
 		if maxAgeMS == nil && s.MaxAge == nil {
-			return nil, fmt.Errorf("%w: metric %q needs max_age or geo_latest(selector, age)", ErrInvalidArgument, name)
+			return nil, fmt.Errorf("%w: metric %q needs max_age or geo_tsdb(selector, age)", ErrInvalidArgument, name)
 		}
 		if borrow && len(q.schemas) == 1 {
 			return q.schemas, nil

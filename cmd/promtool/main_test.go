@@ -748,7 +748,7 @@ func TestCheckIndependentGeoConfiguration(t *testing.T) {
 
 func TestCheckGeoRules(t *testing.T) {
 	t.Parallel()
-	const latest = `geo_latest(fire_hotspots{region="forest_17",source="satellite_a"}, 10m)`
+	const latest = `geo_tsdb(fire_hotspots{region="forest_17",source="satellite_a"}, 10m)`
 	for _, tc := range []struct {
 		name    string
 		expr    string

@@ -7,30 +7,15 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"math/big"
+
+	"github.com/prometheus/prometheus/geo/catalog"
+	"github.com/prometheus/prometheus/geo/internal/planar"
 )
 
 type xy struct{ x, y float64 }
 
-// orientation returns the sign of (b-a) x (c-a). Use exact rational arithmetic
-// when floating-point cancellation, underflow or overflow obscures the sign.
 func orientation(a, b, c xy) int {
-	l := (b.x - a.x) * (c.y - a.y)
-	r := (b.y - a.y) * (c.x - a.x)
-	det := l - r
-	bound := (math.Abs(l) + math.Abs(r)) * 1e-15
-	if math.Abs(det) > bound && math.Abs(det) > 1e-300 {
-		if det > 0 {
-			return 1
-		}
-		return -1
-	}
-	delta := func(x, y float64) *big.Rat {
-		return new(big.Rat).Sub(new(big.Rat).SetFloat64(x), new(big.Rat).SetFloat64(y))
-	}
-	left := new(big.Rat).Mul(delta(b.x, a.x), delta(c.y, a.y))
-	right := new(big.Rat).Mul(delta(b.y, a.y), delta(c.x, a.x))
-	return left.Cmp(right)
+	return planar.Orientation(a.x, a.y, b.x, b.y, c.x, c.y)
 }
 
 func inBounds(a, b, c xy) bool {
@@ -54,6 +39,8 @@ func (q *Query) polygonStep(ctx context.Context) error {
 }
 
 type polygon struct {
+	areas  *catalog.Areas
+	work   catalog.Work
 	ring   []xy
 	lo, hi xy
 	crs    string
@@ -119,6 +106,9 @@ func (q *Query) preparePolygon(ctx context.Context, schemas map[string]MetricSch
 }
 
 func (shape *polygon) contains(ctx context.Context, q *Query, p QueryPoint) (bool, error) {
+	if shape.areas != nil {
+		return shape.areas.Contains(catalog.XY{p.X, p.Y}, shape.work)
+	}
 	v := xy{p.X, p.Y}
 	if !inBounds(shape.lo, shape.hi, v) {
 		return false, nil

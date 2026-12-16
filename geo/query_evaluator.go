@@ -13,8 +13,8 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// PreparedSelection binds a single Geo stage to one snapshot. Call Geometry or
-// Projected once to consume its observations, or Close to abandon the stage.
+// PreparedSelection binds a single Geo stage to one snapshot. Call Geometry,
+// Projected or CountBy once to consume it, or Close to abandon the stage.
 type PreparedSelection struct {
 	query    *Query
 	ctx      context.Context

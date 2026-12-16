@@ -101,17 +101,23 @@ func NewQueryHandler(s *queryservice.Service, concurrency int) http.Handler {
 		buf := buffers.get()
 		defer buffers.put(buf)
 		result, err := s.EvaluateHTTP(ctx, body.Query, start, end, step, limits, buf)
+		if result.StaticVersion != "" {
+			w.Header().Set("X-Geo-Static-Version", result.StaticVersion)
+		}
 		if err != nil {
 			numericError(w, err, result.Notes)
 			return
 		}
 		defer result.Close()
 		var out []byte
-		if result.Geometry != nil {
-			data := struct {
-				*geo.GeometryResult
-				EvaluationMS int64 `json:"evaluation_ms"`
-			}{result.Geometry, start.UnixMilli()}
+		if result.Geometry != nil || result.Static != nil {
+			var data any = result.Static
+			if result.Geometry != nil {
+				data = struct {
+					*geo.GeometryResult
+					EvaluationMS int64 `json:"evaluation_ms"`
+				}{result.Geometry, start.UnixMilli()}
+			}
 			out, err = json.Marshal(struct {
 				Status string `json:"status"`
 				Data   any    `json:"data"`
