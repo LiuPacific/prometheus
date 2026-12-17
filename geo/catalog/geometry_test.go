@@ -53,6 +53,13 @@ func TestIndexedAreas(t *testing.T) {
 	for _, s := range [][]int{nil, {0}, {0, 2, 3}, {0, 2, 4, 6, 8, 10, 12, 14, 16, 18}} {
 		a, err := d.SelectAreas(s)
 		require.NoError(t, err)
+		selected := s
+		if selected == nil {
+			selected = ids
+		}
+		lo, hi := a.Bounds()
+		require.Equal(t, XY{float64(selected[0]), 0}, lo)
+		require.Equal(t, XY{float64(selected[len(selected)-1]) + 2, 2}, hi)
 		for i := -1; i < 86; i++ {
 			x := float64(i) / 2
 			for _, y := range []float64{-.125, 0, .5, 1, 1.999, 2, 2.001} {

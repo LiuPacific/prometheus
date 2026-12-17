@@ -158,7 +158,7 @@ func (b *ledger) claimDefinition(n int, solo bool) bool {
 	if n > b.longRoom(s) || n > b.room(s) {
 		return false
 	}
-	if need := b.accounts[s].used() + n - b.goal(s); need > 0 {
+	if need := b.targetExcess(s, b.accounts[s].used()+n); need > 0 {
 		b.definitionPressure = true
 		b.samples[s].missing = max(b.samples[s].missing, need)
 	}
@@ -233,7 +233,8 @@ func (s *Store) beginRequest(records []Record, d *decodeLease) (*writeBatch, err
 	if s.failure != nil {
 		return nil, s.failure
 	}
-	if d == nil {
+	// A failed first admission has already released the decoder's receipt.
+	if d == nil || !d.receipt {
 		if !s.budget.tryReceipt() {
 			return nil, ErrBusy
 		}
@@ -282,6 +283,12 @@ func (s *Store) writePrepared(ctx context.Context, records []Record, d *decodeLe
 		return err
 	}
 	batch, err := s.beginRequest(records, d)
+	if errors.Is(err, ErrSeriesLimit) && s.spatial.Load() != nil {
+		if err := s.yieldSpatial(ctx); err != nil {
+			return err
+		}
+		batch, err = s.beginRequest(records, d)
+	}
 	if err != nil {
 		return err
 	}

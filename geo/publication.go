@@ -345,7 +345,11 @@ func (s *Store) publishGroup(g *commitGroup) {
 // than an empty A. It reaches the durable root before it can be acknowledged.
 func (s *Store) publish(plan publication, rows []Record) error {
 	if plan.build.job != nil {
-		return s.publishPart(plan.build.job, rows)
+		err := s.publishPart(plan.build.job, rows)
+		if err == nil {
+			s.wakeSpatial()
+		}
+		return err
 	}
 	started := time.Now()
 	first := s.last + 1
@@ -412,6 +416,7 @@ func (s *Store) publish(plan publication, rows []Record) error {
 		}
 	}
 	s.indexMu.Unlock()
+	s.wakeSpatial()
 	if m := s.metrics; m != nil {
 		if plan.direct {
 			m.flushed.Inc()

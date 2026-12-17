@@ -291,6 +291,7 @@ type Areas struct {
 	Layer     *Dataset
 	rows      []int
 	positions map[int]int
+	box       bounds
 }
 
 // SelectAreas borrows distinct row IDs in source order. Nil selects the whole
@@ -299,18 +300,25 @@ func (d *Dataset) SelectAreas(rows []int) (*Areas, error) {
 	if d.Type != "area" || d.index == nil || rows != nil && len(rows) == 0 {
 		return nil, errors.New("expected a nonempty area selection")
 	}
-	a := &Areas{Layer: d, rows: rows}
+	a := &Areas{Layer: d, rows: rows, box: d.index.box}
 	if rows != nil {
+		a.box = emptyBounds()
 		a.positions = make(map[int]int, len(rows))
 		for i, id := range rows {
 			if id < 0 || id >= len(d.Rows) || i > 0 && id <= rows[i-1] {
 				return nil, errors.New("invalid area row order")
 			}
 			a.positions[id] = i
+			box := d.Rows[id].Geometry.box
+			a.box.include(box.lo)
+			a.box.include(box.hi)
 		}
 	}
 	return a, nil
 }
+
+// Bounds returns the inclusive envelope of the selected features.
+func (a *Areas) Bounds() (lo, hi XY) { return a.box.lo, a.box.hi }
 
 // Len returns the number of selected features.
 func (a *Areas) Len() int {

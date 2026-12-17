@@ -148,6 +148,9 @@ func (p *PreparedSelection) CountBy(c *RegionCounts) (retErr error) {
 	if err := checkAreaCRS(c.areas, p.schemas); err != nil {
 		return err
 	}
+	if len(p.schemas) > 0 && !p.iterator.spatial {
+		p.iterator.bindSpatial(areaBounds(c.areas))
+	}
 	p.projectColumns(nil)
 	p.columns.xy = true
 	for name := range p.schemas {

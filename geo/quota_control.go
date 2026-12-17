@@ -111,6 +111,18 @@ func (b *ledger) observeUse(s stage, n int) {
 	a.last = n
 }
 
+// Compare ordinary demand with its soft target. A spatial index already
+// has a separate cap and is charged to the physical metadata balance.
+// Counting it against this target as well can stall the second receipt
+// and evict the incoming label dictionary on every batch. Hard limits,
+// replay room, and receipt guarantees always use the full balance.
+func (b *ledger) targetExcess(s stage, used int) int {
+	if s == metadataStage {
+		used -= b.spatialBytes
+	}
+	return used - b.goal(s)
+}
+
 // Check only the local target when the global effect is determined by a
 // compound transaction (a transfer or a new reader). Never change a hard
 // limit, even for the first indivisible item.
@@ -122,7 +134,7 @@ func (b *ledger) allow(s stage, used, n int, solo bool) bool {
 		a.hard++
 		return false
 	}
-	if need := used + n - b.goal(s); need > 0 {
+	if need := b.targetExcess(s, used+n); need > 0 {
 		if solo && b.progressUsed+b.installUsed == 0 {
 			a.bypass++
 			return true

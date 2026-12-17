@@ -39,6 +39,7 @@ const (
 type MetricSchema struct {
 	// IdentityLabels declares the dimensions needed for an expected-key query.
 	IdentityLabels        []string          `yaml:"identity_labels,omitempty"`
+	Indexes               *MetricIndexes    `yaml:"indexes,omitempty"`
 	MaxAge                *model.Duration   `yaml:"max_age,omitempty"`
 	Geometry              string            `yaml:"geometry"`
 	DefaultCRS            string            `yaml:"default_crs,omitempty"`
@@ -82,6 +83,11 @@ func (o ReceiverOptions) Validate() error {
 		}
 		if schema.MaxAge != nil && *schema.MaxAge < 0 {
 			return fmt.Errorf("metric %q requires a nonnegative max_age", metric)
+		}
+		if schema.Indexes != nil {
+			if _, err := schema.Indexes.Spatial.duration(); err != nil {
+				return fmt.Errorf("metric %q: indexes.spatial.%w", metric, err)
+			}
 		}
 		kind := schemaKind(schema.Geometry)
 		if kind == 0 {
@@ -160,6 +166,10 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 			age := *schema.MaxAge
 			schema.MaxAge = &age
 		}
+		if schema.Indexes != nil {
+			indexes := *schema.Indexes
+			schema.Indexes = &indexes
+		}
 		schema.IdentityLabels = slices.Clone(schema.IdentityLabels)
 		schema.PointAttributes = maps.Clone(schema.PointAttributes)
 		schema.ObservationAttributes = maps.Clone(schema.ObservationAttributes)
@@ -172,6 +182,16 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 		}
 	}
 	r.mu.Lock()
+	if s, ok := r.store.(*Store); ok {
+		s.filesMu.RLock()
+		if s.closed {
+			s.filesMu.RUnlock()
+			r.mu.Unlock()
+			return errClosed
+		}
+		s.configureSpatial(opts.Metrics)
+		s.filesMu.RUnlock()
+	}
 	r.opts = &opts
 	// A reader only needs the immutable schema generation. Do not wait
 	// for a burst of decoder admissions or a budget reclamation here.

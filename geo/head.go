@@ -85,27 +85,43 @@ const (
 )
 
 func (s *Store) headRecord(n uint64) (Record, *memoryPage, bool) {
-	for c := s.locations[n/locationRows]; c != nil; c = c.prevLSN {
-		if i := n - c.first; i < uint64(len(c.rows)) {
-			v := &c.rows[i].value
-			return v.borrowed(), v.page, true
-		}
+	if row := s.headRow(n); row != nil {
+		return row.borrowed(), row.page, true
 	}
 	return Record{}, nil, false
+}
+
+func (s *Store) headRow(n uint64) *memoryPartRow {
+	for c := s.locations[n/locationRows]; c != nil; c = c.prevLSN {
+		if i := n - c.first; i < uint64(len(c.rows)) {
+			return &c.rows[i].value
+		}
+	}
+	return nil
 }
 
 func (s *Store) residentRecord(n uint64) (Record, bool) {
 	s.indexMu.RLock()
 	defer s.indexMu.RUnlock()
-	if r, _, ok := s.headRecord(n); ok {
-		return r, true
-	}
-	for _, part := range s.parts {
-		if i, ok := part.part.findLSN(n); ok {
-			return part.part.borrowed(i), true
-		}
+	if row := s.residentRow(n); row != nil {
+		return row.borrowed(), true
 	}
 	return Record{}, false
+}
+
+// Borrow a row only under indexMu. Recent arrivals tend to be in the
+// last part, particularly while an online index follows publication.
+func (s *Store) residentRow(n uint64) *memoryPartRow {
+	if row := s.headRow(n); row != nil {
+		return row
+	}
+	for j := len(s.parts) - 1; j >= 0; j-- {
+		p := s.parts[j].part
+		if i, ok := p.findLSN(n); ok {
+			return &p.rows[i]
+		}
+	}
+	return nil
 }
 
 func (s *Store) latestCandidate(series string, at int64, through uint64) (blockKey, bool) {

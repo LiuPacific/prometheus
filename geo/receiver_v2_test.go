@@ -207,8 +207,14 @@ func postV2(t *testing.T, h *Receiver, payload *v2.Request, status int) *httptes
 	if status != 204 {
 		require.Empty(t, w.Header().Get(AcknowledgedHeader))
 	}
-	require.Equal(t, h.budget.wires.bytes, h.budget.snapshot()[decodeStage].owned)
-	require.LessOrEqual(t, h.budget.wires.bytes, h.limits.DecodeBytes/16)
+	// A background flush can return both wire buffers and reusable column
+	// pages between two requests. Sample both payers under the ledger lock.
+	b := h.budget
+	b.mu.Lock()
+	wire, columns, owned := b.wires.bytes, b.wires.columnBytes, b.accounts[decodeStage].owned
+	b.mu.Unlock()
+	require.Equal(t, wire+columns, owned)
+	require.LessOrEqual(t, wire, h.limits.DecodeBytes/16)
 	require.Zero(t, h.inflight)
 	return w
 }

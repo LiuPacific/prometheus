@@ -135,10 +135,15 @@ type Store struct {
 	closing                bool
 	failure                error
 
+	spatialMu    sync.Mutex
+	spatial      atomic.Pointer[spatialIndexes]
+	spatialClock func() int64
+
 	indexMu                sync.RWMutex
 	lateBuffers            map[int64]*writeBuffer
 	activeRows, frozenRows int
 	last, sealed           uint64 // Visible LSN and contiguous disk coverage, respectively.
+	newestSeries           uint64
 	summaries              map[string]*seriesSummary
 	orderPivot             string
 	postings               equalityPostings
@@ -192,6 +197,7 @@ func Open(dir string, opts StoreOptions) (*Store, error) {
 	s.labels = &labelCache{store: s, limit: 3 * (opts.MetadataBytes / 16), budget: s.budget}
 	if opts.Registerer != nil {
 		s.metrics = newStoreMetrics()
+		s.metrics.registry.MustRegister(spatialCollector{s})
 	}
 	start := time.Now()
 	d, err := openGeoDisk(dir, opts, s.budget, func(n uint64, r Record) error {
@@ -258,6 +264,7 @@ func (s *Store) updateSummary(n uint64, r Record) *seriesSummary {
 		}
 		ss = &seriesSummary{seriesIndex: seriesIndex{order: seriesOrder(s.orderPivot, r.Series), id: r.SeriesID, maxTime: r.Time, latestLSN: n, name: r.Series}}
 		s.summaries[r.Series] = ss
+		s.newestSeries = max(s.newestSeries, ss.id)
 		if s.metrics != nil {
 			// Label storage, summary, and both directions of the series dictionary.
 			s.metrics.summaryBytes.Add(float64(definitionBytes(r.Series)))
@@ -830,6 +837,7 @@ func (s *Store) Close() error {
 		s.filesMu.Lock()
 		defer s.filesMu.Unlock()
 		s.closed = true
+		s.configureSpatial(nil)
 		s.budget.mu.Lock()
 		s.budget.closeRecent()
 		s.budget.dropScratch()
@@ -844,15 +852,20 @@ func (s *Store) Close() error {
 
 // View reads the observations visible at its creation, including across checkpoints.
 type View struct {
-	s   *Store
-	lsn uint64
+	s     *Store
+	lsn   uint64
+	nowMS int64
 }
 
 // Snapshot captures the last published log sequence number.
 func (s *Store) Snapshot() View {
 	s.indexMu.RLock()
 	defer s.indexMu.RUnlock()
-	return View{s: s, lsn: s.last}
+	v := View{s: s, lsn: s.last}
+	if s.spatial.Load() != nil {
+		v.nowMS = s.spatialTime()
+	}
+	return v
 }
 
 // Series returns the canonical labels of all series visible in the snapshot.

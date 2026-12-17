@@ -40,3 +40,46 @@ func TestLoadReceiverConfig(t *testing.T) {
 		require.Error(t, err, invalid)
 	}
 }
+
+func TestSpatialIndexDeclarations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "geo.yml")
+	load := func(spatial string) (ReceiverOptions, error) {
+		t.Helper()
+		doc := "metrics:\n  car_location:\n    geometry: point\n    indexes:\n      spatial: " + spatial + "\n"
+		require.NoError(t, os.WriteFile(path, []byte(doc), 0o600))
+		opts, _, err := LoadReceiverConfig(path)
+		return opts, err
+	}
+	for _, tc := range []struct {
+		yaml, scope string
+		want        time.Duration
+	}{
+		{"{scope: latest}", "latest", 0},
+		{"{scope: all}", "all", 0},
+		{"\n        scope: window\n        window: 30m", "window", 30 * time.Minute},
+		{"{scope: window, window: 1ms}", "window", time.Millisecond},
+		{"{scope: window, window: 1h30m}", "window", 90 * time.Minute},
+	} {
+		opts, err := load(tc.yaml)
+		require.NoError(t, err)
+		c := opts.Metrics["car_location"].Indexes.Spatial
+		require.Equal(t, tc.scope, c.Scope)
+		d, err := c.duration()
+		require.NoError(t, err)
+		require.Equal(t, tc.want, d)
+	}
+	for _, bad := range []string{
+		"", "{}", "null", "{scope: newest}", "{scope: LATEST}", "{window: 1h}",
+		"{scope: window}", "{scope: window, window: 0}", "{scope: window, window: 0m}",
+		"{scope: window, window: -1s}", "{scope: window, window: soon}",
+		"{scope: all, window: 1h}", "{scope: latest, window: 1h}", "{scope: all, window: ''}", "{scope: latest, window: null}",
+	} {
+		_, err := load(bad)
+		require.ErrorContains(t, err, "car_location", bad)
+		require.ErrorContains(t, err, "indexes.spatial.", bad)
+	}
+	for _, bad := range []string{"{scope: all, scope: latest}", "{scope: all, windows: 10m}", "latest"} {
+		_, err := load(bad)
+		require.Error(t, err, bad)
+	}
+}

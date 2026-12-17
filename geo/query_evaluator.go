@@ -59,7 +59,14 @@ func (q *Query) prepareSelection(ctx context.Context, matchers []*labels.Matcher
 		stage.metrics, stage.before, stage.start = q.view.s.metrics, q.left, time.Now()
 		stage.probes = q.probes
 	}
-	stage.iterator, err = q.selectBound(ctx, matchers, atMS, maxAgeMS, chosen, set, &buf.iterator)
+	var region *polygon
+	for _, filter := range stage.plan.members {
+		if filter.polygon != nil {
+			region = filter.polygon
+			break
+		}
+	}
+	stage.iterator, err = q.selectBound(ctx, matchers, atMS, maxAgeMS, chosen, set, region, &buf.iterator)
 	if err != nil {
 		stage.finish(err)
 		return nil, err
@@ -104,6 +111,14 @@ func (p *PreparedSelection) Geometry() (_ *GeometryResult, retErr error) {
 	}()
 	for p.iterator.Next() {
 		v := p.iterator.At()
+		if p.iterator.elided {
+			// A suppressed Point has only immutable dictionary labels. It
+			// cannot expose any borrowed observation attributes or columns.
+			if err := g.finishRow(Observation{Type: "Point", Labels: v.Labels}, false); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err := g.reserve(32 + labelContentBytes(v.Labels)); err != nil {
 			return nil, err
 		}
@@ -288,7 +303,12 @@ func (p *PreparedSelection) visitMatches(v ObservationView, row *Observation, ma
 		}
 	}
 	points := v.Points()
+	visited := uint64(0)
+	if p.iterator.spatial && p.metrics != nil {
+		defer func() { p.metrics.spatialReads[schemaKind(schema.Geometry)].members.Add(visited) }()
+	}
 	evaluate := func() error {
+		visited++
 		point := points.At()
 		if v.columns == nil {
 			if err := point.validate(schema.PointAttributes, false); err != nil {
@@ -308,6 +328,15 @@ func (p *PreparedSelection) visitMatches(v ObservationView, row *Observation, ma
 			}
 		}
 		return nil
+	}
+	if ids := p.iterator.ordinals; ids != nil {
+		for _, id := range ids {
+			points.index = int(id) + 1
+			if err := evaluate(); err != nil {
+				return err
+			}
+		}
+		return p.ctx.Err()
 	}
 	// Preserve predicate order and logical operation budgets. Missing values
 	// cannot pass an initial attribute predicate, so skip entire missing ranges

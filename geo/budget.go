@@ -73,6 +73,7 @@ type ledger struct {
 	pressureWaiters                int
 	wake                           chan<- struct{}
 	lastOwned, receipts            int
+	spatialBytes                   int // Optional portion of metadata; all configured metrics combined.
 	queuedDecoders                 atomic.Int64
 	released                       uint64
 	minimumWork, progress, install int
@@ -354,7 +355,7 @@ func (b *ledger) allocate(s stage, n int, ordinary bool) bool {
 		if (s == retiredStage || s == metadataStage) && n > b.longRoom(s) {
 			return false
 		}
-		if n > b.room(s) || b.accounts[s].used()+n > b.goal(s) {
+		if n > b.room(s) || b.targetExcess(s, b.accounts[s].used()+n) > 0 {
 			b.reclaimRecent(n)
 			b.dropScratch()
 		}

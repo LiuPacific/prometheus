@@ -224,6 +224,19 @@ func readScanPages(b []byte, row nativePartRow, q *Query, borrow bool, match *hi
 		dest.x, dest.y = coords[:n:n], coords[n:]
 		pageReader = new(shapeReadPage)
 	}
+	// An index proof applies to exactly this LSN and schema. Page zero
+	// still supplies observation attributes and CRS when no points match.
+	// Retain logical scan limits, but allocate only the selected pages.
+	var ids []uint32
+	outputCount := n
+	if q != nil && shape == nil && q.scanOrdinals != nil {
+		ids = q.scanOrdinals
+		if len(ids) > 0 && uint64(ids[len(ids)-1]) >= uint64(n) {
+			return errNativePart
+		}
+		outputCount = selectedPageMembers(ids, n)
+	}
+	outputStart := 0
 	start := uint64(header)
 	geometry := 0
 	metaSize := 0
@@ -237,6 +250,21 @@ func readScanPages(b []byte, row nativePartRow, q *Query, borrow bool, match *hi
 		start = stop
 		if len(page) < 8 || little.Uint32(page[4:]) != 1 {
 			return errNativePart
+		}
+		if ids != nil {
+			lo := i * scanPageMembers
+			hi := min(n, lo+scanPageMembers)
+			if i > 0 && (len(ids) == 0 || int(ids[0]) >= hi) {
+				if err := spend(&q.left.MaxMembers, uint64(hi-lo), "members"); err != nil {
+					return err
+				}
+				continue
+			}
+			// Rebase just this page's ordinals into the densely packed result.
+			for len(ids) > 0 && int(ids[0]) < hi {
+				ids[0] -= uint32(lo - outputStart)
+				ids = ids[1:]
+			}
 		}
 		if match != nil {
 			if err := match.page(page, row, 0, i*scanPageMembers, n); err != nil {
@@ -304,9 +332,10 @@ func readScanPages(b []byte, row nativePartRow, q *Query, borrow bool, match *hi
 			}
 		}
 		if visit != nil {
-			if err := visit(lo, n, rec); err != nil {
+			if err := visit(outputStart, outputCount, rec); err != nil {
 				return err
 			}
+			outputStart += o.memberCount()
 		}
 	}
 	if shape != nil {
@@ -316,6 +345,20 @@ func readScanPages(b []byte, row nativePartRow, q *Query, borrow bool, match *hi
 		return errNativePart
 	}
 	return nil
+}
+
+// The first page is unconditional. Each later page contributes at most
+// once, irrespective of how many of its members are grid candidates.
+func selectedPageMembers(ids []uint32, total int) int {
+	count, last := min(total, scanPageMembers), 0
+	for _, id := range ids {
+		page := int(id) / scanPageMembers
+		if page != last {
+			count += min(scanPageMembers, total-page*scanPageMembers)
+			last = page
+		}
+	}
+	return count
 }
 
 func readColumnScan(b []byte, row nativePartRow, q *Query) (Record, error) {
@@ -354,7 +397,7 @@ func readColumnScan(b []byte, row nativePartRow, q *Query) (Record, error) {
 		result.native.scan = false
 	}
 	m.finish()
-	if q == nil || q.projection == nil {
+	if q == nil || q.projection == nil && q.scanOrdinals == nil {
 		result.native.finishSizes()
 		if result.wireBodySize() != int(little.Uint32(b[8:])) {
 			return Record{}, errNativePart

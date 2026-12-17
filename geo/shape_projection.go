@@ -92,6 +92,9 @@ func (p *PreparedSelection) ShapeValues(op string, areas *catalog.Areas, maxSamp
 	if err := validateShapeOp(p.schemas, op, areas); err != nil {
 		return nil, err
 	}
+	if op == "geo_intersects" && len(p.schemas) > 0 {
+		p.iterator.bindSpatial(areaBounds(areas))
+	}
 	out, err := p.query.newProjectionSamples(maxSamples, 0)
 	if err != nil {
 		return nil, err
@@ -100,6 +103,12 @@ func (p *PreparedSelection) ShapeValues(op string, areas *catalog.Areas, maxSamp
 	for p.iterator.Next() {
 		v := p.iterator.At()
 		if v.Status != "" {
+			continue
+		}
+		if p.iterator.elided {
+			if err := out.add(p.ctx, v.Labels, 0); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		s := p.schemas[v.Labels.Get(labels.MetricName)]

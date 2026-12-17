@@ -42,6 +42,7 @@ type Query struct {
 	catalog                *catalog.Snapshot
 	indexCredit            int
 	projection             *columnProjection
+	scanOrdinals           []uint32 // Sorted, query-owned grid candidates during one archived scan read.
 	probes                 partProbes
 	columnStats            columnReadStats
 	view                   View

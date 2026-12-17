@@ -18,6 +18,7 @@ type geometryMetrics struct {
 }
 
 type storeMetrics struct {
+	spatialReads [len(geometryNames)]spatialReads
 	stageMetrics
 	compactPublishing atomic.Bool
 	flushMetrics

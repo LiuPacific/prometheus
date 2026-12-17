@@ -205,21 +205,28 @@ func (c *candidateList) order() {
 // ObservationIterator selects the latest visible observation per matching series.
 // Use it sequentially with its Query, and Close it when abandoning iteration.
 type ObservationIterator struct {
-	projection *columnProjection
-	lookup     *LookupBuffer
-	scanHeld   bool
-	query      *Query
-	ctx        context.Context
-	chosen     map[string]MetricSchema
-	atMS       int64
-	maxAgeMS   int64 // Negative selects the metric's configured age.
-	candidates candidateList
-	indexBytes int
-	current    ObservationView
-	unpin      func()
-	rowBytes   int
-	closed     bool
-	err        error
+	points                          []pointChoice
+	pointAge                        int64
+	pointUses                       uint64
+	index                           *spatialIndex
+	region                          spatialBox
+	ordinals                        []uint32
+	spatial, elided, ordered, broad bool
+	projection                      *columnProjection
+	lookup                          *LookupBuffer
+	scanHeld                        bool
+	query                           *Query
+	ctx                             context.Context
+	chosen                          map[string]MetricSchema
+	atMS                            int64
+	maxAgeMS                        int64 // Negative selects the metric's configured age.
+	candidates                      candidateList
+	indexBytes                      int
+	current                         ObservationView
+	unpin                           func()
+	rowBytes                        int
+	closed                          bool
+	err                             error
 }
 
 // Select binds the selector and prepares candidates on this query's snapshot.
@@ -229,7 +236,7 @@ func (q *Query) Select(ctx context.Context, matchers []*labels.Matcher, atMS int
 	if err != nil {
 		return nil, err
 	}
-	return q.selectBound(ctx, matchers, atMS, maxAgeMS, chosen, nil, new(ObservationIterator))
+	return q.selectBound(ctx, matchers, atMS, maxAgeMS, chosen, nil, nil, new(ObservationIterator))
 }
 
 type literalSet struct {
@@ -264,7 +271,7 @@ func (s *Store) prepareRecoveredLabels() {
 	}
 }
 
-func (q *Query) selectBound(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, chosen map[string]MetricSchema, set *literalSet, it *ObservationIterator) (*ObservationIterator, error) {
+func (q *Query) selectBound(ctx context.Context, matchers []*labels.Matcher, atMS int64, maxAgeMS *int64, chosen map[string]MetricSchema, set *literalSet, region *polygon, it *ObservationIterator) (*ObservationIterator, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -279,11 +286,16 @@ func (q *Query) selectBound(ctx context.Context, matchers []*labels.Matcher, atM
 	if s == nil {
 		return nil, fmt.Errorf("%w: GeoStore is unavailable", ErrQuery)
 	}
+	if region != nil {
+		it.bindSpatial(region.bounds())
+	}
 	if err := it.selectSeries(s, matchers, set); err != nil {
 		it.Close()
 		return nil, err
 	}
-	it.candidates.order()
+	if !it.ordered {
+		it.candidates.order()
+	}
 	if err := ctx.Err(); err != nil {
 		it.Close()
 		return nil, err
@@ -298,6 +310,11 @@ func (it *ObservationIterator) selectSeries(s *Store, matchers []*labels.Matcher
 		return errClosed
 	}
 	q := it.query
+	if set == nil && it.spatial {
+		if ok, err := it.selectPoints(matchers); ok {
+			return err
+		}
+	}
 	var label string
 	var values []string
 	var key [1]string
@@ -306,7 +323,7 @@ func (it *ObservationIterator) selectSeries(s *Store, matchers []*labels.Matcher
 	} else {
 		label, values = postingKey(matchers, &key)
 	}
-	err := q.view.visitPostingKeys(it.ctx, label, values, func(name string, summary *seriesSummary) error {
+	visit := func(name string, summary *seriesSummary, latest uint64) error {
 		if err := spend(&q.left.MaxBytes, uint64(len(name)), "series index bytes"); err != nil {
 			return err
 		}
@@ -335,10 +352,18 @@ func (it *ObservationIterator) selectSeries(s *Store, matchers []*labels.Matcher
 		if err := spend(&q.left.MaxSeries, 1, "series"); err != nil {
 			return err
 		}
-		// Copy the latest LSN under indexMu. A matching row can prove
-		// freshness even if only part of the archive was promoted.
-		return it.addCandidate(summary.id, summary.latestLSN, name, ls, 96+len(name))
-	})
+		return it.addCandidate(summary.id, latest, name, ls, 96+len(name))
+	}
+	var err error
+	if len(values) == 0 {
+		it.ordered, err = it.orderedSeries(visit)
+	}
+	if !it.ordered {
+		err = q.view.visitPostingKeys(it.ctx, label, values, func(name string, summary *seriesSummary) error {
+			// The latest LSN is stable under the posting visitor's index lock.
+			return visit(name, summary, summary.latestLSN)
+		})
+	}
 	if err == nil && set == nil && it.candidates.cursor == it.candidates.count {
 		if ls, ok := expectedKey(it.chosen, matchers); ok {
 			// An empty internal series name represents a key that never reported.
@@ -377,10 +402,16 @@ func (it *ObservationIterator) Next() bool {
 		it.Close()
 		return false
 	}
-	c := *it.candidates.at(it.candidates.cursor)
+	i := it.candidates.cursor
 	it.candidates.cursor++
-	it.current.Labels = c.labels
-	if it.err = it.readCandidate(c); it.err != nil {
+	if it.points != nil {
+		it.err = it.readPoint(it.points[i])
+	} else {
+		c := *it.candidates.at(i)
+		it.current.Labels = c.labels
+		it.err = it.readCandidate(c)
+	}
+	if it.err != nil {
 		it.Close()
 		return false
 	}
@@ -398,7 +429,7 @@ func (it *ObservationIterator) readCandidate(c observationCandidate) error {
 	}()
 	schema := it.chosen[c.labels.Get(labels.MetricName)]
 	record, err := it.loadCandidate(c, schema)
-	if err != nil || it.current.Status != "" {
+	if err != nil || it.current.Status != "" || it.elided {
 		return err
 	}
 	if it.unpin != nil {
@@ -425,6 +456,9 @@ func (it *ObservationIterator) readCandidate(c observationCandidate) error {
 	kind := o.bodyKind()
 	if geometryConfigs[kind] != schema.Geometry {
 		return fmt.Errorf("%w: %s at %d: observation shape conflicts with declared %s", ErrQuery, c.labels, record.Time, schema.Geometry)
+	}
+	if it.spatial && q.view.s.metrics != nil {
+		q.view.s.metrics.spatialReads[kind].bodies.Add(1)
 	}
 	it.current.Type = geometryNames[kind]
 	it.current.CRS = record.CRS
@@ -459,7 +493,17 @@ func (it *ObservationIterator) loadCandidate(c observationCandidate, schema Metr
 	if age < 0 {
 		age = time.Duration(*schema.MaxAge).Milliseconds()
 	}
-	key, found, err := it.cachedSeries(c, age)
+	var key latestMatch
+	var found bool
+	var err error
+	if it.broad {
+		it.index.stats.selections[spatialBroad].Add(1)
+	} else if it.spatial {
+		key, found, err = it.spatialKey(c, schema, age)
+	}
+	if err == nil && !found {
+		key, found, err = it.cachedSeries(c, age)
+	}
 	if err == nil && !found {
 		key, err = q.latest(it.ctx, c.name, it.atMS)
 	}
@@ -475,6 +519,11 @@ func (it *ObservationIterator) loadCandidate(c observationCandidate, schema Metr
 		it.current.Status = "stale"
 		return Record{}, nil
 	}
+	if it.elided {
+		it.current.Type = geometryNames[schemaKind(schema.Geometry)]
+		it.current.CRS = schema.DefaultCRS
+		return Record{}, nil
+	}
 	if key.exact.native != nil {
 		return key.exact, nil
 	}
@@ -483,6 +532,10 @@ func (it *ObservationIterator) loadCandidate(c observationCandidate, schema Metr
 		return Record{}, err
 	}
 	if !hot {
+		if it.ordinals != nil {
+			q.scanOrdinals = it.ordinals
+			defer func() { q.scanOrdinals = nil }()
+		}
 		return q.readArchived(it.ctx, c.name, key.lsn, nil)
 	}
 	it.unpin = release
@@ -522,6 +575,8 @@ func (it *ObservationIterator) Err() error { return it.err }
 
 func (it *ObservationIterator) releaseRow() {
 	it.current = ObservationView{}
+	it.ordinals = nil
+	it.elided = false
 	if it.unpin != nil {
 		it.unpin()
 		it.unpin = nil
@@ -539,6 +594,10 @@ func (it *ObservationIterator) Close() {
 	}
 	it.closed = true
 	it.releaseRow()
+	if it.pointUses > 0 {
+		it.index.stats.selections[spatialUsed].Add(it.pointUses)
+	}
+	it.points = nil
 	it.candidates = candidateList{}
 	it.query.ReleaseBytes(it.indexBytes)
 	it.indexBytes = 0
