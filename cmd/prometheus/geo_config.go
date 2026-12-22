@@ -5,49 +5,68 @@ package main
 
 import (
 	"crypto/sha256"
-	"log/slog"
+	"fmt"
 	"os"
+	"sync"
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/geo"
-	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/rules"
 )
 
-// configWatch is used by the initial load and then by the single reload loop.
+// Only Geo-enabled servers use this watch. Startup normally hands it to the
+// single reload loop through reloadReady. Shutdown can release that gate early.
 type configWatch struct {
+	mu            sync.Mutex
 	file, geoFile string
 	auto          bool
 	retry         bool
 	appliedNative string
 	appliedGeo    [sha256.Size]byte
-	staged        geo.ReceiverOptions
+	loadedRules   *ruleBatch // From publication until the final checksum, under mu.
 }
 
-func (w *configWatch) geoReloader(receiver *geo.Receiver, p parser.Parser, logger *slog.Logger) reloader {
-	var digest [sha256.Size]byte
+func (s *geoService) ruleReloader(m *rules.Manager, url string, native reloader) reloader {
+	if s == nil {
+		return native
+	}
 	return reloader{
-		name: "geo_receiver",
-		prepare: func(cfg *config.Config) error {
-			var err error
-			w.staged, digest, err = geo.LoadReceiverConfig(w.geoFile)
+		name: native.name,
+		prepare: func(cfg *config.Config) (func() error, error) {
+			opts, digest, err := geo.LoadReceiverConfig(s.watch.geoFile)
 			if err != nil {
-				return err
+				return nil, fmt.Errorf("loading Geo configuration: %w", err)
 			}
-			return rules.ParseFiles(cfg.RuleFiles, cfg.GlobalConfig.MetricNameValidationScheme, p, logger)
-		},
-		afterSuccessfulReloaders: true,
-		reloader: func(*config.Config) error {
-			if err := receiver.ApplyOptions(w.staged); err != nil {
-				return err
+			version, err := s.receiver.PrepareOptions(opts)
+			if err != nil {
+				return nil, err
 			}
-			w.appliedGeo = digest
-			return nil
+			batch, err := s.rules.prepare(cfg)
+			if err != nil {
+				return nil, err
+			}
+			query := s.ruleQuery(version)
+			return func() error {
+				s.commitMu.Lock()
+				defer s.commitMu.Unlock()
+				if err := s.ctx.Err(); err != nil {
+					return err
+				}
+				return s.rules.update(s.ctx, m, cfg, url, batch, query, func() {
+					version.Publish()
+					s.watch.appliedGeo = digest
+					if s.watch.auto {
+						s.watch.loadedRules = batch
+					}
+				})
+			}, nil
 		},
 	}
 }
 
 func (w *configWatch) changed() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if !w.auto {
 		return false
 	}
@@ -65,26 +84,32 @@ func (w *configWatch) changed() bool {
 	return err != nil || sha256.Sum256(data) != w.appliedGeo
 }
 
-func (w *configWatch) apply(reload func() error) error {
-	// A failed native reloader skips Geo publication. Drop the candidate
-	// snapshot on that path too, including when auto-reload is disabled.
-	defer func() { w.staged = geo.ReceiverOptions{} }()
-	if !w.auto {
-		return reload()
+func (s *geoService) wrapReload(reload func(func(bool)) error) func(func(bool)) error {
+	if s == nil {
+		return reload
 	}
-	// Native loaders read their own files. If they change during the reload,
-	// another pass is needed. The Geo digest comes from the exact bytes decoded.
-	before, beforeErr := config.GenerateChecksum(w.file)
-	if err := reload(); err != nil {
-		w.retry = true
-		return err
+	w := &s.watch
+	return func(callback func(bool)) error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if !w.auto {
+			return reload(callback)
+		}
+		// The main and external files are read independently. Never record
+		// later bytes as applied if any of them changed during the reload.
+		before, beforeErr := config.GenerateChecksum(w.file)
+		if err := reload(callback); err != nil {
+			w.retry = true
+			return err
+		}
+		after, err := config.GenerateChecksum(w.file)
+		// A file can change, be loaded and revert while commit is waiting.
+		// Compare with the actual batch even if both outer checksums agree.
+		w.retry = beforeErr != nil || err != nil || before != after || w.loadedRules == nil || w.loadedRules.changed()
+		w.loadedRules = nil
+		if !w.retry {
+			w.appliedNative = after
+		}
+		return nil
 	}
-	w.retry = false
-	after, err := config.GenerateChecksum(w.file)
-	if beforeErr != nil || err != nil || before != after {
-		w.appliedNative = ""
-	} else {
-		w.appliedNative = after
-	}
-	return nil
 }

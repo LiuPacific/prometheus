@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/prometheus/prometheus/geo/catalog"
 	"github.com/prometheus/prometheus/geo/geotest"
 )
 
@@ -233,6 +234,74 @@ func TestReceiverInvalidReloadKeepsPreviousSchema(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, receiverPost(t, payload))
 	require.Equal(t, http.StatusNoContent, w.Code)
+}
+
+func TestReceiverPreparedOptions(t *testing.T) {
+	s, err := Open(t.TempDir(), parallelOptions("memory"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	old := spatialCarConfig("latest")
+	old.catalog = &catalog.Snapshot{Version: "old"}
+	old.MaxCompressedBytes = 1
+	r, err := NewReceiver(s, old)
+	require.NoError(t, err)
+	indexes := s.spatial.Load()
+	require.NotNil(t, indexes)
+	limits := DefaultQueryLimits()
+	oldQuery := r.NewQuery(s.Snapshot(), limits)
+
+	next := spatialCarConfig("all")
+	next.catalog = &catalog.Snapshot{Version: "next"}
+	p, err := r.PrepareOptions(next)
+	require.NoError(t, err)
+	// Edits to the candidate after preparation cannot change what gets published.
+	next.Metrics["car"].Indexes.Spatial.Scope = "invalid"
+	next.Metrics["car"].PointAttributes["speed"] = "string"
+	next.Metrics["car"].IdentityLabels[0] = "changed"
+	_, err = r.PrepareOptions(next)
+	require.Error(t, err)
+	require.Same(t, indexes, s.spatial.Load())
+	require.Equal(t, old.Metrics, r.QuerySchemas())
+	require.Same(t, old.catalog, r.NewQuery(s.Snapshot(), limits).Catalog())
+	sendShape(t, r, spatialFleet(1, 0), http.StatusRequestEntityTooLarge)
+
+	p.Publish()
+	require.Equal(t, spatialCarConfig("all").Metrics, r.QuerySchemas())
+	require.NotNil(t, s.spatial.Load().match("car", r.QuerySchemas()["car"]))
+	require.Same(t, old.catalog, oldQuery.Catalog())
+	require.Same(t, next.catalog, r.NewQuery(s.Snapshot(), limits).Catalog())
+	beforeWrite := p.NewQuery(s.Snapshot(), limits)
+	sendShape(t, r, spatialFleet(1, 0), http.StatusNoContent)
+
+	// The rule generation survives another reload, but each query sees the
+	// observations visible in its own view.
+	require.NoError(t, r.ApplyOptions(DefaultReceiverOptions()))
+	require.Nil(t, s.spatial.Load())
+	m := metricMatchers("car")
+	_, err = r.NewQuery(s.Snapshot(), limits).Bind(m, nil)
+	require.ErrorIs(t, err, ErrInvalidArgument)
+	got, err := beforeWrite.ReadProjected(t.Context(), m, 0, nil, nil, nil, 1)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	beforeWrite.ReleaseSamples(got)
+	afterWrite := p.NewQuery(s.Snapshot(), limits)
+	require.Same(t, next.catalog, afterWrite.Catalog())
+	got, err = afterWrite.ReadProjected(t.Context(), m, 0, nil, nil, nil, 1)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	afterWrite.ReleaseSamples(got)
+}
+
+func TestReceiverApplyOptionsAfterClose(t *testing.T) {
+	s, err := Open(t.TempDir(), parallelOptions("memory"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	r, err := NewReceiver(s, DefaultReceiverOptions())
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+	require.ErrorIs(t, r.ApplyOptions(spatialCarConfig("latest")), errClosed)
+	require.Empty(t, r.QuerySchemas())
+	require.Nil(t, s.spatial.Load())
 }
 
 func TestReceiverChunkedCompressedLimit(t *testing.T) {

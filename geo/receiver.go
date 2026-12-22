@@ -149,8 +149,32 @@ func NewReceiver(store *Store, opts ReceiverOptions) (*Receiver, error) {
 // ApplyOptions installs an immutable schema snapshot. In-flight requests retain their
 // original schema and continue to count against the new limits until they finish.
 func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
-	if err := opts.Validate(); err != nil {
+	p, err := r.PrepareOptions(opts)
+	if err != nil {
 		return err
+	}
+	// Standalone callers can race with Store.Close.
+	s := r.lockOptions()
+	if s != nil && s.closed {
+		s.filesMu.RUnlock()
+		r.mu.Unlock()
+		return errClosed
+	}
+	p.publishLocked(s)
+	return nil
+}
+
+// PreparedOptions binds one immutable configuration to its original receiver.
+type PreparedOptions struct {
+	receiver *Receiver
+	opts     *ReceiverOptions
+}
+
+// PrepareOptions validates and copies the declarations without changing the
+// active receiver or its indexes. Discarding the result needs no cleanup.
+func (r *Receiver) PrepareOptions(opts ReceiverOptions) (*PreparedOptions, error) {
+	if err := opts.Validate(); err != nil {
+		return nil, err
 	}
 	opts.labelCache = r.labels
 	opts.layouts = make(map[string]*nativeLayout, len(opts.Metrics))
@@ -181,32 +205,56 @@ func (r *Receiver) ApplyOptions(opts ReceiverOptions) error {
 			opts.singletons[name] = map[string]MetricSchema{name: schema}
 		}
 	}
+	return &PreparedOptions{receiver: r, opts: &opts}, nil
+}
+
+// Publish installs the prepared configuration. The caller must keep the store
+// open through publication. Use ApplyOptions if Close can run concurrently.
+func (p *PreparedOptions) Publish() {
+	s := p.receiver.lockOptions()
+	p.publishLocked(s)
+}
+
+// Lock the receiver before acquiring the store's file lease.
+func (r *Receiver) lockOptions() *Store {
 	r.mu.Lock()
-	if s, ok := r.store.(*Store); ok {
+	s, _ := r.store.(*Store)
+	if s != nil {
 		s.filesMu.RLock()
-		if s.closed {
-			s.filesMu.RUnlock()
-			r.mu.Unlock()
-			return errClosed
-		}
-		s.configureSpatial(opts.Metrics)
+	}
+	return s
+}
+
+// Install the prepared configuration and release the locks taken by lockOptions.
+func (p *PreparedOptions) publishLocked(s *Store) {
+	r := p.receiver
+	if s != nil {
+		s.configureSpatial(p.opts.Metrics)
 		s.filesMu.RUnlock()
 	}
-	r.opts = &opts
+	r.opts = p.opts
 	// A reader only needs the immutable schema generation. Do not wait
 	// for a burst of decoder admissions or a budget reclamation here.
-	r.queryOptions.Store(&opts)
+	r.queryOptions.Store(p.opts)
 	r.wakeAdmissions()
 	r.mu.Unlock()
-	return nil
 }
 
 // NewQuery captures metric declarations and a static catalog in one atomic load.
 func (r *Receiver) NewQuery(v View, limits QueryLimits) *Query {
-	opts := r.queryOptions.Load()
-	q := NewQuery(v, opts.Metrics, limits)
-	q.catalog = opts.catalog
-	q.singletons = opts.singletons
+	return r.queryOptions.Load().newQuery(v, limits)
+}
+
+// NewQuery uses this configuration even after a later publication. Each call
+// takes its own observation snapshot and query budget from the caller.
+func (p *PreparedOptions) NewQuery(v View, limits QueryLimits) *Query {
+	return p.opts.newQuery(v, limits)
+}
+
+func (o *ReceiverOptions) newQuery(v View, limits QueryLimits) *Query {
+	q := NewQuery(v, o.Metrics, limits)
+	q.catalog = o.catalog
+	q.singletons = o.singletons
 	return q
 }
 

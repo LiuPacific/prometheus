@@ -14,7 +14,51 @@ import (
 	"github.com/alecthomas/kingpin/v2"
 
 	"github.com/prometheus/prometheus/geo"
+	"github.com/prometheus/prometheus/geo/expr"
+	"github.com/prometheus/prometheus/promql/parser"
 )
+
+type geoOptions struct {
+	geoFlags
+	enabled                 bool
+	configFile, storagePath string
+	store                   geo.StoreOptions
+	initial                 geo.ReceiverOptions
+}
+
+func registerGeoOptions(app *kingpin.Application) *geoOptions {
+	o := &geoOptions{}
+	serverOnlyFlag(app, "web.enable-geo-receiver", "Enable Geo write, GeoQuery and Geo rule evaluation.").
+		Default("false").BoolVar(&o.enabled)
+	serverOnlyFlag(app, "geo.config.file", "Independent Geo receiver configuration file. Requires --web.enable-geo-receiver.").
+		StringVar(&o.configFile)
+	serverOnlyFlag(app, "storage.geo.path", "Independent data directory for the Geo receiver.").
+		Default("geo-data/").StringVar(&o.storagePath)
+	o.geoFlags = registerGeoFlags(app, &o.store)
+	return o
+}
+
+func (o *geoOptions) check() error {
+	if err := o.geoFlags.check(); err != nil {
+		return err
+	}
+	if o.configFile != "" && !o.enabled {
+		return errors.New("--geo.config.file requires --web.enable-geo-receiver")
+	}
+	return nil
+}
+
+func (o *geoOptions) preflight(native parser.Parser, opts parser.Options) (parser.Parser, error) {
+	if !o.enabled {
+		return native, nil
+	}
+	var err error
+	o.initial, _, err = geo.LoadReceiverConfig(o.configFile)
+	if err != nil {
+		return nil, err
+	}
+	return expr.NewRuleParser(opts), nil
+}
 
 type geoFlags struct {
 	supplied map[string]*bool

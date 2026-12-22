@@ -1263,13 +1263,6 @@ func TestReloadConfigLogLevel(t *testing.T) {
 		reloader: func(*config.Config) error {
 			return errors.New("failed to apply")
 		},
-	}, reloader{
-		name:                     "requires_success",
-		afterSuccessfulReloaders: true,
-		reloader: func(*config.Config) error {
-			t.Fatal("configuration must stay active when a previous reloader fails")
-			return nil
-		},
 	})
 	require.Error(t, err)
 	require.Equal(t, "debug", level.String())
