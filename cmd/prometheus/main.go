@@ -780,6 +780,16 @@ func main() {
 		logger.Error(fmt.Sprintf("Error loading config (--config.file=%s)", cfg.configFile), "file", absPath, "err", err)
 		os.Exit(2)
 	}
+	// Apply the CPU quota before loading defaults that depend on GOMAXPROCS.
+	if cfg.maxprocsEnable {
+		l := func(format string, a ...any) {
+			logger.Info(fmt.Sprintf(strings.TrimPrefix(format, "maxprocs: "), a...), "component", "automaxprocs")
+		}
+		if _, err := maxprocs.Set(maxprocs.Logger(l)); err != nil {
+			logger.Warn("Failed to set GOMAXPROCS automatically", "component", "automaxprocs", "err", err)
+		}
+	}
+
 	ruleParser, err := geoOpts.preflight(promqlParser, cfg.parserOpts)
 	if err != nil {
 		logger.Error("Error loading Geo configuration", "err", err)
@@ -834,16 +844,8 @@ func main() {
 	cfg.tsdb.MaxBytes = cfgFile.StorageConfig.TSDBConfig.Retention.Size
 	cfg.tsdb.MaxPercentage = cfgFile.StorageConfig.TSDBConfig.Retention.Percentage
 
-	// Set Go runtime parameters before we get too far into initialization.
+	// Set the remaining Go runtime parameters before initializing storage.
 	updateGoGC(cfgFile, logger)
-	if cfg.maxprocsEnable {
-		l := func(format string, a ...any) {
-			logger.Info(fmt.Sprintf(strings.TrimPrefix(format, "maxprocs: "), a...), "component", "automaxprocs")
-		}
-		if _, err := maxprocs.Set(maxprocs.Logger(l)); err != nil {
-			logger.Warn("Failed to set GOMAXPROCS automatically", "component", "automaxprocs", "err", err)
-		}
-	}
 
 	if cfg.memlimitEnable {
 		if _, err := memlimit.Set(

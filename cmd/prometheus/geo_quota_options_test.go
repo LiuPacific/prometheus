@@ -4,6 +4,8 @@
 package main
 
 import (
+	"fmt"
+	"runtime"
 	"testing"
 	"time"
 
@@ -34,12 +36,15 @@ func TestGeoQuotaFlags(t *testing.T) {
 		"--storage.geo.recovery-min-percent=0.25", "--storage.geo.recovery-percent=20",
 		"--storage.geo.query-cache-min-percent=0.50", "--storage.geo.query-cache-percent=10")
 	require.NoError(t, err)
+	require.Zero(t, opts.DecodeWaiters, "defer until the CPU quota has been applied")
 	s, err := geo.Open(t.TempDir(), opts)
 	require.NoError(t, err)
 	defer s.Close()
 	settings := s.Settings()
 	require.Equal(t, "fixed", settings.MemoryPolicy)
 	effective := flags.effective(settings)
+	require.Equal(t, fmt.Sprintf("%d (auto)", 128*runtime.GOMAXPROCS(0)), effective["decode-waiters"])
+	require.Equal(t, "200ms (auto)", effective["decode-wait"])
 	require.Equal(t, "3ms (auto)", effective["wal-page-wait"])
 	require.Equal(t, "0s (overridden by wal-page-wait)", effective["group-wait"])
 	require.Equal(t, "45 (overridden by memory-bytes)", effective["memory-percent"])
@@ -117,7 +122,11 @@ func TestGeoQuotaFlags(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, opts.WALPageWait)
 	}
-	for _, invalid := range []string{"memory-policy=none", "decode-min-bytes=0", "query-cache-min-bytes=-1", "write-queue-min-percent=", "wal-buffers-bytes=9223372036854775808", "wal-max-buffers=0", "wal-max-buffers=-1"} {
+	for _, invalid := range []string{
+		"decode-waiters=0", "decode-waiters=-1", "decode-wait=0s", "decode-wait=-1ms",
+		"memory-policy=none", "decode-min-bytes=0", "query-cache-min-bytes=-1", "write-queue-min-percent=",
+		"wal-buffers-bytes=9223372036854775808", "wal-max-buffers=0", "wal-max-buffers=-1",
+	} {
 		_, _, err := parse("--storage.geo." + invalid)
 		require.Error(t, err, invalid)
 	}

@@ -52,6 +52,11 @@ func (o *geoOptions) preflight(native parser.Parser, opts parser.Options) (parse
 	if !o.enabled {
 		return native, nil
 	}
+	// Resolve after the CPU quota is applied so the flags API reports the
+	// same limit as the store, even when decode_concurrency is overridden.
+	if o.store.DecodeWaiters == 0 {
+		o.store.DecodeWaiters = geo.DefaultStoreOptions().DecodeWaiters
+	}
 	var err error
 	o.initial, _, err = geo.LoadReceiverConfig(o.configFile)
 	if err != nil {
@@ -87,8 +92,11 @@ func registerGeoFlags(app *kingpin.Application, o *geo.StoreOptions) geoFlags {
 	}
 	duration := func(name, help string, value *time.Duration) {
 		f := flag(name, help)
-		if name == "group-wait" {
+		switch name {
+		case "group-wait":
 			f.Default(geo.DefaultStoreOptions().GroupWait.String())
+		case "decode-wait":
+			f.Default(geo.DefaultStoreOptions().DecodeWait.String())
 		}
 		f.DurationVar(value)
 		g.validate = append(g.validate, func() error {
@@ -110,7 +118,7 @@ func registerGeoFlags(app *kingpin.Application, o *geo.StoreOptions) geoFlags {
 	})
 	number("decode-bytes", "Maximum retained bytes for decoding and decoded input awaiting transfer.", &o.DecodeBytes)
 	number("write-queue-bytes", "Maximum bytes held by the Geo write queue.", &o.WriteQueueBytes)
-	number("decode-waiters", "Maximum requests waiting for a decoder. Defaults to four per decoder.", &o.DecodeWaiters)
+	number("decode-waiters", "Maximum requests waiting for a decoder, excluding active requests. Defaults to 128 times GOMAXPROCS at startup.", &o.DecodeWaiters)
 	number("input-fragment-bytes", "Target input scheduling quantum in bytes (1 MiB for parallel parts in memory mode, 256 KiB otherwise).", &o.InputFragmentBytes)
 	number("wal-writers", "Number of WAL writers (1 or 2).", &o.WALWriters)
 	number("wal-buffers", "Initial and minimum number of physical WAL buffers across writers (default 4).", &o.WALBuffers)
@@ -162,7 +170,7 @@ func registerGeoFlags(app *kingpin.Application, o *geo.StoreOptions) geoFlags {
 	number("background-concurrency", "Maximum concurrent Geo background tasks.", &o.BackgroundConcurrency)
 	number("flush-metadata-bytes", "Byte limit for pending disk batches and publication metadata.", &o.FlushMetadataBytes)
 	number("flush-open-files", "Maximum open files for Geo background work.", &o.FlushOpenFiles)
-	duration("decode-wait", "Maximum time to wait for an available decoder.", &o.DecodeWait)
+	duration("decode-wait", "Maximum wait for a decoder and, separately, for each fragment to enter the write queue.", &o.DecodeWait)
 	duration("group-wait", "Maximum frame batching delay. Zero disables frame waiting. Ignored when wal-page-wait is positive.", &o.GroupWait)
 	duration("active-max-age", "Target maximum residence time in active write buffers.", &o.ActiveMaxAge)
 	duration("flush-interval", "Target maximum age from first publication to disk flush scheduling.", &o.FlushInterval)

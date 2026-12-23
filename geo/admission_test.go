@@ -6,16 +6,95 @@ package geo
 import (
 	"context"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	v2 "github.com/prometheus/prometheus/geo/writepb/v2"
 )
+
+func TestAdmissionWaitLimits(t *testing.T) {
+	// Keep the number of queued goroutines bounded on large hosts.
+	if runtime.GOMAXPROCS(0) > 8 {
+		previous := runtime.GOMAXPROCS(4)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	}
+	want := 128 * runtime.GOMAXPROCS(0)
+	defaults := DefaultStoreOptions()
+	require.Equal(t, want, defaults.DecodeWaiters)
+	require.Equal(t, 200*time.Millisecond, defaults.DecodeWait)
+	for _, tc := range []struct {
+		name    string
+		opts    StoreOptions
+		waiters int
+		wait    time.Duration
+	}{
+		{"default", StoreOptions{}, want, 200 * time.Millisecond},
+		{"override", StoreOptions{DecodeWaiters: 2, DecodeWait: 25 * time.Millisecond}, 2, 25 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				o, err := tc.opts.resolve(hostLimits{memory: 1 << 30, files: 1024})
+				require.NoError(t, err)
+				require.Equal(t, tc.waiters, o.DecodeWaiters)
+				require.Equal(t, tc.wait, o.DecodeWait)
+				s := &Store{opts: o, budget: newLedger(o), metrics: newStoreMetrics()}
+				cfg := DefaultReceiverOptions()
+				cfg.DecodeConcurrency = 2
+				h, err := NewReceiver(s, cfg)
+				require.NoError(t, err)
+				for range cfg.DecodeConcurrency {
+					_, held, err := h.acquire(t.Context(), 100)
+					require.NoError(t, err)
+					defer held.release()
+				}
+
+				// Lower the concurrency with both decoders busy. The queue still
+				// admits exactly the configured number of waiting requests.
+				cfg.DecodeConcurrency = 1
+				require.NoError(t, h.ApplyOptions(cfg))
+				start := time.Now()
+				done := make(chan error, tc.waiters)
+				for range tc.waiters {
+					go func() {
+						_, _, err := h.acquire(t.Context(), 100)
+						done <- err
+					}()
+				}
+				synctest.Wait()
+				require.Equal(t, tc.waiters, h.waiters)
+				_, _, err = h.acquire(t.Context(), 100)
+				require.ErrorIs(t, err, ErrBusy)
+				require.Zero(t, time.Since(start))
+				require.EqualValues(t, 1, testutil.ToFloat64(s.metrics.decodeBlocked.WithLabelValues("waiting_limit")))
+				for range tc.waiters {
+					require.ErrorIs(t, <-done, ErrBusy)
+				}
+				require.Equal(t, tc.wait, time.Since(start))
+				require.EqualValues(t, tc.waiters, testutil.ToFloat64(s.metrics.decodeBlocked.WithLabelValues("deadline")))
+				require.Zero(t, h.waitingBytes)
+				require.Zero(t, h.waiters)
+
+				// A blocked transfer has its own timer with the same duration.
+				require.True(t, s.budget.take(queueStage, o.WriteQueueBytes))
+				rows := []Record{testPoint("station", 1, 1)}
+				require.NoError(t, s.prepareInput(rows, nil))
+				start = time.Now()
+				_, err = s.transferFragment(t.Context(), &writeBatch{}, rows, nil)
+				require.ErrorIs(t, err, ErrBusy)
+				require.Equal(t, tc.wait, time.Since(start))
+				require.Nil(t, s.firstWait)
+			})
+		})
+	}
+}
 
 // A full identity dictionary must reject only new keys. Keep the exact
 // receipt path, including the decoder and metadata errors, in this test.

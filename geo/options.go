@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -103,11 +104,20 @@ type StoreOptions struct {
 // DefaultStoreOptions leaves dependent defaults unset so a subsequent change
 // to MemoryBytes or Durability recomputes all automatic values.
 func DefaultStoreOptions() StoreOptions {
-	return StoreOptions{MemoryPolicy: "adaptive", Durability: "wal", GroupWait: time.Millisecond, MemoryPercent: defaultMemoryPercent, MemoryBase: "available"}
+	return StoreOptions{
+		MemoryPolicy: "adaptive", Durability: "wal", GroupWait: time.Millisecond,
+		MemoryPercent: defaultMemoryPercent, MemoryBase: "available",
+		DecodeWaiters: defaultDecodeWaiters(), DecodeWait: defaultDecodeWait,
+	}
+}
+
+func defaultDecodeWaiters() int {
+	return 128 * runtime.GOMAXPROCS(0)
 }
 
 const (
 	defaultMemoryPercent  = 60
+	defaultDecodeWait     = 200 * time.Millisecond
 	quotaControlBytes     = 32 << 10
 	historyScratchBytes   = 64 << 10
 	historyBytes          = historyWorkers * historyScratchBytes
@@ -223,8 +233,11 @@ func (o StoreOptions) resolve(h hostLimits) (StoreOptions, error) {
 		// for more rows. The page encoder owns the single batching deadline.
 		o.GroupWait = 0
 	}
+	if o.DecodeWaiters == 0 {
+		o.DecodeWaiters = defaultDecodeWaiters()
+	}
 	if o.DecodeWait == 0 {
-		o.DecodeWait = 25 * time.Millisecond
+		o.DecodeWait = defaultDecodeWait
 	}
 	if o.ActiveMaxAge == 0 {
 		o.ActiveMaxAge = time.Second

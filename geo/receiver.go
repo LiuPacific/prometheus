@@ -14,6 +14,7 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -64,10 +65,12 @@ type ReceiverOptions struct {
 }
 
 // DefaultReceiverOptions supplies bounded starting limits for Geo Remote Write.
+// It samples the current GOMAXPROCS each time a configuration is loaded.
 func DefaultReceiverOptions() ReceiverOptions {
 	return ReceiverOptions{
 		MaxCompressedBytes: 4 << 20, MaxDecodedBytes: 16 << 20, MaxObservationBytes: 8 << 20,
-		MaxObservations: 10000, MaxMembers: 100000, MaxAreaChecks: 16000000, DecodeConcurrency: 4,
+		MaxObservations: 10000, MaxMembers: 100000, MaxAreaChecks: 16000000,
+		DecodeConcurrency: runtime.GOMAXPROCS(0),
 	}
 }
 
@@ -497,11 +500,7 @@ func (r *Receiver) acquire(ctx context.Context, length int64) (*ReceiverOptions,
 		if timer == nil {
 			// Pending clients hold sockets and unconsumed request bodies. Bound
 			// both their number and total advertised bytes during a short burst.
-			waiters := r.limits.DecodeWaiters
-			if waiters == 0 {
-				waiters = 4 * opts.DecodeConcurrency
-			}
-			if r.waiters >= waiters || reserved > r.limits.DecodeBytes-r.waitingBytes {
+			if r.waiters >= r.limits.DecodeWaiters || reserved > r.limits.DecodeBytes-r.waitingBytes {
 				r.budget.endWait(waiting)
 				r.noteDecodePressure("waiting_limit")
 				return nil, decodeLease{}, ErrBusy

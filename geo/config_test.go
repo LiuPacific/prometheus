@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ func TestLoadReceiverConfig(t *testing.T) {
 	opts, _, err := LoadReceiverConfig("")
 	require.NoError(t, err)
 	require.Equal(t, DefaultReceiverOptions(), opts)
+	require.Equal(t, runtime.GOMAXPROCS(0), opts.DecodeConcurrency)
 	path := filepath.Join(t.TempDir(), "geo.yml")
 	_, _, err = LoadReceiverConfig(path)
 	require.ErrorIs(t, err, os.ErrNotExist)
@@ -26,10 +28,16 @@ func TestLoadReceiverConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, sha256.Sum256(conf), digest)
 	require.Equal(t, 321, opts.MaxObservations)
+	require.Equal(t, runtime.GOMAXPROCS(0), opts.DecodeConcurrency)
 	require.Equal(t, DefaultReceiverOptions().MaxDecodedBytes, opts.MaxDecodedBytes)
 	require.Equal(t, 10*time.Minute, time.Duration(*opts.Metrics["position"].MaxAge))
 	require.Equal(t, "float64", opts.Metrics["position"].PointAttributes["speed"])
+	require.NoError(t, os.WriteFile(path, []byte("decode_concurrency: 7\n"), 0o600))
+	opts, _, err = LoadReceiverConfig(path)
+	require.NoError(t, err)
+	require.Equal(t, 7, opts.DecodeConcurrency)
 	for _, invalid := range []string{
+		"decode_concurrency: 0", "decode_concurrency: -1",
 		"max_members: 0", "max_observations: -1", "max_members: bogus", "bogus: 1", "metrics: []",
 		"max_area_checks: 0", "metrics: {position: {geometry: polygon, point_attributes: {x: float64}}}", "metrics: {position: {geometry: triangle}}", "metrics: {position: {geometry: point, max_age: -1m}}",
 		"metrics: {position: {geometry: point, observation_attributes: {crs: float64}}}",

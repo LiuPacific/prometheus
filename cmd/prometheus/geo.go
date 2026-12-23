@@ -59,6 +59,7 @@ func (o *geoOptions) start(ctx context.Context, cfg *flagConfig, tsdbDir string,
 		return nil, nil
 	}
 	o.store.Registerer = prometheus.DefaultRegisterer
+	decodeConcurrency := o.initial.DecodeConcurrency
 	s, err := openGeoService(ctx, o.storagePath, tsdbDir, o.store, o.initial)
 	// Flag callbacks live for the lifetime of the process. Release the initial catalog.
 	o.initial = geo.ReceiverOptions{}
@@ -67,6 +68,7 @@ func (o *geoOptions) start(ctx context.Context, cfg *flagConfig, tsdbDir string,
 	}
 	s.watch.file, s.watch.geoFile, s.watch.auto = cfg.configFile, o.configFile, cfg.enableAutoReload
 	logger.Info("GeoStore recovered", "dir", o.storagePath, "settings", o.effective(s.store.Settings()),
+		"decode-concurrency", decodeConcurrency,
 		"auto-gomaxprocs", cfg.maxprocsEnable, "auto-gomemlimit", cfg.memlimitEnable, "auto-gomemlimit.ratio", cfg.memlimitRatio,
 		"gomaxprocs-env", os.Getenv("GOMAXPROCS") != "", "gomemlimit-env", os.Getenv("GOMEMLIMIT") != "",
 		"gomaxprocs", runtime.GOMAXPROCS(0), "gomemlimit-bytes", debug.SetMemoryLimit(-1))
